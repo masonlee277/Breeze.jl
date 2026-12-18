@@ -3,11 +3,14 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: continuity_density
 using Breeze.ParcelModels: ParcelDynamics
+using Breeze.TimeSteppers: store_initial_state!
 using Oceananigans
-using Oceananigans: UpdateStateCallsite
+using Oceananigans: UpdateStateCallsite, prognostic_fields
 using Oceananigans.Fields: interior
 using Oceananigans.TimeSteppers: time_step!
 using Test
+
+store_initial_state_allocations(model) = @allocated store_initial_state!(model)
 
 #####
 ##### Stage abscissae of the SSP RK3 stepper
@@ -68,6 +71,22 @@ end
         @test model.clock.time == Δt
         @test model.clock.iteration == 1
         @test model.clock.stage == 1
+    end
+
+    @testset "store_initial_state! copies all prognostic fields" begin
+        model = AtmosphereModel(grid; tracers=(:a, :b))
+        for (idx, field) in enumerate(values(prognostic_fields(model)))
+            fill!(field, FT(idx))
+        end
+
+        store_initial_state_allocations(model)
+        allocs = store_initial_state_allocations(model)
+        for (name, field) in pairs(prognostic_fields(model))
+            @test Array(parent(model.timestepper.U⁰[name])) == Array(parent(field))
+        end
+        if default_arch isa CPU
+            @test allocs == 0
+        end
     end
 end
 

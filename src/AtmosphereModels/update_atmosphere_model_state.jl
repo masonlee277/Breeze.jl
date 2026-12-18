@@ -478,7 +478,7 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 
 # Build the moisture, microphysical and tracer tendencies into `Gⁿ` with `kernel`, then add the
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
-function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
+function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel::F) where F
     grid = model.grid
     arch = grid.architecture
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
@@ -555,7 +555,7 @@ end
 
 # Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
 # `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
-launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+launch_scalar_tendency!(kernel::F, arch, grid, name, Gc, args) where F = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
 
 # Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
 # `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the

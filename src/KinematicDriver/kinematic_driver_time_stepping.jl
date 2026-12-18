@@ -72,6 +72,8 @@ end
     return @inbounds c[i, j, k] * div_ρU(i, j, k, grid, continuity_density(dynamics), velocities)
 end
 
+AtmosphereModels.has_continuity_correction(::PrescribedDynamics{true}) = true
+
 # Fixed density: no tendency to compute
 AtmosphereModels.compute_dynamics_tendency!(::AtmosphereModel{<:PrescribedDynamics{<:Any, <:PrescribedDensity}}) = nothing
 

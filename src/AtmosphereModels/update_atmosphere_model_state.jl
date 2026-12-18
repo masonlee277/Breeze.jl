@@ -1,18 +1,22 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
 using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
-using Oceananigans.Advection: update_advection!
+using Oceananigans.Advection: AbstractUpwindBiasedAdvectionScheme, update_advection!,
+                              paired_tracer_flux_divergence, advection_workgroup
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
-                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
+                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
+                                       BoundaryCondition, Flux
+using Oceananigans.Fields: Field
 using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
                           TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
-using Oceananigans.TimeSteppers: TimeSteppers, Clock
-using Oceananigans.TurbulenceClosures: compute_closure_fields!
+using Oceananigans.TimeSteppers: TimeSteppers, Clock, time_discretization
+using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormulation, compute_closure_fields!
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters
+using Oceananigans.Utils: launch!, KernelParameters, ExplicitTimeDiscretization,
+                          VerticallyImplicitTimeDiscretization, AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -478,48 +482,15 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 
 # Build the moisture, microphysical and tracer tendencies into `Gⁿ` with `kernel`, then add the
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
+# Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
+# so passing density-weighted ρ₀q would double-count ρ₀.
 function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
-    grid = model.grid
-    arch = grid.architecture
-    common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
-
-    #####
-    ##### Moisture density tendency
-    #####
-
     moist_name = moisture_prognostic_name(model.microphysics)
-    ρq_args = (
-        specific_prognostic_moisture(model),
-        Val(2),
-        Val(moist_name),
-        model.forcing[moist_name],
-        model.advection[moist_name],
-        common_args...)
-
-    Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
-    launch_scalar_tendency!(kernel, arch, grid, Val(moist_name), Gρqᵛᵉ, ρq_args)
-
-    #####
-    ##### Tracer density tendencies
-    #####
-
-    # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
-    # so passing density-weighted ρ₀q would double-count ρ₀.
     scalars = specific_scalar_fields(model)
-    foreach_name(keys(scalars)) do name_val
-        name = unval(name_val)
-
-        scalar_args = (
-            scalars[name],
-            Val(name_position(name, keys(scalars)) + 2),
-            name_val,
-            model.forcing[name],
-            model.advection[name],
-            common_args...)
-
-        Gρc = getproperty(model.timestepper.Gⁿ, name)
-        launch_scalar_tendency!(kernel, arch, grid, name_val, Gρc, scalar_args)
-    end
+    # Place moisture last (tracer id Val(2)) so it sits adjacent to trailing non-sedimenting tracers (e.g. TKE).
+    all_names = (map(Val, keys(scalars))..., Val(moist_name))
+    all_fields = (values(scalars)..., specific_prognostic_moisture(model))
+    launch_scalar_tendencies!(all_names, all_fields, Val(3), kernel, model, model_fields, advecting_velocities)
 
     #####
     ##### Fused microphysics tendencies (no-op by default; schemes opt in)
@@ -529,6 +500,27 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
 
     return nothing
 end
+
+has_continuity_correction(dynamics) = false
+
+# Vertically implicit scalar diffusivity still evaluates explicit boundary fluxes at k = 1 and k = Nz + 1
+# when a field carries a non-flux vertical boundary condition (e.g. Value or Gradient).
+has_zero_explicit_scalar_diffusion(::Nothing, field) = true
+has_zero_explicit_scalar_diffusion(closures::Tuple, field) = all(closure -> has_zero_explicit_scalar_diffusion(closure, field), closures)
+function has_zero_explicit_scalar_diffusion(::AbstractScalarDiffusivity{<:VerticallyImplicitTimeDiscretization, VerticalFormulation}, field::Field)
+    bottom = field.boundary_conditions.bottom
+    top = field.boundary_conditions.top
+    return (isnothing(bottom) || bottom isa BoundaryCondition{<:Flux}) &&
+           (isnothing(top)    || top    isa BoundaryCondition{<:Flux})
+end
+has_zero_explicit_scalar_diffusion(closure, field) = false
+
+same_vertical_time_discretization(::ExplicitTimeDiscretization, ::ExplicitTimeDiscretization) = true
+function same_vertical_time_discretization(td_1::TD, td_2::TD) where {TD <: AdaptiveVerticallyImplicitDiscretization}
+    return td_1 === td_2 ||
+           (td_1.cfl === td_2.cfl && td_1.Δt isa Ref{<:Base.IEEEFloat} && td_1.Δt[] === td_2.Δt[])
+end
+same_vertical_time_discretization(td_1, td_2) = false
 
 # See dynamics_kernel_functions.jl
 @kernel function compute_scalar_tendency!(Gc, grid, args)
@@ -540,6 +532,132 @@ end
 @kernel function add_scalar_tendency!(Gc, grid, args)
     i, j, k = @index(Global, NTuple)
     @inbounds Gc[i, j, k] += scalar_tendency(i, j, k, grid, args...)
+end
+
+@kernel function _compute_advective_scalar_tendency!(Gc, grid, advection, ρ, U, c)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gc[i, j, k] = -div_ρUc(i, j, k, grid, advection, ρ, U, c)
+end
+
+@kernel function _add_advective_scalar_tendency!(Gc, grid, advection, ρ, U, c)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gc[i, j, k] -= div_ρUc(i, j, k, grid, advection, ρ, U, c)
+end
+
+@kernel function _compute_paired_advective_scalar_tendency!(G₁, G₂, grid, advection_1, advection_2, ρ, U, c₁, c₂)
+    i, j, k = @index(Global, NTuple)
+    d₁, d₂ = paired_tracer_flux_divergence(i, j, k, grid, advection_1, advection_2, ρ, U, c₁, c₂)
+    @inbounds G₁[i, j, k] = -d₁
+    @inbounds G₂[i, j, k] = -d₂
+end
+
+@kernel function _add_paired_advective_scalar_tendency!(G₁, G₂, grid, advection_1, advection_2, ρ, U, c₁, c₂)
+    i, j, k = @index(Global, NTuple)
+    d₁, d₂ = paired_tracer_flux_divergence(i, j, k, grid, advection_1, advection_2, ρ, U, c₁, c₂)
+    @inbounds G₁[i, j, k] -= d₁
+    @inbounds G₂[i, j, k] -= d₂
+end
+
+function is_purely_advective_scalar(kernel, model, ::Val{name}, field) where name
+    (kernel === compute_scalar_tendency! || kernel === add_scalar_tendency!) || return false
+    has_continuity_correction(model.dynamics) && return false
+    forcing = model.forcing[name]
+    (forcing isa Returns{<:Number} && iszero(forcing.value)) || return false
+    return has_zero_explicit_scalar_diffusion(model.closure, field)
+end
+
+function can_pair_scalar_tendencies(kernel, model, val_name_1::Val{name_1}, field_1, val_name_2::Val{name_2}, field_2) where {name_1, name_2}
+    is_purely_advective_scalar(kernel, model, val_name_1, field_1) || return false
+    is_purely_advective_scalar(kernel, model, val_name_2, field_2) || return false
+    advection_1 = model.advection[name_1]
+    advection_2 = model.advection[name_2]
+    advection_1 isa AbstractUpwindBiasedAdvectionScheme || return false
+    advection_2 isa AbstractUpwindBiasedAdvectionScheme || return false
+    same_vertical_time_discretization(time_discretization(advection_1), time_discretization(advection_2)) || return false
+    velocity_1 = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_1)
+    velocity_2 = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_2)
+    return velocity_1 === velocity_2
+end
+
+@noinline function launch_advective_scalar_tendency!(kernel, grid, Gc, advection, ρ, velocity, field)
+    arch = grid.architecture
+    advective_kernel = kernel === compute_scalar_tendency! ? _compute_advective_scalar_tendency! : _add_advective_scalar_tendency!
+    launch!(arch, grid, :xyz, advective_kernel, Gc, grid, advection, ρ, velocity, field;
+            workgroup = advection_workgroup(arch))
+    return nothing
+end
+
+@noinline function launch_paired_advective_scalar_tendency!(kernel, grid, G₁, G₂, advection_1, advection_2,
+                                                           ρ, velocity, field_1, field_2)
+    arch = grid.architecture
+    paired_kernel = kernel === compute_scalar_tendency! ? _compute_paired_advective_scalar_tendency! : _add_paired_advective_scalar_tendency!
+    launch!(arch, grid, :xyz, paired_kernel, G₁, G₂, grid, advection_1, advection_2, ρ, velocity, field_1, field_2;
+            workgroup = advection_workgroup(arch))
+    return nothing
+end
+
+@noinline function _launch_full_scalar_tendency!(val_name::Val{name}, id, field, kernel, model,
+                                                 model_fields, advecting_velocities) where name
+    grid = model.grid
+    common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
+    scalar_args = (field, id, val_name, model.forcing[name], model.advection[name], common_args...)
+    launch_scalar_tendency!(kernel, grid.architecture, grid, val_name, getproperty(model.timestepper.Gⁿ, name), scalar_args)
+    return nothing
+end
+
+@noinline function launch_full_scalar_tendency!(@nospecialize(val_name), @nospecialize(id), @nospecialize(field),
+                                                @nospecialize(kernel), @nospecialize(model),
+                                                @nospecialize(model_fields), @nospecialize(advecting_velocities))
+    return _launch_full_scalar_tendency!(val_name, id, field, kernel, model, model_fields, advecting_velocities)
+end
+
+@noinline function launch_single_scalar_tendency!(val_name::Val{name}, id, field, kernel, model,
+                                                  @nospecialize(model_fields), advecting_velocities) where name
+    if is_purely_advective_scalar(kernel, model, val_name, field)
+        velocity = sum_of_velocities(advecting_velocities, microphysical_velocities(model.microphysics, model.microphysical_fields, val_name))
+        launch_advective_scalar_tendency!(kernel, model.grid, getproperty(model.timestepper.Gⁿ, name),
+                                          model.advection[name], total_density(model.dynamics), velocity, field)
+    else
+        launch_full_scalar_tendency!(val_name, id, field, kernel, model, model_fields, advecting_velocities)
+    end
+    return nothing
+end
+
+@noinline function launch_paired_scalar_tendency!(kernel, model, val_name_1::Val{name_1}, field_1,
+                                                  val_name_2::Val{name_2}, field_2, advecting_velocities) where {name_1, name_2}
+    velocity = sum_of_velocities(advecting_velocities, microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_1))
+    launch_paired_advective_scalar_tendency!(kernel, model.grid,
+                                             getproperty(model.timestepper.Gⁿ, name_1),
+                                             getproperty(model.timestepper.Gⁿ, name_2),
+                                             model.advection[name_1], model.advection[name_2],
+                                             total_density(model.dynamics), velocity, field_1, field_2)
+    return nothing
+end
+
+@noinline launch_scalar_tendencies!(::Tuple{}, ::Tuple{}, ::Val, args...) = nothing
+
+# The trailing element is always the prognostic moisture field, whose tracer id is Val(2).
+@noinline function launch_scalar_tendencies!(names::Tuple{Any}, fields::Tuple{Any}, ::Val,
+                                             kernel, model, @nospecialize(model_fields), advecting_velocities)
+    launch_single_scalar_tendency!(first(names), Val(2), first(fields),
+                                   kernel, model, model_fields, advecting_velocities)
+    return nothing
+end
+
+@noinline function launch_scalar_tendencies!(names::Tuple, fields::Tuple, ::Val{id},
+                                             kernel, model, @nospecialize(model_fields), advecting_velocities) where id
+    name_1, name_2 = names[1], names[2]
+    field_1, field_2 = fields[1], fields[2]
+    if can_pair_scalar_tendencies(kernel, model, name_1, field_1, name_2, field_2)
+        launch_paired_scalar_tendency!(kernel, model, name_1, field_1, name_2, field_2, advecting_velocities)
+        return launch_scalar_tendencies!(Base.tail(Base.tail(names)), Base.tail(Base.tail(fields)), Val(id + 2),
+                                         kernel, model, model_fields, advecting_velocities)
+    else
+        launch_single_scalar_tendency!(name_1, Val(id), field_1,
+                                       kernel, model, model_fields, advecting_velocities)
+        return launch_scalar_tendencies!(Base.tail(names), Base.tail(fields), Val(id + 1),
+                                         kernel, model, model_fields, advecting_velocities)
+    end
 end
 
 # The specific (per-mass) fields of the microphysical prognostics and the tracers, keyed by
@@ -555,7 +673,7 @@ end
 
 # Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
 # `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
-launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+@noinline launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
 
 # Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
 # `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the

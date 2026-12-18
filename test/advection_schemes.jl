@@ -141,3 +141,74 @@ end
     @test !any(isnan, Array(parent(model.tracers.a)))
     @test all(isfinite, Array(interior(model.tracers.a)))
 end
+
+@testset "Paired scalar advection tendencies match per-scalar evaluation [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    # Nx = 32, Ny = 8 exercises the (32, 4) CUDA advection workgroup on GPU
+    grid = RectilinearGrid(default_arch, FT; size=(32, 8, 12), halo=(5, 5, 5),
+                           x=(0, 32_000), y=(0, 8_000), z=(0, 12_000),
+                           topology=(Periodic, Periodic, Bounded))
+    constants = ThermodynamicConstants(FT)
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = TKEBasedTurbulenceClosure(FT)
+    adaptive_implicit = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(0.5))
+    bounded_weno = WENO(FT; order=5, bounds=(zero(FT), FT(Inf)), time_discretization=adaptive_implicit)
+    scalar_advection = (ρθ = WENO(FT; order=5, time_discretization=adaptive_implicit),
+                        ρqᵛ = bounded_weno, ρa = bounded_weno, ρb = bounded_weno,
+                        ρc = bounded_weno, ρd = bounded_weno, ρe = bounded_weno)
+    forcing = (; ρc = Forcing((x, y, z, t, parameter) -> parameter; parameters=FT(1e-6)))
+    boundary_conditions = (; ρd = FieldBoundaryConditions(bottom=ValueBoundaryCondition(FT(2e-3))))
+
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, closure,
+                            tracers=(:ρa, :ρb, :ρc, :ρd),
+                            momentum_advection=WENO(FT; order=5, time_discretization=adaptive_implicit),
+                            scalar_advection, forcing, boundary_conditions)
+
+    set!(model; ρ=model.dynamics.reference_state.density, θ=300,
+                u=(x, y, z) -> FT(15) * sin(FT(2π) * x / FT(32_000)),
+                v=(x, y, z) -> FT(-12) * cos(FT(2π) * y / FT(8_000)),
+                w=(x, y, z) -> FT(4) * sin(FT(π) * z / FT(12_000)),
+                qᵛ=(x, y, z) -> FT(1e-2) * (FT(1) + FT(0.5) * sin(FT(4π) * x / FT(32_000)) * sin(FT(π) * z / FT(12_000))),
+                ρa=(x, y, z) -> FT(1e-3) * max(zero(FT), sin(FT(4π) * x / FT(32_000))),
+                ρb=(x, y, z) -> FT(2e-3) * max(zero(FT), cos(FT(2π) * y / FT(8_000))),
+                ρc=(x, y, z) -> FT(5e-4) * (FT(1) + sin(FT(π) * z / FT(12_000))),
+                ρd=(x, y, z) -> FT(5e-4) * (FT(1) + cos(FT(π) * z / FT(12_000))),
+                ρe=(x, y, z) -> FT(0.1) * exp(-z / FT(3_000)))
+    time_step!(model, FT(8))
+
+    AM = Breeze.AtmosphereModels
+    AM.tracer_density_to_specific!(model)
+    model_fields = Oceananigans.fields(model)
+    advecting_velocities = AM.transport_velocities(model)
+    common_args = AM.scalar_tendency_arguments(model, model_fields, advecting_velocities)
+    scalars = AM.specific_scalar_fields(model)
+    all_names = (AM.moisture_prognostic_name(model.microphysics), keys(scalars)...)
+
+    for kernel in (AM.compute_scalar_tendency!, AM.add_scalar_tendency!)
+        # Seed Gⁿ with distinct values so `add_scalar_tendency!` tests accumulation
+        for (scalar_index, name) in enumerate(all_names)
+            fill!(parent(model.timestepper.Gⁿ[name]), FT(1e-7 * scalar_index))
+        end
+
+        reference_tendencies = Dict{Symbol, Array{FT, 3}}()
+        for (scalar_index, name) in enumerate(all_names)
+            G_reference = CenterField(grid)
+            copyto!(parent(G_reference), parent(model.timestepper.Gⁿ[name]))
+            field = scalar_index == 1 ? AM.specific_prognostic_moisture(model) : scalars[name]
+            args = (field, Val(scalar_index + 1), Val(name), model.forcing[name], model.advection[name], common_args...)
+            AM.launch_scalar_tendency!(kernel, default_arch, grid, Val(name), G_reference, args)
+            reference_tendencies[name] = Array(interior(G_reference))
+        end
+
+        AM.compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
+
+        for name in all_names
+            got = Array(interior(model.timestepper.Gⁿ[name]))
+            reference = reference_tendencies[name]
+            scale = max(maximum(abs, reference), one(FT))
+            @test isapprox(got, reference; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+        end
+    end
+
+    AM.tracer_specific_to_density!(model)
+end

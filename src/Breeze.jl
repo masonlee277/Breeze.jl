@@ -339,4 +339,6 @@ using .VerticalGrids
 include("single_column_mode.jl")
 using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
+include("kernel_compile_hints.jl")
+
 end # module Breeze

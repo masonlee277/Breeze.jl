@@ -484,7 +484,7 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
 # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
 # so passing density-weighted ρ₀q would double-count ρ₀.
-function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
+function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel::F) where F
     moist_name = moisture_prognostic_name(model.microphysics)
     scalars = specific_scalar_fields(model)
     # Place moisture last (tracer id Val(2)) so it sits adjacent to trailing non-sedimenting tracers (e.g. TKE).
@@ -673,7 +673,7 @@ end
 
 # Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
 # `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
-@noinline launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+@noinline launch_scalar_tendency!(kernel::F, arch, grid, name, Gc, args) where F = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
 
 # Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
 # `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the

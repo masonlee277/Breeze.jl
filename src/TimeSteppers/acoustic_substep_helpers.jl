@@ -458,10 +458,10 @@ function implicit_substep!(model, implicit_solver, Δt_stage)
     θ_velocities = merge(slow_thermodynamic_velocities(model), (; w))
 
     # One request per field: (field, closure tracer index, scheme, velocities).
-    requests = [(prognostic.ρu, nothing, momentum_scheme, (; w)),
+    requests = ((prognostic.ρu, nothing, momentum_scheme, (; w)),
                 (prognostic.ρv, nothing, momentum_scheme, (; w)),
                 (prognostic.ρw, nothing, momentum_scheme, (; w)),
-                (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities)]
+                (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities))
 
     scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
     implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,

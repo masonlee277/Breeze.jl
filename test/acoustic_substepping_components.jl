@@ -32,7 +32,8 @@ using Breeze.CompressibleEquations: ExplicitTimeStepping, SplitExplicitTimeDiscr
 using Breeze.CompressibleEquations: _build_vertical_rhs!, _explicit_horizontal_step!,
                                     implicit_damping_factors, prepare_acoustic_cache!, acoustic_substep_loop!,
                                     factor_vertical_solver!,
-                                    solve_tridiagonal_columns_in_place!
+                                    solve_tridiagonal_columns_in_place!,
+                                    filter_implicit_requests, split_tuple, implicit_steps_in_place!
 using Breeze.AtmosphereModels: SlowDynamics,
                                x_pressure_gradient, y_pressure_gradient, z_pressure_gradient,
                                buoyancy_forceᶜᶜᶜ, continuity_density, standard_pressure
@@ -41,10 +42,12 @@ using Breeze.Thermodynamics: ExnerReferenceState, surface_density, LiquidIceDens
 using Breeze.Microphysics: adjust_thermodynamic_state
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Architectures: architecture, on_architecture
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: ZDirection
 using Oceananigans.Solvers: BatchedTridiagonalSolver, get_coefficient, solve!
+using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, implicit_diffusion_solver
 using Oceananigans.Units
 using Oceananigans.Utils: KernelParameters, launch!
 using Test
@@ -1191,4 +1194,67 @@ end
         Breeze.CompressibleEquations.capture_acoustic_substeps!(old_capture)
         Oceananigans.defaults.FloatType = old_FT
     end
+end
+
+@testset "Implicit step request tuple batching [$(default_arch), $(FT)]" for FT in test_float_types()
+    old_FT = Oceananigans.defaults.FloatType
+    Oceananigans.defaults.FloatType = FT
+
+    @test split_tuple((), Val(3)) === ((), ())
+    @test split_tuple((1,), Val(3)) === ((1,), ())
+    @test split_tuple((1, 2), Val(3)) === ((1, 2), ())
+    @test split_tuple((1, 2, 3), Val(3)) === ((1, 2, 3), ())
+    @test split_tuple((1, 2, 3, 4), Val(3)) === ((1, 2, 3), (4,))
+    @test split_tuple((1, 2, 3, 4, 5, 6), Val(3)) === ((1, 2, 3), (4, 5, 6))
+    @test split_tuple((1, 2, 3), Val(1)) === ((1,), (2, 3))
+    @test split_tuple((1, 2, 3), Val(0)) === ((), (1, 2, 3))
+
+    grid = RectilinearGrid(default_arch, FT; size=(4, 4, 4), extent=(1, 1, 1))
+    solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=FT(0.2), κ=FT(0.2))
+    closure_fields = nothing
+    density = CenterField(grid)
+    set!(density, one(FT))
+    clock = Clock(grid)
+    Δt = FT(0.1)
+
+    f_explicit = CenterField(grid)
+    f_implicit = CenterField(grid)
+    implicit_advection = WENO(FT; time_discretization=AdaptiveVerticallyImplicitDiscretization(FT))
+    mixed_requests = ((f_explicit, Val(1), nothing, nothing),
+                      (f_implicit, Val(1), implicit_advection, nothing),
+                      (f_explicit, Val(1), nothing, nothing))
+    @test filter_implicit_requests(nothing, ()) === ()
+    @test length(filter_implicit_requests(nothing, mixed_requests)) == 1
+    @test first(first(filter_implicit_requests(nothing, mixed_requests))) === f_implicit
+    @test length(filter_implicit_requests(closure, mixed_requests)) == 3
+
+    make_fields(n) = ntuple(n) do m
+        f = CenterField(grid)
+        set!(f, (x, y, z) -> FT(m) + sin(FT(2π) * z) + FT(0.1) * m * cos(FT(2π) * x))
+        return f
+    end
+
+    scratch_zero = ()
+    scratch_one = (similar(solver.t),)
+    scratch_three = (similar(solver.t), similar(solver.t), similar(solver.t))
+
+    for n in (0, 1, 2, 3, 4, 6)
+        ref_fields = make_fields(n)
+        ref_requests = ntuple(m -> (ref_fields[m], Val(1), nothing, nothing), n)
+        implicit_steps_in_place!(ref_requests, solver, scratch_one, closure, closure_fields,
+                                 clock, (;), Δt, density)
+
+        for scratch in (scratch_zero, scratch_three)
+            test_fields = make_fields(n)
+            test_requests = ntuple(m -> (test_fields[m], Val(1), nothing, nothing), n)
+            implicit_steps_in_place!(test_requests, solver, scratch, closure, closure_fields,
+                                     clock, (;), Δt, density)
+            for m in 1:n
+                @test Array(interior(test_fields[m])) == Array(interior(ref_fields[m]))
+            end
+        end
+    end
+
+    Oceananigans.defaults.FloatType = old_FT
 end

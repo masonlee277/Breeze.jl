@@ -2944,33 +2944,58 @@ end
 # with a formal-parameter-space overflow.
 const column_solve_batch_size = 3
 
+@inline filter_implicit_requests(implicit_closure, ::Tuple{}) = ()
+
+@inline function filter_implicit_requests(implicit_closure, requests::Tuple)
+    request = first(requests)
+    remaining = filter_implicit_requests(implicit_closure, Base.tail(requests))
+    return needs_implicit_step(implicit_closure, request...) ? (request, remaining...) : remaining
+end
+
+@inline @generated function split_tuple(t::Tuple, ::Val{N}) where N
+    M = fieldcount(t)
+    k = clamp(N, 0, M)
+    head = Expr(:tuple, (:(getfield(t, $i)) for i in 1:k)...)
+    tail = Expr(:tuple, (:(getfield(t, $i)) for i in (k + 1):M)...)
+    return :(($head, $tail))
+end
+
+@inline solve_implicit_batches!(::Tuple{}, ::Val, implicit_solver, scratch, shared) = nothing
+
+@inline function solve_implicit_batches!(requests::Tuple, ::Val{B}, implicit_solver, scratch, shared) where B
+    if B <= 1
+        request = first(requests)
+        ϕ = first(request)
+        column = implicit_step_column(request...)
+        solve!(ϕ, implicit_solver, ϕ, implicit_step_arguments(shared, column, ϕ)...)
+        return solve_implicit_batches!(Base.tail(requests), Val(1), implicit_solver, scratch, shared)
+    else
+        batch, remaining = split_tuple(requests, Val(B))
+        fields = map(first, batch)
+        columns = map(request -> implicit_step_column(request...), batch)
+        solve_tridiagonal_columns_in_place!(fields, implicit_solver, scratch, implicit_step_arguments, shared, columns)
+        return solve_implicit_batches!(remaining, Val(B), implicit_solver, scratch, shared)
+    end
+end
+
 # `Oceananigans.TimeSteppers.implicit_step!` for several fields per column thread, same coefficients
 # and arithmetic; a request is `(field, tracer_index, advection, velocities)`. Invariants: no field's
 # coefficients may depend on another field of `requests`, and `Δt` must be in the grid's float type
 # (`kernel_time_step`) since it enters every coefficient of the sweep.
-function implicit_steps_in_place!(requests, implicit_solver::BatchedTridiagonalSolver, scratch,
+function implicit_steps_in_place!(requests::Tuple, implicit_solver::BatchedTridiagonalSolver, scratch,
                                   closure, closure_fields, clock, model_fields, Δt, density)
     implicit_closure, implicit_closure_fields = implicit_step_closures(closure, closure_fields)
     shared = (; closure = implicit_closure, closure_fields = implicit_closure_fields,
                 Δt, clock, model_fields, density)
 
-    needed = filter(request -> needs_implicit_step(implicit_closure, request...), requests)
+    needed = filter_implicit_requests(implicit_closure, requests)
     isempty(needed) && return nothing
 
     batch_size = min(column_solve_batch_size, length(scratch))
-    one_by_one = batch_size == 1 || size(implicit_solver.grid, 3) < 2
-
-    for batch in Iterators.partition(needed, one_by_one ? 1 : batch_size)
-        fields = Tuple(Any[first(request) for request in batch])
-        columns = Tuple(Any[implicit_step_column(request...) for request in batch])
-        if one_by_one
-            args = implicit_step_arguments(shared, first(columns), first(fields))
-            ϕ = first(fields)
-            solve!(ϕ, implicit_solver, ϕ, args...)
-        else
-            solve_tridiagonal_columns_in_place!(fields, implicit_solver, scratch, implicit_step_arguments,
-                                                shared, columns)
-        end
+    if batch_size <= 1 || size(implicit_solver.grid, 3) < 2
+        solve_implicit_batches!(needed, Val(1), implicit_solver, scratch, shared)
+    else
+        solve_implicit_batches!(needed, Val(batch_size), implicit_solver, scratch, shared)
     end
 
     return nothing

@@ -341,4 +341,11 @@ using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
 include("kernel_compile_hints.jl")
 
+function __init__()
+    load_kernel_compile_hints_from_env!()
+    enabled = CompressibleEquations.parse_capture_env(get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"))
+    CompressibleEquations.capture_acoustic_substeps!(enabled)
+    return nothing
+end
+
 end # module Breeze

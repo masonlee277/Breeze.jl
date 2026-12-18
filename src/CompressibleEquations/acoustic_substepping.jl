@@ -49,7 +49,7 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
 
-using Oceananigans.Utils: launch!
+using Oceananigans.Utils: launch!, GraphCache, execute_captured!, supports_graphs
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
@@ -103,8 +103,10 @@ Fields:
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
+- `graph_cache`: optional `Oceananigans.Utils.GraphCache` for recording and replaying the
+  inner acoustic substep loop on supported serial GPU architectures; `nothing` when disabled or unsupported.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, CG}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -150,6 +152,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     time_averaged_vertical_velocity_cache :: TWC  # acoustic-mean w the moisture and tracer tendencies were built with
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
+    graph_cache :: CG                             # optional device graph cache for the inner substep loop; `nothing` when disabled/unsupported
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -185,7 +188,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.density_cache),
                        adapt(to, a.time_averaged_vertical_velocity_cache),
                        adapt(to, a.implicit_advection_solver),
-                       adapt(to, a.seam_face_velocities))
+                       adapt(to, a.seam_face_velocities),
+                       adapt(to, a.graph_cache))
 
 @regional AcousticSubstepper
 
@@ -394,6 +398,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     # The coefficients of the model's implicit solver (`implicit_diffusion_solver`), in a factorized solver of its own
     implicit_advection_solver = cache_advecting_state ? construct_regionally(factorized_implicit_solver, grid) : nothing
     seam_face_velocities = seam_face_velocity_storage(grid)
+    graph_cache = acoustic_graph_cache(grid)
 
     return AcousticSubstepper(Ns, acoustic_cfl, Δx_min, ω, thermodynamic_tendency_factor,
                               vertical_momentum_tendency_factor,
@@ -421,8 +426,25 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               density_cache,
                               time_averaged_vertical_velocity_cache,
                               implicit_advection_solver,
-                              seam_face_velocities)
+                              seam_face_velocities,
+                              graph_cache)
 end
+
+const CAPTURE_ACOUSTIC_SUBSTEPS = Ref(false)
+
+capture_acoustic_substeps() = CAPTURE_ACOUSTIC_SUBSTEPS[]
+capture_acoustic_substeps!(enabled::Bool) = (CAPTURE_ACOUSTIC_SUBSTEPS[] = enabled)
+
+function parse_capture_env(value)
+    normalized = lowercase(strip(value))
+    normalized in ("true", "1", "yes") && return true
+    normalized in ("false", "0", "no", "") && return false
+    throw(ArgumentError("Invalid BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS value $(repr(value)); expected true/false, 1/0, or yes/no"))
+end
+
+acoustic_graph_cache(grid) = capture_acoustic_substeps() && supports_graphs(architecture(grid)) ? GraphCache() : nothing
+acoustic_graph_cache(::MultiRegionGrids) = nothing
+acoustic_graph_cache(::MutableGridOfSomeKind) = nothing
 
 # One layer of faces per panel edge, where the halo fill of the time-averaged velocities is replaced
 seam_face_velocity_storage(grid) = nothing
@@ -2063,11 +2085,27 @@ end
 # The substeps run under `ReactantCore.@trace`: a plain loop on ordinary arrays, a single traced
 # `while` loop under Reactant, so the compiled program holds one copy of the substep body rather
 # than `Nτ`. Reverse-mode differentiation of that loop caches a minimal cut of its values (`mincut`).
-function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
+function run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
     @trace mincut=true track_numbers=false for n in 1:Nτ
         acoustic_substep!(model, substepper, stage, advection, n)
     end
     finish_horizontal_momentum_perturbations!(model, substepper, stage)
+    return nothing
+end
+
+function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
+    if isnothing(substepper.graph_cache)
+        run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
+    else
+        # `stage.U⁰` is only read during open-boundary relaxation; omit it otherwise so
+        # iteration-varying `StageStartState` rounding keys do not thrash the cache.
+        open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
+        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval,
+               open_boundary_start_state, model, model.timestepper.Gⁿ, advection)
+        execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
+            run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
+        end
+    end
     return nothing
 end
 

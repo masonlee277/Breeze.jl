@@ -61,8 +61,6 @@ function load_kernel_compile_hints_from_env!(hints::KernelCompileHints = kernel_
     return hints
 end
 
-__init__() = (load_kernel_compile_hints_from_env!(); nothing)
-
 const Float32FastMathKernels = Union{
     typeof(AtmosphereModels._compute_auxiliary_thermodynamic_variables!),
     typeof(AtmosphereModels._add_sedimentation_tendency!),

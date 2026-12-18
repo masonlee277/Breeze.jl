@@ -4,7 +4,6 @@ export div_ρUc,
        bottom_advective_tracer_flux
 
 using Oceananigans.Advection:
-    Advection as OceananigansAdvection,
     _advective_tracer_flux_x,
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
@@ -32,8 +31,6 @@ using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δz�
 using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
-
-using Breeze.TimeSteppers: MassConsistentVelocity
 
 using ..AtmosphereModels:
     AtmosphereModels,
@@ -105,28 +102,9 @@ Adapt.adapt_structure(to, v::ExplicitVerticalVelocity) =
     @inbounds explicit_velocity_scaleᶜᶜᶠ(i, j, k, v.grid, v.advection_scheme, v.time_discretization,
                                          v.vertical_velocity) * v.vertical_velocity[i, j, k]
 
-# A velocity that is the explicitly transported one already is taken as it is: where the explicit
-# fraction is limited, scaling it again would take off what it adds to the limited velocity.
-@inline OceananigansAdvection.explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, ::AdaptiveVerticallyImplicitDiscretization,
-                                                        ::ExplicitVerticalVelocity{<:Any, <:Any, <:Any, <:MassConsistentVelocity}) = one(grid)
-
-# Disambiguates against the `ZeroField` shortcut above.
-@inline AtmosphereModels.div_ρUc(i, j, k, grid, ::BoundsPreservingAVIDWENO, ρ, U, ::ZeroField) = zero(grid)
-
-# Without the s-scaled velocity the bounded path transported 1 + (1 - s) times: a full
-# explicit flux plus the implicit remainder (issue #913). Horizontal fluxes stay explicit.
-@inline function AtmosphereModels.div_ρUc(i, j, k, grid, advection::BoundsPreservingAVIDWENO, ρ, U, c)
-    wᵉ = ExplicitVerticalVelocity(grid, advection, time_discretization(advection), U.w)
-    div_x = bounded_tracer_flux_divergence_x(i, j, k, grid, advection, ρ, U.u, c)
-    div_y = bounded_tracer_flux_divergence_y(i, j, k, grid, advection, ρ, U.v, c)
-    div_z = bounded_tracer_flux_divergence_z(i, j, k, grid, advection, ρ, wᵉ, c)
-    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (div_x + div_y + div_z)
-end
-
 # The vertical velocity the bounded flux functions below transport with: the velocity itself
-# for an explicit scheme, its s-scaled explicit fraction under adaptive implicit vertical
-# advection (the same `ExplicitVerticalVelocity` the bounded divergence uses, so the scaling is
-# applied exactly once).
+# for an explicit scheme, or its s-scaled explicit fraction under adaptive implicit vertical
+# advection.
 @inline explicit_vertical_velocity(advection, grid, w) = w
 @inline explicit_vertical_velocity(advection::BoundsPreservingAVIDWENO, grid, w) =
     ExplicitVerticalVelocity(grid, advection, time_discretization(advection), w)

@@ -432,7 +432,7 @@ end
 # The fewest particles a unit of ice mass can be carried by: the inverse mean particle mass at
 # the tabulated lower λ bound, where the particles are the largest the scheme admits.
 @inline minimum_ice_number_per_mass(limiter::IceLambdaLimiter, prep, qⁱ_total) =
-    evaluate_at(limiter.large_q, prep)
+    limiter.large_q(prep)
 
 # Un-materialized scheme: no size bound.
 @inline minimum_ice_number_per_mass(::IceLambdaLimiter{Nothing, Nothing}, prep, qⁱ_total) = zero(qⁱ_total)
@@ -440,7 +440,7 @@ end
 # The most particles a unit of ice mass can be carried by: the inverse mean particle mass at
 # the tabulated upper λ bound, where the particles are the smallest the scheme admits.
 @inline maximum_ice_number_per_mass(limiter::IceLambdaLimiter, prep, qⁱ_total) =
-    evaluate_at(limiter.small_q, prep)
+    limiter.small_q(prep)
 
 @inline maximum_ice_number_per_mass(::IceLambdaLimiter{Nothing, Nothing}, prep, qⁱ_total) = oftype(qⁱ_total, Inf)
 
@@ -507,8 +507,7 @@ end
 end
 
 # Bulk ice density from Table 1 at the diagnostic-population bracket.
-@inline ice_mean_density(bulk::IceBulk, prep::PreparedInterpolation) =
-    evaluate_at(bulk.mean_density, prep)
+@inline ice_mean_density(bulk::IceBulk, prep::PreparedInterpolation) = bulk.mean_density(prep)
 
 #####
 ##### Ice shape parameter (μⁱ) from Table 1

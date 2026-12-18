@@ -68,9 +68,10 @@ table lookups.
 
     # Same λʳ the process rates use.
     log_slope = log10(rain_slope_parameter(qʳ₊, nʳ, parameters))
+    prep = prepare_interpolation(p3.rain.velocity_mass, log_slope)
 
-    mass_weighted_velocity = p3.rain.velocity_mass(log_slope) * ρ_correction
-    number_weighted_velocity = p3.rain.velocity_number(log_slope) * ρ_correction
+    mass_weighted_velocity = p3.rain.velocity_mass(prep) * ρ_correction
+    number_weighted_velocity = p3.rain.velocity_number(prep) * ρ_correction
     active = qʳ₊ >= p3.minimum_mass_mixing_ratio
 
     return RainTerminalVelocities{FT}(ifelse(active, mass_weighted_velocity, zero(FT)),
@@ -121,11 +122,11 @@ and [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     return ifelse(active, velocity, zero(FT))
 end
 
-@inline function ice_terminal_velocity_mass_weighted(p3, qⁱ, lookups::P3IceLookups)
+@inline function ice_terminal_velocity_mass_weighted(p3, qⁱ, lookups::P3IceLookups,
+                                                     tabulated_velocity = p3.ice.fall_speed.mass_weighted(lookups.prep))
     FT = typeof(qⁱ)
     qⁱ₊ = max(0, qⁱ)
-    velocity = tabulated_fall_speed(p3.ice.fall_speed.mass_weighted, lookups.prep,
-                                    lookups.ρ_correction)
+    velocity = tabulated_velocity * lookups.ρ_correction
     active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
     return ifelse(active, velocity, zero(FT))
 end
@@ -138,7 +139,7 @@ end
 
 # Bracketed variant: reuse the interpolation indices and skip the log/clamp setup.
 @inline tabulated_fall_speed(table::P3Table4D, prep::PreparedInterpolation, ρ_correction) =
-    evaluate_at(table, prep) * ρ_correction
+    table(prep) * ρ_correction
 
 # Concrete return struct, so the pair stays one isbits value on the GPU.
 struct IceTerminalVelocities{FT}
@@ -187,8 +188,13 @@ speed framework.
 
     ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ)
 
-    velocities = fused_fall_speeds(fs.mass_weighted, fs.number_weighted,
-                                    m̄, Fᶠ, Fˡ, ρᶠ, ρ_correction, parameters)
+    velocities = if isnothing(p3.ice.packed)
+        fused_fall_speeds(fs.mass_weighted, fs.number_weighted, m̄, Fᶠ, Fˡ, ρᶠ, ρ_correction, parameters)
+    else
+        prep = ice_table_bracket(p3.ice.packed.fall_speed, m̄, Fᶠ, Fˡ, ρᶠ, parameters.floors)
+        v_mass, v_num = p3.ice.packed.fall_speed(prep)
+        IceTerminalVelocities{FT}(v_mass * ρ_correction, v_num * ρ_correction)
+    end
     active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
     return IceTerminalVelocities{FT}(
         ifelse(active, velocities.mass_weighted, zero(FT)),
@@ -199,7 +205,7 @@ end
 # Fast path: both tables are 4D (the supported P3 configuration with loaded tables).
 # Interpolation indices for (log_m, Fᶠ, Fˡ, ρᶠ) are shared across the two reads.
 @inline function fused_fall_speeds(mass_table::P3Table4D, number_table::P3Table4D,
-                                    m̄, Fᶠ, Fˡ, ρᶠ, ρ_correction, parameters)
+                                   m̄, Fᶠ, Fˡ, ρᶠ, ρ_correction, parameters)
     FT = typeof(m̄)
     prep = ice_table_bracket(mass_table, m̄, Fᶠ, Fˡ, ρᶠ, parameters.floors)
     return IceTerminalVelocities{FT}(

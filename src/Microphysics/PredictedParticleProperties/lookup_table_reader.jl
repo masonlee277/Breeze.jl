@@ -9,7 +9,7 @@
 
 export read_lookup_tables
 
-using Oceananigans.Architectures: CPU, on_architecture
+using Oceananigans.Architectures: CPU
 using Oceananigans.Utils: TabulatedFunction
 
 #####
@@ -72,10 +72,12 @@ function read_lookup_tables(directory::AbstractString;
     # Build TabulatedFunction objects
     ice_tables_4d = build_table_1_functions(table1_fields, FT, arch)
     rain_ice_tables = build_table_2_functions(table2_fields, FT, arch)
+    packed_tables = on_architecture(arch, build_packed_ice_tables(table1_fields, table2_fields, FT))
 
     # Build Ice with tabulated fields
     ice = build_ice_properties_from_tables(ice_tables_4d, rain_ice_tables, FT;
-                                           thermodynamic_constants)
+                                           thermodynamic_constants,
+                                           packed = packed_tables)
 
     # Resolved before the rain tabulation below, which needs its floors.
     cloud = isnothing(cloud) ? CloudDroplets(FT) : cloud
@@ -137,12 +139,59 @@ function build_table_2_functions(table2_fields::Dict, FT::Type, arch)
     return result
 end
 
+function pack_table_arrays(arrays::Tuple, ranges, arch, wrap)
+    M = length(arrays)
+    first_array = first(arrays)
+    FT = eltype(first_array)
+    N = ndims(first_array)
+    dims = size(first_array)
+    packed = Array{NTuple{M, FT}, N}(undef, dims)
+    for I in CartesianIndices(dims)
+        @inbounds packed[I] = ntuple(m -> arrays[m][I], Val(M))
+    end
+    return wrap(make_lookup_table(packed, ranges, arch))
+end
+
+function build_packed_ice_tables(table1_fields::Dict, table2_fields::Dict, FT::Type)
+    ranges4 = ice_integrals_axes(FT)
+    ranges5 = rain_ice_collection_axes(FT)
+    pad = zeros(FT, size(table1_fields[:small_q]))
+
+    diagnostic = pack_table_arrays(
+        (table1_fields[:small_q], table1_fields[:large_q], table1_fields[:mean_density], pad),
+        ranges4, CPU(), RimeDensityIndexedTable4D)
+    ventilation = pack_table_arrays(
+        (table1_fields[:ventilation], table1_fields[:enhanced_ventilation]),
+        ranges4, CPU(), RimeDensityIndexedTable4D)
+    melting = pack_table_arrays(
+        (table1_fields[:small_ice_ventilation_constant],
+         table1_fields[:small_ice_ventilation_reynolds],
+         table1_fields[:large_ice_ventilation_constant],
+         table1_fields[:large_ice_ventilation_reynolds]),
+        ranges4, CPU(), RimeDensityIndexedTable4D)
+    process = pack_table_arrays(
+        (table1_fields[:aggregation],
+         table1_fields[:cloud_collection],
+         table1_fields[:mass_weighted],
+         table1_fields[:shedding]),
+        ranges4, CPU(), RimeDensityIndexedTable4D)
+    fall_speed = pack_table_arrays(
+        (table1_fields[:mass_weighted], table1_fields[:number_weighted]),
+        ranges4, CPU(), RimeDensityIndexedTable4D)
+    rain_ice = pack_table_arrays(
+        (table2_fields[:rain_mass], table2_fields[:rain_number]),
+        ranges5, CPU(), RimeDensityIndexedTable5D)
+
+    return P3PackedIceTables(diagnostic, ventilation, melting, process, fall_speed, rain_ice)
+end
+
 #####
 ##### Build Ice from the tabulated ice integrals
 #####
 
 function build_ice_properties_from_tables(ice_4d, rain_ice, FT;
-                                          thermodynamic_constants = ThermodynamicConstants(FT))
+                                          thermodynamic_constants = ThermodynamicConstants(FT),
+                                          packed = nothing)
     # Start from default Ice for physical constants
     ice_base = IceParticles(FT; thermodynamic_constants)
 
@@ -200,7 +249,8 @@ function build_ice_properties_from_tables(ice_4d, rain_ice, FT;
         bulk,
         collection,
         lambda_limiter,
-        ice_rain_coll)
+        ice_rain_coll,
+        packed)
 end
 
 #####

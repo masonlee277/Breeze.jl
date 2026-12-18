@@ -14,7 +14,6 @@
 ##### coordinate transform on evaluation.
 #####
 
-using Oceananigans.Architectures: CPU, on_architecture
 using Oceananigans.Utils: TabulatedFunction
 
 #####
@@ -167,18 +166,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Build a one- through five-dimensional `TabulatedFunction` directly from a
 pre-computed data array and axis ranges.
 """
-function make_lookup_table(data::Array{FT, N}, ranges, arch) where {FT, N}
-    # Oceananigans owns the call methods for one- through five-dimensional
-    # `TabulatedFunction` objects; nothing evaluates a table beyond that.
-    1 ≤ N ≤ 5 || throw(ArgumentError("lookup tables support 1 to 5 dimensions, received $N"))
-    points = size(data)
-    inv_delta = map(ranges, points) do (lo, hi), n
-        ifelse(n == 1, zero(FT), FT(1) / ((FT(hi) - FT(lo)) / (n - 1)))
-    end
-    gpu_data = on_architecture(arch, data)
-    return TabulatedFunction{N, Nothing, typeof(gpu_data), typeof(ranges), typeof(inv_delta)}(
-        nothing, gpu_data, ranges, inv_delta)
-end
+make_lookup_table(data::AbstractArray, ranges, arch) = TabulatedFunction(data, arch; range=ranges)
 
 function ice_integrals_axes(FT)
     # Axes: (log_mass, Fᶠ, Fˡ, rime-density index). The two mass fractions span

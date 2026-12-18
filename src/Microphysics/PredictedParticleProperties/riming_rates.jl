@@ -49,7 +49,8 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
 @inline function cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ,
                                             temperature_active,
                                             qʷⁱ = zero(typeof(qⁱ)),
-                                            lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ))
+                                            lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ),
+                                            collection_kernel = p3.ice.collection.cloud_collection(lookups.prep))
     FT = typeof(qᶜˡ)
     parameters = p3.process_rates
 
@@ -62,10 +63,6 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
     active = temperature_active &
              (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
              (qⁱ_total >= p3.minimum_mass_mixing_ratio)
-
-    # Number-normalized cloud-water collection kernel ⟨A×𝕎⟩ from the lookup table,
-    # ∫ 𝕎(D) A(D) N'(D) dD / ∫ N'(D) dD, with E=1.
-    collection_kernel = evaluate_at(p3.ice.collection.cloud_collection, lookups.prep)
 
     # Collection rate = E × qc × ni × ρ × rhofaci × ⟨A×𝕎⟩
     rate = ℂʳⁱᵐᵉ₁ * qᶜˡ₊ * nⁱ₊ * ρ * lookups.ρ_correction * collection_kernel
@@ -221,7 +218,7 @@ PSD-integrated number-weighted kernel.
     # Use Table 2 (double-PSD kernel) for ice-rain collection. The table stores the
     # double-PSD integrals with N₀ʳ factored out, so each rate is
     # kernel × N₀ʳ × nⁱ × ρ × (density correction) × E, with N₀ʳ = nʳ λʳ at μʳ = 0.
-    mass_kernel, number_kernel = ice_rain_collection_lookup(p3.ice.ice_rain,
+    mass_kernel, number_kernel = ice_rain_collection_lookup(p3.ice,
                                                             m_mean, λʳ, Fᶠ, Fˡ, ρᶠ)
 
     Nʳ₀ = nʳ_bounded * λʳ

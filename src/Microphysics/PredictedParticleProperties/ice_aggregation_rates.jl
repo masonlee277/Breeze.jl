@@ -1,14 +1,12 @@
-@inline function ice_rain_collection_lookup(table::IceRainCollection,
-                                            m̄, λr, Fᶠ, Fˡ, ρᶠ)
-    log_m = log10(m̄)
-    log_λ = log10(λr)
-    # Both rain-ice tables share `(log_m, log_λ, Fᶠ, Fˡ, ρᶠ)` axes
-    # by construction, so prep indices once and reuse across evaluations.
-    prep = prepare_interpolation(table.mass, log_m, log_λ, Fᶠ, Fˡ, ρᶠ)
-    # The table stores rain-ice mass and number kernels as log10;
-    # exponentiate to recover physical values.
-    return exp10(evaluate_at(table.mass, prep)),
-           exp10(evaluate_at(table.number, prep))
+@inline function ice_rain_collection_lookup(ice::IceParticles, m̄, λr, Fᶠ, Fˡ, ρᶠ)
+    isnothing(ice.packed) && return ice_rain_collection_lookup(ice.ice_rain, m̄, λr, Fᶠ, Fˡ, ρᶠ)
+    mass_log, number_log = ice.packed.rain_ice(log10(m̄), log10(λr), Fᶠ, Fˡ, ρᶠ)
+    return exp10(mass_log), exp10(number_log)
+end
+
+@inline function ice_rain_collection_lookup(table::IceRainCollection, m̄, λr, Fᶠ, Fˡ, ρᶠ)
+    prep = prepare_interpolation(table.mass, log10(m̄), log10(λr), Fᶠ, Fˡ, ρᶠ)
+    return exp10(table.mass(prep)), exp10(table.number(prep))
 end
 
 #####
@@ -52,7 +50,8 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
 - Rate of ice number loss [1/kg/s] (positive magnitude; sign applied in tendency assembly)
 """
 @inline function ice_aggregation_rate(p3, qⁱ, nⁱ, T, Fᶠ, ρᶠ, ρ, qʷⁱ = zero(typeof(qⁱ)),
-                                      lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ))
+                                      lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ),
+                                      aggregation_kernel_value = p3.ice.collection.aggregation(lookups.prep))
     FT = typeof(qⁱ)
     parameters = p3.process_rates
 
@@ -78,9 +77,6 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     # Eii_fact = 1 for Fᶠ<0.6, a linear ramp to 0 for 0.6≤Fᶠ<0.9, and 0 for Fᶠ≥0.9
     rime_fraction_factor = clamp(1 - (Fᶠ - ℂᵃᵍᵍʳ₅) / (ℂᵃᵍᵍʳ₆ - ℂᵃᵍᵍʳ₅), 0, 1)
     aggregation_efficiency *= rime_fraction_factor
-
-    # PSD-integrated self-collection kernel (E-free) from lookup table.
-    aggregation_kernel_value = evaluate_at(p3.ice.collection.aggregation, lookups.prep)
 
     # Collection kernel with temperature-dependent sticking efficiency
     mean_collection_kernel = aggregation_efficiency * aggregation_kernel_value

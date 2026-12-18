@@ -368,10 +368,13 @@ end
     qᶜˡ = ℳ.qᶜˡ
     qʳ = ℳ.qʳ
 
+    aggregation_kernel, cloud_collection_kernel, fall_speed_kernel, shedding_kernel =
+        lookup_process_integrals(p3.ice.packed, p3.ice, lookups.prep)
+
     # =========================================================================
     # Aggregation
     # =========================================================================
-    aggregation = ice_aggregation_rate(p3, qⁱ, nⁱ, T, Fᶠ, ρᶠ, ρ, qʷⁱ, lookups)
+    aggregation = ice_aggregation_rate(p3, qⁱ, nⁱ, T, Fᶠ, ρᶠ, ρ, qʷⁱ, lookups, aggregation_kernel)
 
     # Global ice number limiter, expressed as a tendency on the *raw* prognostic
     # ℳ.nⁱ rather than on the locally pre-capped `state.nⁱ`, which is already
@@ -387,7 +390,8 @@ end
     # evaluated once with the gate open and split by temperature here, rather than
     # called twice with complementary gates.
     below_freezing = T <= T₀
-    cloud_collection = cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, true, qʷⁱ, lookups)
+    cloud_collection = cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, true, qʷⁱ,
+                                                  lookups, cloud_collection_kernel)
     cloud_riming = ifelse(below_freezing, cloud_collection, zero(FT))
     cloud_riming_number = cloud_riming_number_rate(p3, qᶜˡ, Nᶜˡ, ρ, cloud_riming)
     # Mass and number share one Table 2 read.
@@ -403,7 +407,7 @@ end
     # The fall speed is read at the shared Table-1 bracket, which is indexed with the
     # total ice mass.
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
-    𝕎ⁱ = ice_terminal_velocity_mass_weighted(p3, qⁱ_total, lookups)
+    𝕎ⁱ = ice_terminal_velocity_mass_weighted(p3, qⁱ_total, lookups, fall_speed_kernel)
     new_rime_density = rime_density(p3, qᶜˡ, cloud_riming, T, 𝕎ⁱ, ρ, constants, transport, μᶜˡ, λᶜˡ)
 
     # =========================================================================
@@ -458,7 +462,7 @@ end
     # =========================================================================
     # Shedding and refreezing
     # =========================================================================
-    shedding = shedding_rate(p3, qʷⁱ, nⁱ, Fᶠ, Fˡ, lookups)
+    shedding = shedding_rate(p3, qʷⁱ, nⁱ, Fᶠ, Fˡ, lookups, shedding_kernel)
     shedding_number = shedding_number_rate(p3, shedding)
     refreezing = refreezing_rate_from_capacity(p3, qʷⁱ, raw_freezing_capacity)
     shedding = ifelse(tracks_liquid_on_ice(parameters), shedding, zero(FT))

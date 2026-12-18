@@ -1080,3 +1080,115 @@ linearization_solvers(FT) = test_sweep((NewtonSolver(FT), temperature_solver_var
     end
     Oceananigans.defaults.FloatType = old_FT
 end
+
+@testset "Acoustic substep graph capture" begin
+    FT = Float32
+    old_FT = Oceananigans.defaults.FloatType
+    old_capture = Breeze.CompressibleEquations.capture_acoustic_substeps()
+    Oceananigans.defaults.FloatType = FT
+    try
+        # Public SplitExplicitTimeDiscretization docstring remains intact
+        td_doc = string(@doc SplitExplicitTimeDiscretization)
+        @test !occursin("No documentation found", td_doc)
+        @test occursin("SplitExplicitTimeDiscretization", td_doc)
+
+        # Environment flag parsing (case-insensitive)
+        parse_env = Breeze.CompressibleEquations.parse_capture_env
+        for truthy in ("true", "TRUE", "1", "yes", " Yes ")
+            @test parse_env(truthy)
+        end
+        for falsy in ("false", "FALSE", "0", "no", "")
+            @test !parse_env(falsy)
+        end
+        @test_throws ArgumentError parse_env("maybe")
+
+        grid = RectilinearGrid(default_arch, FT; size = (8, 8, 8), halo = (4, 4, 4),
+                               x = (0, 8_000), y = (0, 8_000), z = (0, 8_000),
+                               topology = (Periodic, Periodic, Bounded))
+
+        function build_model(grid; capture, substeps = nothing, timestepper = :AcousticRungeKutta3,
+                             timestepper_kwargs = NamedTuple(), boundary_conditions = NamedTuple())
+            Breeze.CompressibleEquations.capture_acoustic_substeps!(capture)
+            td = SplitExplicitTimeDiscretization(FT; substeps)
+            dynamics = CompressibleDynamics(td; reference_potential_temperature = FT(300))
+            model = AtmosphereModel(grid; dynamics, timestepper, timestepper_kwargs,
+                                    boundary_conditions,
+                                    thermodynamic_constants = ThermodynamicConstants(FT))
+            set_discrete_reference_state!(model)
+            θ₀(x, y, z) = FT(300) + FT(1.5) * exp(-((x - FT(4_000))^2 + (y - FT(4_000))^2 + (z - FT(3_000))^2) / FT(2_000)^2)
+            set!(model; θ = θ₀, u = FT(5))
+            return model
+        end
+
+        function assert_bitwise_equal(captured, eager)
+            for (name, field_eager) in pairs(Oceananigans.prognostic_fields(eager))
+                field_captured = Oceananigans.prognostic_fields(captured)[name]
+                @test all(Array(interior(field_captured)) .=== Array(interior(field_eager)))
+            end
+        end
+
+        # Fixed substeps = 6 with one-shot varying Δt (2-hit admission avoids cache churn),
+        # followed by repeated fixed Δt (captures and replays) and a second fixed Δt.
+        eager = build_model(grid; capture = false, substeps = 6)
+        captured = build_model(grid; capture = true, substeps = 6)
+
+        @test isnothing(eager.timestepper.substepper.graph_cache)
+        if Oceananigans.Utils.supports_graphs(default_arch)
+            @test captured.timestepper.substepper.graph_cache isa Oceananigans.Utils.GraphCache
+        else
+            @test isnothing(captured.timestepper.substepper.graph_cache)
+        end
+
+        for Δt in (FT(1.5), FT(2.25), FT(3.0))
+            time_step!(eager, Δt)
+            time_step!(captured, Δt)
+        end
+        assert_bitwise_equal(captured, eager)
+        Oceananigans.Utils.supports_graphs(default_arch) &&
+            @test length(captured.timestepper.substepper.graph_cache) == 0
+
+        for Δt in (FT(2), FT(2), FT(2), FT(3.5), FT(3.5), FT(3.5))
+            time_step!(eager, Δt)
+            time_step!(captured, Δt)
+        end
+        assert_bitwise_equal(captured, eager)
+        Oceananigans.Utils.supports_graphs(default_arch) &&
+            @test length(captured.timestepper.substepper.graph_cache) == 6
+
+        # Time-dependent lateral open boundary conditions
+        open_grid = RectilinearGrid(default_arch, FT; size = (8, 8, 8), halo = (4, 4, 4),
+                                    x = (0, 8_000), y = (0, 8_000), z = (0, 8_000),
+                                    topology = (Bounded, Periodic, Bounded))
+        inflow_u(y, z, t) = convert(typeof(t), 2) + convert(typeof(t), 1//2) * sin(convert(typeof(t), 1//5) * t)
+        inflow_ρ(y, z, t) = convert(typeof(t), 11//10) + convert(typeof(t), 1//1000) * cos(convert(typeof(t), 1//5) * t)
+        open_bcs = (; ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(inflow_u),
+                                                   east = NormalFlowBoundaryCondition(inflow_u)),
+                      ρᵈ = FieldBoundaryConditions(west = ValueBoundaryCondition(inflow_ρ),
+                                                   east = ValueBoundaryCondition(inflow_ρ)))
+        eager_open = build_model(open_grid; capture = false, substeps = 6, boundary_conditions = open_bcs)
+        captured_open = build_model(open_grid; capture = true, substeps = 6, boundary_conditions = open_bcs)
+        for Δt in (FT(2), FT(2), FT(2), FT(2))
+            time_step!(eager_open, Δt)
+            time_step!(captured_open, Δt)
+        end
+        assert_bitwise_equal(captured_open, eager_open)
+
+        # MultirateInfinitesimalStep (:ConvexLinearMIS6) + StochasticRounding on fixed Δt:
+        # stage.U⁰ rounding keys must not thrash the cache (all 6 stages stay cached).
+        mis_kwargs = (; coefficients = :ConvexLinearMIS6, rounding = StochasticRounding(seed = 42))
+        eager_mis = build_model(grid; capture = false, substeps = 6,
+                                timestepper = :MultirateInfinitesimalStep, timestepper_kwargs = mis_kwargs)
+        captured_mis = build_model(grid; capture = true, substeps = 6,
+                                   timestepper = :MultirateInfinitesimalStep, timestepper_kwargs = mis_kwargs)
+        for _ in 1:4
+            time_step!(eager_mis, FT(2))
+            time_step!(captured_mis, FT(2))
+        end
+        assert_bitwise_equal(captured_mis, eager_mis)
+        Oceananigans.Utils.supports_graphs(default_arch) &&
+            @test length(captured_mis.timestepper.substepper.graph_cache) == 6
+    finally
+        Breeze.CompressibleEquations.capture_acoustic_substeps!(old_capture)
+        Oceananigans.defaults.FloatType = old_FT
+    end
+end

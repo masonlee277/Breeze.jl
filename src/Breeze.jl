@@ -339,4 +339,10 @@ using .VerticalGrids
 include("single_column_mode.jl")
 using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
+function __init__()
+    enabled = CompressibleEquations.parse_capture_env(get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"))
+    CompressibleEquations.capture_acoustic_substeps!(enabled)
+    return nothing
+end
+
 end # module Breeze

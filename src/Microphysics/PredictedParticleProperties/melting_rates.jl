@@ -68,11 +68,12 @@ where:
     # fallback mean mass only has to sit inside the table's mass axis.
     m_mean = safe_divide(qⁱ_total, max(0, nⁱ), FT(floors.mean_particle_mass_fallback))
     ρ_correction = ice_air_density_correction(parameters, p3.ice.fall_speed.reference_air_density, ρ)
-    prep = ice_table_bracket(p3.ice.deposition.small_ice_ventilation_constant,
-                             m_mean, Fᶠ, Fˡ, ρᶠ, floors)
+    ref_table = isnothing(p3.ice.packed) ? p3.ice.deposition.small_ice_ventilation_constant : p3.ice.packed.melting
+    prep = ice_table_bracket(ref_table, m_mean, Fᶠ, Fˡ, ρᶠ, floors)
+    small_c, small_re, large_c, large_re = lookup_melting_integrals(p3.ice.packed, p3.ice, prep)
 
-    return ice_melting_at_bracket(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
-                                  ρ_correction, prep)
+    return ice_melting_from_ventilation(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
+                                        ρ_correction, small_c, small_re, large_c, large_re)
 end
 
 # Shared body. With `P3IceLookups` the bracket floors `nⁱ` at `floors.number_scale` where the
@@ -80,8 +81,8 @@ end
 # below it the melt rate `nⁱ₊ × dm/dt` is negligible.
 # The total density `ρ` weights the vapor-diffusion heat flux; the freezing-point saturation
 # fraction is evaluated at the thermodynamic state density `ρᵗʰ`.
-@inline function ice_melting_at_bracket(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
-                                        ρ_correction, prep)
+@inline function ice_melting_from_ventilation(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
+                                              ρ_correction, small_c, small_re, large_c, large_re)
     FT = typeof(qⁱ)
     parameters = p3.process_rates
 
@@ -104,17 +105,10 @@ end
 
     q_sat0 = freezing_point_saturation_mass_fraction(constants, T₀, ρᵗʰ)
 
-    # Use the dry-ice PSD ventilation tables (small + large) for melting. The total
-    # Ventilation/VentilationEnhanced tables use the wet-ice PSD and are not
-    # appropriate for melting (they are not flagged as melting integrals during
-    # table generation, so they are not evaluated over the dry-ice PSD).
-    # All 4 tables share Table-1 axes, so they are read at the one bracket `prep`.
-    dep = p3.ice.deposition
+    # Use the dry-ice PSD ventilation tables (small + large) for melting.
     sc_corr = ventilation_sc_correction(ν, Dᵛ, ρ_correction, parameters.floors)
-    small = evaluate_at(dep.small_ice_ventilation_constant, prep) +
-            sc_corr * evaluate_at(dep.small_ice_ventilation_reynolds, prep)
-    large = evaluate_at(dep.large_ice_ventilation_constant, prep) +
-            sc_corr * evaluate_at(dep.large_ice_ventilation_reynolds, prep)
+    small = small_c + sc_corr * small_re
+    large = large_c + sc_corr * large_re
     ventilated_capacitance = small + large
 
     # Heat flux terms (Eq. 44 from MM15a)
@@ -193,9 +187,10 @@ end
 # Shared-lookup variant used by `p3_phase1_rates`.
 @inline function ice_melting_rates(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
                                    lookups::P3IceLookups)
+    small_c, small_re, large_c, large_re = lookup_melting_integrals(p3.ice.packed, p3.ice, lookups.prep)
     total_melt, small, large =
-        ice_melting_at_bracket(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
-                               lookups.ρ_correction, lookups.prep)
+        ice_melting_from_ventilation(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
+                                     lookups.ρ_correction, small_c, small_re, large_c, large_re)
     return partition_melting(total_melt, small, large)
 end
 

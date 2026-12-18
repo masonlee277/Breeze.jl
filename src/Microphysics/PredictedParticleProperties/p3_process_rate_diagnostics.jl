@@ -96,7 +96,7 @@ function P3ProcessRate(model, p3, names)
     end
 
     # The P3 microphysical state reads only the vertical velocity
-    kernel = P3ProcessRateKernelFunction{names}(p3, p3_process_rate_fields(p3, model.microphysical_fields),
+    kernel = P3ProcessRateKernelFunction{names}(p3_kernel_microphysics(p3), p3_process_rate_fields(p3, model.microphysical_fields),
                                                 model.formulation, model.dynamics,
                                                 model.thermodynamic_constants,
                                                 AM.total_density(model.dynamics),

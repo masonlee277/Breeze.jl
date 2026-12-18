@@ -432,13 +432,15 @@ end
     return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, δqᵛ⁺ˡ, nᵃ, w)
 end
 
-# Bounded ice moments plus the Table-1 bracket (`prep`) of the diagnostic population, which
-# the λ-limiter and the mean-density read share.
-struct P3IceMoments{FT, P}
+# Bounded ice moments plus the diagnostic Table-1 quantities read at the same bracket
+# (λ-limiter bounds per unit mass and bulk mean ice density).
+struct P3IceMoments{FT}
     qⁱ_total :: FT
     nⁱ_diagnostic :: FT
     nⁱ :: FT
-    prep :: P
+    nⁱ_minimum_per_mass :: FT
+    nⁱ_maximum_per_mass :: FT
+    ρ_mean :: FT
 end
 
 struct P3IceMomentBounds{FT}
@@ -446,6 +448,22 @@ struct P3IceMomentBounds{FT}
     nⁱ_diagnostic :: FT
     nⁱ :: FT
     ρ_mean :: FT
+end
+
+@inline function lookup_diagnostic_ice_tables(packed::P3PackedIceTables, ice, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors)
+    m_mean = mean_total_ice_mass(qⁱ_total, zero(qⁱ_total), nⁱ, floors)
+    prep = ice_table_bracket(packed.diagnostic, m_mean, Fᶠ, Fˡ, ρᶠ, floors)
+    nⁱ_max_per_mass, nⁱ_min_per_mass, ρ_mean, _ = packed.diagnostic(prep)
+    return nⁱ_min_per_mass, nⁱ_max_per_mass, ρ_mean
+end
+
+@inline function lookup_diagnostic_ice_tables(::Nothing, ice, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors)
+    limiter = ice.lambda_limiter
+    prep = diagnostic_ice_bracket(limiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors)
+    nⁱ_min_per_mass = minimum_ice_number_per_mass(limiter, prep, qⁱ_total)
+    nⁱ_max_per_mass = maximum_ice_number_per_mass(limiter, prep, qⁱ_total)
+    ρ_mean = isnothing(ice.bulk.mean_density) ? zero(qⁱ_total) : ice_mean_density(ice.bulk, prep)
+    return nⁱ_min_per_mass, nⁱ_max_per_mass, ρ_mean
 end
 
 @inline function p3_ice_moments(p3::P3, ρ, qⁱ_raw, nⁱ_raw, Fᶠ, Fˡ, ρᶠ)
@@ -457,19 +475,19 @@ end
     nⁱ_global = min(max(0, nⁱ_raw),
                     p3.process_rates.maximum_ice_number_density / ρ)
     nⁱ_diagnostic = max(nⁱ_global, p3.minimum_number_mixing_ratio)
-    limiter = p3.ice.lambda_limiter
-    prep = diagnostic_ice_bracket(limiter, qⁱ_total, nⁱ_diagnostic, Fᶠ, Fˡ, ρᶠ, floors)
-    nⁱ_bounded = bounded_ice_number(limiter, prep, qⁱ_total, nⁱ_diagnostic, floors)
-    nⁱ = ifelse(has_ice_mass, nⁱ_bounded, FT(0))
-    return P3IceMoments{FT, typeof(prep)}(qⁱ_total, nⁱ_diagnostic, nⁱ, prep)
+    nⁱ_min_per_mass, nⁱ_max_per_mass, ρ_mean =
+        lookup_diagnostic_ice_tables(p3.ice.packed, p3.ice, qⁱ_total, nⁱ_diagnostic, Fᶠ, Fˡ, ρᶠ, floors)
+    nⁱ_min = nⁱ_min_per_mass * qⁱ_total
+    nⁱ_max = ifelse(isfinite(nⁱ_max_per_mass), nⁱ_max_per_mass * qⁱ_total, oftype(qⁱ_total, Inf))
+    nⁱ = ifelse(has_ice_mass, clamp(nⁱ_diagnostic, nⁱ_min, nⁱ_max), zero(FT))
+    return P3IceMoments{FT}(qⁱ_total, nⁱ_diagnostic, nⁱ, nⁱ_min_per_mass, nⁱ_max_per_mass, ρ_mean)
 end
 
 @inline function p3_ice_moment_bounds(p3::P3, ρ, qⁱ_raw, nⁱ_raw, Fᶠ, Fˡ, ρᶠ)
     FT = typeof(ρ)
     moments = p3_ice_moments(p3, ρ, qⁱ_raw, nⁱ_raw, Fᶠ, Fˡ, ρᶠ)
-    ρ_mean = ice_mean_density(p3.ice.bulk, moments.prep)
     return P3IceMomentBounds{FT}(moments.qⁱ_total, moments.nⁱ_diagnostic,
-                                 moments.nⁱ, ρ_mean)
+                                 moments.nⁱ, moments.ρ_mean)
 end
 
 # The rime state is made consistent where it is read (`consistent_rime_state`, inside
@@ -572,7 +590,7 @@ end
 end
 
 # GPU-safe property structs (NamedTuples require jl_f_tuple on GPU).
-struct P3CoreIceProps{FT, P}
+struct P3CoreIceProps{FT}
     qᶠ :: FT
     bᶠ :: FT
     Fᶠ :: FT
@@ -585,8 +603,9 @@ struct P3CoreIceProps{FT, P}
     # Number diagnosed before the lambda limiter; the process payload combines it
     # with mean density to build the volume-equivalent diameter.
     nⁱ_diagnostic :: FT
-    # Table-1 bracket of the diagnostic population, for the mean-density read.
-    prep :: P
+    nⁱ_minimum_per_mass :: FT
+    nⁱ_maximum_per_mass :: FT
+    ρ_mean :: FT
 end
 
 struct P3FallSpeedProps{FT}
@@ -914,10 +933,13 @@ end
     Fˡ = liquid_fraction_on_ice(ℳ.qⁱ, qʷⁱ, p3.process_rates.floors)
     moments = p3_ice_moments(p3, ρ, qⁱ_raw, ℳ.nⁱ,
                              rime_state.Fᶠ, Fˡ, rime_state.ρᶠ)
-    return P3CoreIceProps{FT, typeof(moments.prep)}(rime_state.qᶠ, rime_state.bᶠ,
-                                                    rime_state.Fᶠ, Fˡ, rime_state.ρᶠ,
-                                                    moments.qⁱ_total, moments.nⁱ,
-                                                    moments.nⁱ_diagnostic, moments.prep)
+    return P3CoreIceProps{FT}(rime_state.qᶠ, rime_state.bᶠ,
+                              rime_state.Fᶠ, Fˡ, rime_state.ρᶠ,
+                              moments.qⁱ_total, moments.nⁱ,
+                              moments.nⁱ_diagnostic,
+                              moments.nⁱ_minimum_per_mass,
+                              moments.nⁱ_maximum_per_mass,
+                              moments.ρ_mean)
 end
 
 @inline function p3_fall_speed_properties(p3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)
@@ -936,12 +958,10 @@ end
     ice = p3_core_ice_properties(p3, ρ, ℳ)
     cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
     λʳ = rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates)
-    ρ_mean = ice_mean_density(p3.ice.bulk, ice.prep)
-    nⁱ_minimum_per_mass = minimum_ice_number_per_mass(p3.ice.lambda_limiter, ice.prep, ice.qⁱ_total)
-    nⁱ_maximum_per_mass = maximum_ice_number_per_mass(p3.ice.lambda_limiter, ice.prep, ice.qⁱ_total)
     return P3ProcessProps{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,
-                              ice.qⁱ_total, ice.nⁱ, ice.nⁱ_diagnostic, nⁱ_minimum_per_mass, nⁱ_maximum_per_mass,
-                              ρ_mean,
+                              ice.qⁱ_total, ice.nⁱ, ice.nⁱ_diagnostic,
+                              ice.nⁱ_minimum_per_mass, ice.nⁱ_maximum_per_mass,
+                              ice.ρ_mean,
                               cloud.Nᶜˡ, λʳ)
 end
 

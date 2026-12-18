@@ -231,6 +231,7 @@ include("rain_quadrature.jl")
 @adapt_architecture IceCollection
 @adapt_architecture IceLambdaLimiter
 @adapt_architecture IceRainCollection
+@adapt_architecture P3PackedIceTables
 @adapt_architecture IceParticles
 @adapt_architecture RainDrops
 @adapt_architecture PredictedParticlePropertiesMicrophysics

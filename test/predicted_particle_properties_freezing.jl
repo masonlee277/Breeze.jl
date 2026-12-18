@@ -9,8 +9,6 @@ using Breeze.Thermodynamics: ThermodynamicConstants, dry_air_gas_constant
 using Breeze.Microphysics.PredictedParticleProperties:
     chebyshev_gauss_nodes_weights,
     make_lookup_table,
-    prepare_interpolation,
-    evaluate_at,
     P3ProcessRates,
     compute_p3_process_rates,
     consistent_rime_state,
@@ -55,6 +53,7 @@ using Breeze.Thermodynamics:
 
 using Oceananigans: CPU, RectilinearGrid
 using Oceananigans.Fields: interior
+using Oceananigans.Utils: prepare_interpolation
 
 @testset "P3 Tabulated and Freezing" begin
 
@@ -88,25 +87,25 @@ using Oceananigans.Fields: interior
 
         # Grid points are reproduced exactly.
         x_grid = (0.0, 2.0, 1.5, 4 / 3, 2.5)
-        @test evaluate_at(table, prepare_interpolation(table, x_grid...)) ≈ exact(x_grid)
+        @test table(prepare_interpolation(table, x_grid...)) ≈ exact(x_grid)
 
         # So are interior points, since the tabulated function is multilinear.
         x_interior = (0.4, 1.1, 0.75, 2.9, 4.2)
-        @test evaluate_at(table, prepare_interpolation(table, x_interior...)) ≈ exact(x_interior)
+        @test table(prepare_interpolation(table, x_interior...)) ≈ exact(x_interior)
 
         # Out-of-range coordinates clamp to the axis bounds rather than extrapolate.
         x_above = (10.0, 1.1, 0.75, 2.9, 4.2)
         x_clamped = (1.0, 1.1, 0.75, 2.9, 4.2)
-        @test evaluate_at(table, prepare_interpolation(table, x_above...)) ≈ exact(x_clamped)
+        @test table(prepare_interpolation(table, x_above...)) ≈ exact(x_clamped)
 
         x_below = (0.4, -5.0, 0.75, 2.9, 4.2)
         x_floored = (0.4, 0.0, 0.75, 2.9, 4.2)
-        @test evaluate_at(table, prepare_interpolation(table, x_below...)) ≈ exact(x_floored)
+        @test table(prepare_interpolation(table, x_below...)) ≈ exact(x_floored)
 
         # The prepared indices are reusable across tables that share axes.
         other = make_lookup_table(2 .* data, ranges, CPU())
         prep = prepare_interpolation(table, x_interior...)
-        @test evaluate_at(other, prep) ≈ 2 * evaluate_at(table, prep)
+        @test other(prep) ≈ 2 * table(prep)
     end
 
     @testset "RainMassWeightedVelocity - monotonicity" begin

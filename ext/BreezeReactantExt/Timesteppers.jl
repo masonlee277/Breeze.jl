@@ -1,11 +1,13 @@
 using Oceananigans: ReactantState, initialize!
-using Oceananigans.Architectures: on_architecture
+using Oceananigans.Architectures: Architectures, on_architecture
+using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.TimeSteppers: Clock
 using Oceananigans.Utils: IterationInterval
 using Reactant: TracedRNumber, unwrapped_eltype, @trace
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!
 using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
+using Breeze.Microphysics.PredictedParticleProperties: P3PackedIceTables
 using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, CompressibleAcousticModel
 
 const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantState, <:SSPRungeKutta3}
@@ -99,3 +101,6 @@ function AtmosphereModels.validate_microphysics_architecture(microphysics::DCMIP
                         "`model.microphysical_fields.sedimentation_substeps` records the most substeps each " *
                         "column needed."))
 end
+
+# Drop packed tuple tables on Reactant because XLA arrays hold scalar elements only.
+Architectures.on_architecture(::Union{ReactantState, Distributed{<:ReactantState}}, ::P3PackedIceTables) = nothing

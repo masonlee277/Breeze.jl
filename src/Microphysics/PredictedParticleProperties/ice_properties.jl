@@ -350,10 +350,30 @@ Base.summary(::IceRainCollection) = "IceRainCollection"
 Base.show(io::IO, ::IceRainCollection) = print(io, "IceRainCollection(2 integrals)")
 
 #####
+##### Packed co-indexed lookup tables for GPU kernels
+#####
+
+# Tuple-valued tables grouping co-indexed integrals read at the same bracket:
+#   - `diagnostic`:  4-tuple `(small_q, large_q, mean_density, 0)` at the diagnostic bracket
+#   - `ventilation`: 2-tuple `(ventilation, enhanced_ventilation)` at the bounded bracket
+#   - `melting`:     4-tuple `(small_c, small_re, large_c, large_re)` at the bounded bracket
+#   - `process`:     4-tuple `(aggregation, cloud_collection, mass_weighted, shedding)` at the bounded bracket
+#   - `fall_speed`:  2-tuple `(mass_weighted, number_weighted)` at the bounded bracket
+#   - `rain_ice`:    5D 2-tuple `(rain_mass, rain_number)` at the rain-ice bracket
+struct P3PackedIceTables{D, V, M, P, FS, IR}
+    diagnostic :: D
+    ventilation :: V
+    melting :: M
+    process :: P
+    fall_speed :: FS
+    rain_ice :: IR
+end
+
+#####
 ##### IceParticles: the container combining all ice particle property concepts
 #####
 
-struct IceParticles{FT, FS, DP, BP, CL, LL, IR}
+struct IceParticles{FT, FS, DP, BP, CL, LL, IR, PK}
     # Top-level parameters
     minimum_rime_density :: FT
     maximum_rime_density :: FT
@@ -366,6 +386,7 @@ struct IceParticles{FT, FS, DP, BP, CL, LL, IR}
     collection :: CL
     lambda_limiter :: LL
     ice_rain :: IR
+    packed :: PK
 end
 
 """
@@ -415,7 +436,8 @@ function IceParticles(FT::DataType = Oceananigans.defaults.FloatType;
         IceBulk(FT),
         IceCollection(),
         IceLambdaLimiter(),
-        IceRainCollection())
+        IceRainCollection(),
+        nothing)
 end
 
 Base.summary(::IceParticles) = "IceParticles"

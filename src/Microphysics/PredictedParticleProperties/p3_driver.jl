@@ -709,6 +709,29 @@ end
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, DiagnosticVaporExcess}) where FT = (;)
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, PrognosticVaporExcess}) where FT = (; G.ρδqᵛ⁺ˡ)
 
+# Replace individual scalar ice tables with `nothing` when packed tables are present.
+function p3_kernel_microphysics(p3::P3)
+    ice = p3.ice
+    isnothing(ice.packed) && return p3
+    slim_ice = IceParticles(
+        ice.minimum_rime_density,
+        ice.maximum_rime_density,
+        ice.maximum_shape_parameter,
+        IceFallSpeed(ice.fall_speed.reference_air_density, nothing, nothing),
+        IceDeposition(),
+        IceBulk(ice.bulk.maximum_mean_diameter, ice.bulk.minimum_mean_diameter,
+                nothing, nothing, nothing, nothing, nothing, nothing, nothing),
+        IceCollection(),
+        IceLambdaLimiter(),
+        IceRainCollection(),
+        ice.packed)
+    return PredictedParticlePropertiesMicrophysics(
+        p3.minimum_mass_mixing_ratio, p3.minimum_number_mixing_ratio,
+        slim_ice, p3.rain, p3.cloud, p3.process_rates,
+        p3.precipitation_boundary_condition, p3.negative_moisture_correction,
+        p3.aerosol, p3.warm_rain_scheme, p3.condensation)
+end
+
 function AM.compute_microphysical_tendencies!(p3::P3, model)
     grid = model.grid
     arch = grid.architecture
@@ -723,7 +746,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
     launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
             p3_tendency_fields(model.timestepper.Gⁿ, p3), stage,
             μ, model.formulation, model.dynamics, grid,
-            model.thermodynamic_constants, p3, ρ_field,
+            model.thermodynamic_constants, p3_kernel_microphysics(p3), ρ_field,
             model.velocities,
             subgrid_supersaturation_fields(p3.condensation, model))
 

@@ -61,23 +61,45 @@ end
     P3IceLookups{FT, P}
 
 Per-cell Table-1 quantities shared by every ice-side process rate: the bounded
-population's mean particle mass, liquid fraction, bracketed coordinate, fall-speed
-air-density correction, and two deposition ventilation integrals. Built once per cell by
-[`p3_ice_lookups`](@ref).
+population's mean particle mass, liquid fraction, fall-speed air-density correction,
+prepared interpolation bracket, and the two ventilation integrals shared by vapor
+relaxation and wet growth. Built once per cell by [`p3_ice_lookups`](@ref).
 """
 struct P3IceLookups{FT, P}
     "Mean total ice particle mass [kg]"
     m_mean :: FT
     "Liquid fraction qʷⁱ / (qⁱ + qʷⁱ) of the population [-]"
     Fˡ :: FT
-    "Bracketed (log₁₀ m̄, Fᶠ, Fˡ, ρᶠ) on the Table-1 axes"
-    prep :: P
     "Fall-speed air-density correction (ρ₀/ρ)^α at the ice reference density [-]"
     ρ_correction :: FT
+    "Prepared Table-1 interpolation bracket at `(log₁₀ m̄, Fᶠ, Fˡ, ρᶠ)`"
+    prep :: P
     "Constant ventilation term 0.65 ∫ C(D) N'(D) dD [m]"
     ventilation :: FT
     "Enhanced ventilation term 0.44 ∫ C(D) √(𝕎 D) N'(D) dD [m² s^(-1/2)], before the Sc correction"
     enhanced_ventilation :: FT
+end
+
+@inline lookup_ventilation_integrals(packed::P3PackedIceTables, ice, prep) = packed.ventilation(prep)
+@inline lookup_ventilation_integrals(::Nothing, ice, prep) = (ice.deposition.ventilation(prep), ice.deposition.enhanced_ventilation(prep))
+
+@inline lookup_melting_integrals(packed::P3PackedIceTables, ice, prep) = packed.melting(prep)
+
+@inline function lookup_melting_integrals(::Nothing, ice, prep)
+    dep = ice.deposition
+    return (dep.small_ice_ventilation_constant(prep),
+            dep.small_ice_ventilation_reynolds(prep),
+            dep.large_ice_ventilation_constant(prep),
+            dep.large_ice_ventilation_reynolds(prep))
+end
+
+@inline lookup_process_integrals(packed::P3PackedIceTables, ice, prep) = packed.process(prep)
+
+@inline function lookup_process_integrals(::Nothing, ice, prep)
+    return (ice.collection.aggregation(prep),
+            ice.collection.cloud_collection(prep),
+            ice.fall_speed.mass_weighted(prep),
+            ice.bulk.shedding(prep))
 end
 
 """
@@ -89,16 +111,15 @@ Build the [`P3IceLookups`](@ref) of the ice population `(qⁱ, qʷⁱ, nⁱ, F�
 @inline function p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ)
     parameters = p3.process_rates
     floors = parameters.floors
-    deposition = p3.ice.deposition
     m_mean = mean_total_ice_mass(qⁱ, qʷⁱ, nⁱ, floors)
     FT = typeof(m_mean)
-    prep = ice_table_bracket(deposition.ventilation, m_mean, Fᶠ, Fˡ, ρᶠ, floors)
     # The ice reference density (≈0.83 kg/m³ at 600 hPa, 253.15 K; see `IceFallSpeed`),
     # not the rain reference ≈1.275 kg/m³ of `ProcessRate`.
     ρ_correction = ice_air_density_correction(parameters, p3.ice.fall_speed.reference_air_density, ρ)
-    return P3IceLookups{FT, typeof(prep)}(m_mean, Fˡ, prep, ρ_correction,
-                                          evaluate_at(deposition.ventilation, prep),
-                                          evaluate_at(deposition.enhanced_ventilation, prep))
+    ref_table = isnothing(p3.ice.packed) ? p3.ice.deposition.ventilation : p3.ice.packed.ventilation
+    prep = ice_table_bracket(ref_table, m_mean, Fᶠ, Fˡ, ρᶠ, floors)
+    vent, vent_e = lookup_ventilation_integrals(p3.ice.packed, p3.ice, prep)
+    return P3IceLookups{FT, typeof(prep)}(m_mean, Fˡ, ρ_correction, prep, vent, vent_e)
 end
 
 # Standalone entry point: diagnose the liquid fraction, then bracket.
@@ -123,6 +144,6 @@ using PSD-integrated lookup tables.
     floors = parameters.floors
     # Both tables share Table-1 axes, so the coordinate is bracketed once.
     prep = ice_table_bracket(vent, m_mean, Fᶠ, Fˡ, ρᶠ, floors)
-    return ventilation_from_terms(evaluate_at(vent, prep), evaluate_at(vent_e, prep),
+    return ventilation_from_terms(vent(prep), vent_e(prep),
                                   ν, Dᵛ, ρ_correction, floors)
 end

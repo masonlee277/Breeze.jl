@@ -3,12 +3,14 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Test
 using Pkg.Artifacts: ensure_artifact_installed
 using Oceananigans
-using Oceananigans.Utils: TabulatedFunction, TabulatedFunction1D
+using Oceananigans.Utils: TabulatedFunction, TabulatedFunction1D, prepare_interpolation
+using Breeze.Thermodynamics: MoistureMassFractions, StaticEnergyState, ThermodynamicConstants, with_temperature
 using Breeze.Microphysics.PredictedParticleProperties
 using Breeze.Microphysics.PredictedParticleProperties:
-    evaluate_at,
+    compute_p3_process_rates,
     ice_terminal_velocities,
-    prepare_interpolation,
+    p3_kernel_microphysics,
+    p3_process_properties,
     rain_terminal_velocities
 
 @testset "Rime-density-indexed table transforms" begin
@@ -39,8 +41,8 @@ using Breeze.Microphysics.PredictedParticleProperties:
     # transform on its own rather than by way of the call operator above.
     prepared_4d = prepare_interpolation(wrapped_4d, 0.5, 0.5, 0.5, 150.0)
     prepared_5d = prepare_interpolation(wrapped_5d, 0.5, 0.5, 0.5, 0.5, 150.0)
-    @test evaluate_at(wrapped_4d, prepared_4d) ≈ 1.5
-    @test evaluate_at(wrapped_5d, prepared_5d) ≈ 1.5
+    @test wrapped_4d(prepared_4d) ≈ 1.5
+    @test wrapped_5d(prepared_5d) ≈ 1.5
 end
 
 const _lookup_table_dir = ensure_artifact_installed("P3_lookup_tables", joinpath(dirname(@__DIR__), "Artifacts.toml"))
@@ -143,4 +145,98 @@ end
     vʳ = rain_terminal_velocities(p3, qʳ, nʳ, ρ)
     @test 0 < vʳ.mass_weighted < 20
     @test 0 < vʳ.number_weighted < 20
+end
+
+@testset "Packed ice tables match scalar tables" begin
+    for FT in (Float32, Float64)
+        rtol = 2eps(FT)
+        p3 = read_lookup_tables(_lookup_table_dir; FT)
+        ice = p3.ice
+        packed = ice.packed
+
+        for log_m in FT.((-16, -15, -10.3, -6.2, -3, -2)),
+            Fᶠ in FT.((0, 0.35, 1)),
+            Fˡ in FT.((0, 0.25, 1)),
+            ρᶠ in FT.((50, 320, 725, 900))
+            prep = prepare_interpolation(ice.deposition.ventilation, log_m, Fᶠ, Fˡ, ρᶠ)
+            diag_expected = (ice.lambda_limiter.small_q(prep),
+                             ice.lambda_limiter.large_q(prep),
+                             ice.bulk.mean_density(prep),
+                             zero(FT))
+            @test all(isapprox.(packed.diagnostic(prep), diag_expected; rtol))
+
+            vent_expected = (ice.deposition.ventilation(prep),
+                             ice.deposition.enhanced_ventilation(prep))
+            @test all(isapprox.(packed.ventilation(prep), vent_expected; rtol))
+
+            melt_expected = (ice.deposition.small_ice_ventilation_constant(prep),
+                             ice.deposition.small_ice_ventilation_reynolds(prep),
+                             ice.deposition.large_ice_ventilation_constant(prep),
+                             ice.deposition.large_ice_ventilation_reynolds(prep))
+            @test all(isapprox.(packed.melting(prep), melt_expected; rtol))
+
+            proc_expected = (ice.collection.aggregation(prep),
+                             ice.collection.cloud_collection(prep),
+                             ice.fall_speed.mass_weighted(prep),
+                             ice.bulk.shedding(prep))
+            @test all(isapprox.(packed.process(prep), proc_expected; rtol))
+
+            fs_expected = (ice.fall_speed.mass_weighted(prep),
+                           ice.fall_speed.number_weighted(prep))
+            @test all(isapprox.(packed.fall_speed(prep), fs_expected; rtol))
+        end
+
+        for log_m in FT.((-15, -9.4, -3)),
+            log_λ in FT.((2, 3.7, 5.5)),
+            Fᶠ in FT.((0, 0.5, 1)),
+            Fˡ in FT.((0, 0.4, 1)),
+            ρᶠ in FT.((50, 450, 900))
+            prep = prepare_interpolation(ice.ice_rain.mass, log_m, log_λ, Fᶠ, Fˡ, ρᶠ)
+            ir_expected = (ice.ice_rain.mass(prep), ice.ice_rain.number(prep))
+            @test all(isapprox.(packed.rain_ice(prep), ir_expected; rtol))
+        end
+
+        # End-to-end equivalence: stripped packed kernel scheme matches unpacked scalar scheme
+        p3_packed = p3_kernel_microphysics(p3)
+        unpacked_ice = IceParticles(
+            ice.minimum_rime_density, ice.maximum_rime_density, ice.maximum_shape_parameter,
+            ice.fall_speed, ice.deposition, ice.bulk, ice.collection,
+            ice.lambda_limiter, ice.ice_rain, nothing)
+        p3_unpacked = PredictedParticlePropertiesMicrophysics(
+            p3.minimum_mass_mixing_ratio, p3.minimum_number_mixing_ratio,
+            unpacked_ice, p3.rain, p3.cloud, p3.process_rates,
+            p3.precipitation_boundary_condition, p3.negative_moisture_correction,
+            p3.aerosol, p3.warm_rain_scheme, p3.condensation)
+
+        constants = ThermodynamicConstants(FT)
+        ρ = FT(0.95)
+        ℳ = P3MicrophysicalState(
+            FT(6e-4), FT(1e8), FT(4e-4), FT(2e4),
+            FT(5e-4), FT(4e4), FT(2e-4), FT(2e-4 / 450), FT(8e-5),
+            FT(0), FT(0), FT(1.5))
+
+        for T in (FT(260), FT(278))
+            q = MoistureMassFractions(FT(0.006), ℳ.qᶜˡ + ℳ.qʳ + ℳ.qʷⁱ, ℳ.qⁱ)
+            𝒰 = with_temperature(StaticEnergyState(zero(FT), q, zero(FT), FT(8.5e4)), T, constants)
+
+            props_pk = p3_process_properties(p3_packed, ρ, ℳ)
+            props_sc = p3_process_properties(p3_unpacked, ρ, ℳ)
+            for name in fieldnames(typeof(props_pk))
+                @test getfield(props_pk, name) ≈ getfield(props_sc, name) rtol=rtol
+            end
+
+            rates_pk = compute_p3_process_rates(p3_packed, ρ, ℳ, 𝒰, constants, props_pk)
+            rates_sc = compute_p3_process_rates(p3_unpacked, ρ, ℳ, 𝒰, constants, props_sc)
+            for name in fieldnames(typeof(rates_pk))
+                @test getfield(rates_pk, name) ≈ getfield(rates_sc, name) rtol=rtol
+            end
+
+            v_pk = ice_terminal_velocities(p3_packed, props_pk.qⁱ_total, props_pk.nⁱ,
+                                           props_pk.Fᶠ, props_pk.ρᶠ, ρ; Fˡ = props_pk.Fˡ)
+            v_sc = ice_terminal_velocities(p3_unpacked, props_sc.qⁱ_total, props_sc.nⁱ,
+                                           props_sc.Fᶠ, props_sc.ρᶠ, ρ; Fˡ = props_sc.Fˡ)
+            @test v_pk.mass_weighted ≈ v_sc.mass_weighted rtol=rtol
+            @test v_pk.number_weighted ≈ v_sc.number_weighted rtol=rtol
+        end
+    end
 end

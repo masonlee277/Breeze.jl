@@ -9,8 +9,11 @@ using Breeze.Microphysics.PredictedParticleProperties
 using Breeze.Microphysics.PredictedParticleProperties:
     compute_p3_process_rates,
     ice_terminal_velocities,
+    p3_ice_table_arrays,
     p3_kernel_microphysics,
     p3_process_properties,
+    pin_p3_l2,
+    pin_p3_l2!,
     rain_terminal_velocities
 
 @testset "Rime-density-indexed table transforms" begin
@@ -238,5 +241,96 @@ end
             @test v_pk.mass_weighted ≈ v_sc.mass_weighted rtol=rtol
             @test v_pk.number_weighted ≈ v_sc.number_weighted rtol=rtol
         end
+    end
+end
+
+@testset "P3 L2 cache persistence and contiguous GPU table slab" begin
+    original_pin = pin_p3_l2()
+    try
+        @test pin_p3_l2!(false) === false
+        @test pin_p3_l2() === false
+        @test pin_p3_l2!(true) === true
+        @test pin_p3_l2() === true
+
+        # Strict BREEZE_PIN_P3_L2 environment variable parsing
+        for val in (nothing, "", "  ", "0", "false", "FALSE", " No ", "off")
+            withenv("BREEZE_PIN_P3_L2" => val) do
+                @test Breeze.parse_p3_l2_pin_env() === false
+            end
+        end
+        for val in ("1", "true", "TRUE", " Yes ", "on")
+            withenv("BREEZE_PIN_P3_L2" => val) do
+                @test Breeze.parse_p3_l2_pin_env() === true
+            end
+        end
+        for bad in ("ture", "2", "maybe")
+            withenv("BREEZE_PIN_P3_L2" => bad) do
+                @test_throws ArgumentError Breeze.parse_p3_l2_pin_env()
+            end
+        end
+
+        if default_arch isa GPU
+            for (FT, expected_bytes) in ((Float32, 1_216_000), (Float64, 2_432_000))
+                p3_cpu = read_lookup_tables(_lookup_table_dir; FT, arch = CPU())
+                p3_gpu = Oceananigans.Architectures.on_architecture(default_arch, p3_cpu)
+
+                gpu_arrays = p3_ice_table_arrays(p3_gpu.ice)
+                cpu_arrays = p3_ice_table_arrays(p3_cpu.ice)
+                @test length(gpu_arrays) == 6
+                @test all(a -> a isa CUDA.CuArray, gpu_arrays)
+
+                low = minimum(a -> UInt(pointer(a)), gpu_arrays)
+                high = maximum(a -> UInt(pointer(a)) + UInt(sizeof(a)), gpu_arrays)
+                @test Int(high - low) == sum(sizeof, gpu_arrays) == expected_bytes
+
+                # Sliced GPU tables must survive GC, CUDA.reclaim(), and same-size overwrite
+                # after the temporary backing slab leaves scope.
+                GC.gc(true)
+                CUDA.reclaim()
+                CUDA.synchronize()
+                poison = CUDA.fill(FT(-999), sum(a -> length(a) * div(sizeof(eltype(a)), sizeof(FT)), gpu_arrays))
+                CUDA.synchronize()
+
+                for (ca, ga) in zip(cpu_arrays, gpu_arrays)
+                    @test Array(ga) == ca
+                end
+                CUDA.unsafe_free!(poison)
+
+                # Unmaterialized skeleton and GPU->CPU roundtrip both stay valid
+                skeleton_gpu = Oceananigans.Architectures.on_architecture(default_arch, IceParticles(FT))
+                @test skeleton_gpu isa IceParticles{FT}
+                p3_roundtrip = Oceananigans.Architectures.on_architecture(CPU(), p3_gpu)
+                @test all(a -> a isa Array, p3_ice_table_arrays(p3_roundtrip.ice))
+            end
+        end
+
+        # End-to-end AtmosphereModel stepping with BREEZE_PIN_P3_L2 disabled vs enabled
+        # must remain bitwise identical on both CPU and GPU.
+        FT = Float32
+        function run_p3_steps(pin_enabled::Bool)
+            grid = RectilinearGrid(default_arch, FT; size = (2, 2, 2), extent = (2000, 2000, 2000))
+            constants = Breeze.ThermodynamicConstants(FT)
+            reference_state = Breeze.ReferenceState(grid, constants; base_pressure = FT(101325),
+                                                    potential_temperature = FT(270))
+            dynamics = Breeze.PrescribedDynamics(reference_state)
+            microphysics = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants)
+            model = Breeze.AtmosphereModel(grid; dynamics, thermodynamic_constants = constants, microphysics)
+            set!(model; θ = FT(270), qᵛ = FT(0.008), ρqᶜˡ = FT(5e-4), ρqʳ = FT(2e-4), ρnʳ = FT(1e3),
+                        ρqⁱ = FT(3e-4), ρnⁱ = FT(5e4), ρqᶠ = FT(1e-4), ρbᶠ = FT(2e-7))
+            pin_p3_l2!(pin_enabled)
+            for _ in 1:2
+                time_step!(model, FT(1))
+            end
+            fields = Oceananigans.prognostic_fields(model)
+            return NamedTuple{keys(fields)}(map(f -> Array(interior(f)), values(fields)))
+        end
+
+        state_unpinned = run_p3_steps(false)
+        state_pinned = run_p3_steps(true)
+        for name in keys(state_unpinned)
+            @test state_pinned[name] == state_unpinned[name]
+        end
+    finally
+        pin_p3_l2!(original_pin)
     end
 end

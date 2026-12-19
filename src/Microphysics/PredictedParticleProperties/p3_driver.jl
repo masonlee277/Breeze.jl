@@ -2,7 +2,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Fields: Center, ZeroField
 using Oceananigans.Grids: inactive_cell
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
-using Oceananigans.Utils: Utils, launch!
+using Oceananigans.Utils: Utils, launch!, with_l2_persistence
 
 using Breeze.AtmosphereModels: AtmosphereModels as AM
 using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, patankar_sink_fraction,
@@ -903,6 +903,15 @@ end
         p3.aerosol, p3.warm_rain_scheme, p3.condensation)
 end
 
+const PIN_P3_L2 = Ref(false)
+
+pin_p3_l2() = PIN_P3_L2[]
+
+function pin_p3_l2!(enabled::Bool)
+    PIN_P3_L2[] = enabled
+    return enabled
+end
+
 function AM.compute_microphysical_tendencies!(p3::P3, model)
     grid = model.grid
     arch = grid.architecture
@@ -930,15 +939,33 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
                 model.thermodynamic_constants, warm_only_p3(p3), ρ_field,
                 temperature_field, vertical_velocity, condensation_fields)
 
-        launch!(arch, grid, :xyz, _p3_ice_tendencies_kernel!,
-                tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
-                model.thermodynamic_constants, kernel_p3, ρ_field,
-                temperature_field, vertical_velocity, condensation_fields)
+        if pin_p3_l2()
+            with_l2_persistence(arch, p3_ice_table_arrays(kernel_p3.ice)) do
+                launch!(arch, grid, :xyz, _p3_ice_tendencies_kernel!,
+                        tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
+                        model.thermodynamic_constants, kernel_p3, ρ_field,
+                        temperature_field, vertical_velocity, condensation_fields)
+            end
+        else
+            launch!(arch, grid, :xyz, _p3_ice_tendencies_kernel!,
+                    tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
+                    model.thermodynamic_constants, kernel_p3, ρ_field,
+                    temperature_field, vertical_velocity, condensation_fields)
+        end
     else
-        launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
-                tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
-                model.thermodynamic_constants, kernel_p3, ρ_field,
-                temperature_field, vertical_velocity, condensation_fields)
+        if pin_p3_l2()
+            with_l2_persistence(arch, p3_ice_table_arrays(kernel_p3.ice)) do
+                launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
+                        tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
+                        model.thermodynamic_constants, kernel_p3, ρ_field,
+                        temperature_field, vertical_velocity, condensation_fields)
+            end
+        else
+            launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
+                    tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
+                    model.thermodynamic_constants, kernel_p3, ρ_field,
+                    temperature_field, vertical_velocity, condensation_fields)
+        end
     end
 
     return nothing

@@ -122,7 +122,7 @@ using SpecialFunctions: erf, erfc
 
 using Adapt: Adapt
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: CPU, on_architecture, child_architecture, ReactantState
+using Oceananigans.Architectures: CPU, GPU, child_architecture, on_architecture, ReactantState
 using Breeze.AtmosphereModels: allow_sparse_branches, prognostic_field_names
 using Breeze.Microphysics: thermodynamic_adjustment_factor
 using Breeze.Thermodynamics: MoistureMassFractions,
@@ -232,11 +232,42 @@ include("rain_quadrature.jl")
 @adapt_architecture IceLambdaLimiter
 @adapt_architecture IceRainCollection
 @adapt_architecture P3PackedIceTables
-@adapt_architecture IceParticles
 @adapt_architecture RainDrops
 @adapt_architecture PredictedParticlePropertiesMicrophysics
 
 const WarmOnlyP3 = PredictedParticlePropertiesMicrophysics{<:Any, Nothing}
+
+function Adapt.adapt_structure(to, ice::IceParticles)
+    return IceParticles(
+        Adapt.adapt(to, ice.minimum_rime_density),
+        Adapt.adapt(to, ice.maximum_rime_density),
+        Adapt.adapt(to, ice.maximum_shape_parameter),
+        Adapt.adapt(to, ice.fall_speed),
+        Adapt.adapt(to, ice.deposition),
+        Adapt.adapt(to, ice.bulk),
+        Adapt.adapt(to, ice.collection),
+        Adapt.adapt(to, ice.lambda_limiter),
+        Adapt.adapt(to, ice.ice_rain),
+        Adapt.adapt(to, ice.packed))
+end
+
+function Oceananigans.Architectures.on_architecture(arch, ice::IceParticles)
+    if child_architecture(arch) isa GPU
+        packed = pack_ice_tables_on_architecture(arch, ice)
+        !isnothing(packed) && return packed
+    end
+    return IceParticles(
+        on_architecture(arch, ice.minimum_rime_density),
+        on_architecture(arch, ice.maximum_rime_density),
+        on_architecture(arch, ice.maximum_shape_parameter),
+        on_architecture(arch, ice.fall_speed),
+        on_architecture(arch, ice.deposition),
+        on_architecture(arch, ice.bulk),
+        on_architecture(arch, ice.collection),
+        on_architecture(arch, ice.lambda_limiter),
+        on_architecture(arch, ice.ice_rain),
+        on_architecture(arch, ice.packed))
+end
 
 #####
 ##### Process-rate helpers, the shared Table-1 lookups (`P3IceLookups`), droplet activation,

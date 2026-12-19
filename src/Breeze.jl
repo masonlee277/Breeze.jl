@@ -339,4 +339,17 @@ using .VerticalGrids
 include("single_column_mode.jl")
 using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
+function parse_p3_l2_pin_env()
+    raw = get(ENV, "BREEZE_PIN_P3_L2", "")
+    normalized = lowercase(strip(raw))
+    normalized in ("", "0", "false", "no", "off") && return false
+    normalized in ("1", "true", "yes", "on") && return true
+    throw(ArgumentError("BREEZE_PIN_P3_L2 must be a boolean value, got $(repr(raw))"))
+end
+
+function __init__()
+    Microphysics.PredictedParticleProperties.pin_p3_l2!(parse_p3_l2_pin_env())
+    return nothing
+end
+
 end # module Breeze

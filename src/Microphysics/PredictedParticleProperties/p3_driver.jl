@@ -2,7 +2,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Fields: Center, ZeroField
 using Oceananigans.Grids: inactive_cell
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
-using Oceananigans.Utils: Utils, launch!
+using Oceananigans.Utils: Utils, launch!, with_l2_persistence
 
 using Breeze.AtmosphereModels: AtmosphereModels as AM
 using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, patankar_sink_fraction,
@@ -709,6 +709,25 @@ end
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, DiagnosticVaporExcess}) where FT = (;)
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, PrognosticVaporExcess}) where FT = (; G.ρδqᵛ⁺ˡ)
 
+const PIN_P3_L2 = Ref(false)
+
+pin_p3_l2() = PIN_P3_L2[]
+
+function pin_p3_l2!(enabled::Bool)
+    PIN_P3_L2[] = enabled
+    return enabled
+end
+
+@inline function launch_p3_add_tendencies!(arch, grid, model, p3, μ, stage, ρ_field)
+    launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
+            p3_tendency_fields(model.timestepper.Gⁿ, p3), stage,
+            μ, model.formulation, model.dynamics, grid,
+            model.thermodynamic_constants, p3, ρ_field,
+            model.velocities,
+            subgrid_supersaturation_fields(p3.condensation, model))
+    return nothing
+end
+
 function AM.compute_microphysical_tendencies!(p3::P3, model)
     grid = model.grid
     arch = grid.architecture
@@ -720,12 +739,13 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
 
     stage = AM.StageStart(model, fields -> p3_tendency_fields(fields, p3))
 
-    launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
-            p3_tendency_fields(model.timestepper.Gⁿ, p3), stage,
-            μ, model.formulation, model.dynamics, grid,
-            model.thermodynamic_constants, p3, ρ_field,
-            model.velocities,
-            subgrid_supersaturation_fields(p3.condensation, model))
+    if pin_p3_l2()
+        with_l2_persistence(arch, p3_ice_table_arrays(p3.ice)) do
+            launch_p3_add_tendencies!(arch, grid, model, p3, μ, stage, ρ_field)
+        end
+    else
+        launch_p3_add_tendencies!(arch, grid, model, p3, μ, stage, ρ_field)
+    end
 
     return nothing
 end

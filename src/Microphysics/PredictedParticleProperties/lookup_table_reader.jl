@@ -266,3 +266,126 @@ function tabulate_rain_from_quadrature(rain::RainDrops, arch=CPU(),
     return RainDrops(fall_speed, convert(RainVentilation{FT}, rain.ventilation),
                      tab_vel_num, tab_vel_mass, tab_evap)
 end
+
+#####
+##### Contiguous GPU backing slab for P3 ice lookup tables
+#####
+
+@inline p3_table_array(table::Union{RimeDensityIndexedTable4D, RimeDensityIndexedTable5D}) = table.table.table
+@inline p3_table_array(::Any) = nothing
+
+@inline function p3_ice_table_arrays(ice::IceParticles)
+    fall_speed = ice.fall_speed
+    deposition = ice.deposition
+    bulk = ice.bulk
+    collection = ice.collection
+    lambda_limiter = ice.lambda_limiter
+    ice_rain = ice.ice_rain
+    return (
+        p3_table_array(fall_speed.number_weighted),
+        p3_table_array(fall_speed.mass_weighted),
+        p3_table_array(deposition.ventilation),
+        p3_table_array(deposition.enhanced_ventilation),
+        p3_table_array(deposition.small_ice_ventilation_constant),
+        p3_table_array(deposition.small_ice_ventilation_reynolds),
+        p3_table_array(deposition.large_ice_ventilation_constant),
+        p3_table_array(deposition.large_ice_ventilation_reynolds),
+        p3_table_array(bulk.effective_radius),
+        p3_table_array(bulk.mean_diameter),
+        p3_table_array(bulk.mean_density),
+        p3_table_array(bulk.reflectivity),
+        p3_table_array(bulk.slope),
+        p3_table_array(bulk.shape),
+        p3_table_array(bulk.shedding),
+        p3_table_array(collection.aggregation),
+        p3_table_array(collection.cloud_collection),
+        p3_table_array(collection.cloud_aerosol_collection),
+        p3_table_array(collection.ice_aerosol_collection),
+        p3_table_array(lambda_limiter.small_q),
+        p3_table_array(lambda_limiter.large_q),
+        p3_table_array(ice_rain.mass),
+        p3_table_array(ice_rain.number),
+    )
+end
+
+function slice_ice_table(device_slab, offset::Int, wrapper::Union{RimeDensityIndexedTable4D, RimeDensityIndexedTable5D})
+    tabulated = wrapper.table
+    count = length(tabulated.table)
+    sliced = reshape(view(device_slab, offset + 1 : offset + count), size(tabulated.table))
+    updated = TabulatedFunction{ndims(sliced), typeof(tabulated.func), typeof(sliced), typeof(tabulated.range), typeof(tabulated.inverse_Δ)}(
+        tabulated.func, sliced, tabulated.range, tabulated.inverse_Δ)
+    rebuilt = wrapper isa RimeDensityIndexedTable4D ? RimeDensityIndexedTable4D(updated) : RimeDensityIndexedTable5D(updated)
+    return rebuilt, offset + count
+end
+
+function pack_ice_tables_on_architecture(arch, ice::IceParticles)
+    arrays = p3_ice_table_arrays(ice)
+    first_array = first(arrays)
+    first_array isa Array || return nothing
+    FT = eltype(first_array)
+    all(array -> array isa Array{FT}, arrays) || return nothing
+
+    total_length = sum(length, arrays)
+    host_slab = Vector{FT}(undef, total_length)
+    offset = 0
+    for array in arrays
+        count = length(array)
+        copyto!(host_slab, offset + 1, array, 1, count)
+        offset += count
+    end
+
+    device_slab = on_architecture(arch, host_slab)
+    # Require contiguous slices to stay native device arrays (e.g. CuArray) with zero wrapper overhead.
+    view(device_slab, 1:1) isa typeof(device_slab) || return nothing
+
+    offset = 0
+    number_weighted, offset = slice_ice_table(device_slab, offset, ice.fall_speed.number_weighted)
+    mass_weighted, offset = slice_ice_table(device_slab, offset, ice.fall_speed.mass_weighted)
+    fall_speed = IceFallSpeed(ice.fall_speed.reference_air_density, number_weighted, mass_weighted)
+
+    ventilation, offset = slice_ice_table(device_slab, offset, ice.deposition.ventilation)
+    enhanced_ventilation, offset = slice_ice_table(device_slab, offset, ice.deposition.enhanced_ventilation)
+    small_constant, offset = slice_ice_table(device_slab, offset, ice.deposition.small_ice_ventilation_constant)
+    small_reynolds, offset = slice_ice_table(device_slab, offset, ice.deposition.small_ice_ventilation_reynolds)
+    large_constant, offset = slice_ice_table(device_slab, offset, ice.deposition.large_ice_ventilation_constant)
+    large_reynolds, offset = slice_ice_table(device_slab, offset, ice.deposition.large_ice_ventilation_reynolds)
+    deposition = IceDeposition(ventilation, enhanced_ventilation,
+                               small_constant, small_reynolds,
+                               large_constant, large_reynolds)
+
+    effective_radius, offset = slice_ice_table(device_slab, offset, ice.bulk.effective_radius)
+    mean_diameter, offset = slice_ice_table(device_slab, offset, ice.bulk.mean_diameter)
+    mean_density, offset = slice_ice_table(device_slab, offset, ice.bulk.mean_density)
+    reflectivity, offset = slice_ice_table(device_slab, offset, ice.bulk.reflectivity)
+    slope, offset = slice_ice_table(device_slab, offset, ice.bulk.slope)
+    shape, offset = slice_ice_table(device_slab, offset, ice.bulk.shape)
+    shedding, offset = slice_ice_table(device_slab, offset, ice.bulk.shedding)
+    bulk = IceBulk(ice.bulk.maximum_mean_diameter, ice.bulk.minimum_mean_diameter,
+                   effective_radius, mean_diameter, mean_density,
+                   reflectivity, slope, shape, shedding)
+
+    aggregation, offset = slice_ice_table(device_slab, offset, ice.collection.aggregation)
+    cloud_collection, offset = slice_ice_table(device_slab, offset, ice.collection.cloud_collection)
+    cloud_aerosol, offset = slice_ice_table(device_slab, offset, ice.collection.cloud_aerosol_collection)
+    ice_aerosol, offset = slice_ice_table(device_slab, offset, ice.collection.ice_aerosol_collection)
+    collection = IceCollection(aggregation, cloud_collection, cloud_aerosol, ice_aerosol)
+
+    small_q, offset = slice_ice_table(device_slab, offset, ice.lambda_limiter.small_q)
+    large_q, offset = slice_ice_table(device_slab, offset, ice.lambda_limiter.large_q)
+    lambda_limiter = IceLambdaLimiter(small_q, large_q)
+
+    rain_mass, offset = slice_ice_table(device_slab, offset, ice.ice_rain.mass)
+    rain_number, offset = slice_ice_table(device_slab, offset, ice.ice_rain.number)
+    ice_rain = IceRainCollection(rain_mass, rain_number)
+
+    return IceParticles(
+        ice.minimum_rime_density,
+        ice.maximum_rime_density,
+        ice.maximum_shape_parameter,
+        fall_speed,
+        deposition,
+        bulk,
+        collection,
+        lambda_limiter,
+        ice_rain)
+end

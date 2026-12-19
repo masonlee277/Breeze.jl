@@ -25,6 +25,7 @@ using Oceananigans
 using Oceananigans: instantiated_location, prognostic_fields
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.Fields: ZeroField
 using Oceananigans.Grids: λnode, φnode, halo_size
 using Oceananigans.MultiRegion: YinYangGrid
 using Oceananigans.OrthogonalSphericalShellGrids: rotated_basis_angle
@@ -506,6 +507,15 @@ panel_minimum(field, r) = minimum(Array(parent(getregion(field, r))))
                 @test minimum(data) ≥ 0
                 @test maximum(data) ≤ 6
             end
+
+            # Heterogeneous tuples containing a YinYangField after a non-YinYang field must still clip seam overshoots
+            heterogeneous_field = CenterField(g)
+            set!(heterogeneous_field, (λ, φ, z) -> ifelse(mod(floor(λ / 10), 2) == 0, 6, 0))
+            fill_bounded_halo_regions!((ZeroField(), heterogeneous_field))
+            for r in 1:2
+                @test Array(parent(getregion(heterogeneous_field, r))) == Array(parent(getregion(c, r)))
+            end
+
             fill_halo_regions!(c)
             @test min(panel_minimum(c, 1), panel_minimum(c, 2)) < 0
         end

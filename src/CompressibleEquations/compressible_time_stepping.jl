@@ -402,27 +402,13 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Compute temperature and pressure jointly for `CompressibleModel`.
+Compute auxiliary dynamics variables (dry mass fraction, and temperature/pressure when
+`computes_pressure_with_thermodynamics(model.microphysics)` is `false`) for `CompressibleModel`.
 
-For compressible dynamics with potential temperature thermodynamics, temperature and
-pressure are coupled via the ideal gas law and the potential temperature definition:
-
-```math
-θ = T (p₀/p)^κ \\quad \\text{and} \\quad p = ρ R^m T
-```
-
-Eliminating the circular dependency gives the direct formula:
-
-```math
-T = θ^γ \\left(\\frac{ρ R^m}{p₀}\\right)^{γ-1}
-```
-
-where ``γ = c_p / c_v`` is the heat capacity ratio. Once temperature is known,
-pressure is computed from the ideal gas law ``p = ρ R^m T``.
-
-This joint computation is necessary because, unlike anelastic dynamics where pressure
-comes from a reference state, compressible dynamics requires solving for both
-temperature and pressure simultaneously.
+For microphysics schemes with `computes_pressure_with_thermodynamics(microphysics) == true`,
+pressure ``p = ρ R^m T`` is already diagnosed inside auxiliary thermodynamics via
+`update_auxiliary_dynamics_variable!`. Schemes whose moisture fractions read diagnostics
+updated later in that kernel opt out and recompute temperature and pressure here.
 """
 function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::CompressibleModel)
     grid = model.grid
@@ -435,25 +421,34 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Compressi
 
     compute_dry_mass_fraction!(model)
 
-    @apply_regionally launch!(arch, grid, :xyz,
-                              _compute_temperature_and_pressure!,
-                              model.temperature,
-                              dynamics.pressure,
-                              dynamics.dry_density,
-                              dynamics.total_density,
-                              model.formulation,
-                              dynamics,
-                              specific_prognostic_moisture(model),
-                              grid,
-                              model.microphysics,
-                              model.microphysical_fields,
-                              model.thermodynamic_constants)
+    if !AtmosphereModels.computes_pressure_with_thermodynamics(model.microphysics)
+        @apply_regionally launch!(arch, grid, :xyz,
+                                  _compute_temperature_and_pressure!,
+                                  model.temperature,
+                                  dynamics.pressure,
+                                  dynamics.dry_density,
+                                  dynamics.total_density,
+                                  model.formulation,
+                                  dynamics,
+                                  specific_prognostic_moisture(model),
+                                  grid,
+                                  model.microphysics,
+                                  model.microphysical_fields,
+                                  model.thermodynamic_constants)
 
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(dynamics.pressure)
+        fill_halo_regions!((model.temperature, dynamics.pressure))
+    end
 
     return nothing
 end
+
+@inline function AtmosphereModels.update_auxiliary_dynamics_variable!(dynamics::CompressibleDynamics, i, j, k, ρ, 𝒰, T, constants)
+    Rᵐ = mixture_gas_constant(𝒰.moisture_mass_fractions, constants)
+    @inbounds dynamics.pressure[i, j, k] = ρ * Rᵐ * T
+    return nothing
+end
+
+@inline AtmosphereModels.auxiliary_dynamics_halo_fields(dynamics::CompressibleDynamics) = (dynamics.pressure,)
 
 @kernel function _compute_temperature_and_pressure!(temperature_field, pressure_field,
                                                     dry_density, total_density, formulation, dynamics,

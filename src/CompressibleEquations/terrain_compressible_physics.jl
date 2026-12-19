@@ -761,23 +761,24 @@ function compute_terrain_temperature_and_pressure!(model::TerrainCompressibleMod
 
     compute_dry_mass_fraction!(model)
 
-    # Compute temperature and pressure (same as non-terrain CompressibleModel)
-    launch!(arch, grid, :xyz,
-            _compute_temperature_and_pressure!,
-            model.temperature,
-            dynamics.pressure,
-            dynamics.dry_density,
-            dynamics.total_density,
-            model.formulation,
-            dynamics,
-            specific_prognostic_moisture(model),
-            grid,
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+    if !AtmosphereModels.computes_pressure_with_thermodynamics(model.microphysics)
+        # Compute temperature and pressure (same as non-terrain CompressibleModel)
+        launch!(arch, grid, :xyz,
+                _compute_temperature_and_pressure!,
+                model.temperature,
+                dynamics.pressure,
+                dynamics.dry_density,
+                dynamics.total_density,
+                model.formulation,
+                dynamics,
+                specific_prognostic_moisture(model),
+                grid,
+                model.microphysics,
+                model.microphysical_fields,
+                model.thermodynamic_constants)
 
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(dynamics.pressure)
+        fill_halo_regions!((model.temperature, dynamics.pressure))
+    end
 
     return nothing
 end

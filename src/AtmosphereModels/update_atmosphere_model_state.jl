@@ -349,9 +349,16 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.microphysical_fields,
                               model.moisture_density)
 
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
-    fill_halo_regions!(model.formulation)
+    # Batch newly-written diagnostic and auxiliary fields; prognostic halos are already filled.
+    diagnostic_microphysical_fields = Base.structdiff(model.microphysical_fields,
+                                                      NamedTuple{prognostic_field_names(model.microphysics)})
+    dynamics_fields = computes_pressure_with_thermodynamics(model.microphysics) ?
+                      auxiliary_dynamics_halo_fields(model.dynamics) : ()
+    auxiliary_fields = (model.temperature,
+                        specific_thermodynamic_field(model.formulation),
+                        dynamics_fields...,
+                        values(diagnostic_microphysical_fields)...)
+    fill_halo_regions!(auxiliary_fields, boundary_condition_args(model)...)
 
     return nothing
 end
@@ -401,6 +408,8 @@ end
 
     T = Thermodynamics.temperature(𝒰₁, constants)
     @inbounds temperature[i, j, k] = T
+    computes_pressure_with_thermodynamics(microphysics) &&
+        update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰₁, T, constants)
 end
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[])

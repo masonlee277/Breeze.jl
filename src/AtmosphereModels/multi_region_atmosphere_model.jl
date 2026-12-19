@@ -60,8 +60,17 @@ receive negative halo values; bounded, it cannot. On grids without a seam this i
 """
 fill_bounded_halo_regions!(field, args...; kwargs...) = fill_halo_regions!(field, args...; kwargs...)
 
-fill_bounded_halo_regions!(fields::Tuple, args...; kwargs...) =
-    foreach(field -> fill_bounded_halo_regions!(field, args...; kwargs...), fields)
+@inline has_yinyang_field(::Tuple{}) = false
+@inline has_yinyang_field(fields::Tuple) = (first(fields) isa YinYangField) || has_yinyang_field(Base.tail(fields))
+
+function fill_bounded_halo_regions!(fields::Tuple, args...; kwargs...)
+    if has_yinyang_field(fields)
+        foreach(field -> fill_bounded_halo_regions!(field, args...; kwargs...), fields)
+    else
+        fill_halo_regions!(fields, args...; kwargs...)
+    end
+    return nothing
+end
 
 function fill_bounded_halo_regions!(field::YinYangField, args...; kwargs...)
     fill_halo_regions!(field, args...; kwargs...)

@@ -642,3 +642,8 @@ p = ρ R^m T
 where ``R^m`` is the mixture gas constant.
 """
 compute_auxiliary_dynamics_variables!(model) = nothing  # default: no-op
+
+# Whether dynamics pressure can be diagnosed directly from the adjusted thermodynamic state and temperature.
+@inline computes_pressure_with_thermodynamics(microphysics) = true
+@inline update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰, T, constants) = nothing
+@inline auxiliary_dynamics_halo_fields(dynamics) = ()

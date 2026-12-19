@@ -398,6 +398,8 @@ end
 @inline ∇ᶻp′(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρθ′, Cᴸ) =
     ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 
+@inline fill_predictor_halos!(::TerrainCompressibleDynamics, ρθ′★, model) = fill_substep_halos!(ρθ′★, model)
+
 @inline function vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics::TerrainCompressibleDynamics,
                                                     ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
                                                     p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, ::Type{FT}) where FT

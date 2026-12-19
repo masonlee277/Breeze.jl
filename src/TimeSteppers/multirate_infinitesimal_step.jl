@@ -1759,7 +1759,8 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
 
     store_outer_step_state!(ts, model)
     store_step_start_state!(ts.step_start, model)
-    freeze_linearization_state!(ts.substepper, model)
+    ts.relinearize_stages ? seed_time_averaged_velocities!(ts.substepper, model) :
+                            freeze_linearization_state!(ts.substepper, model)
 
     for i in 1:s
         ts.stage[] = i

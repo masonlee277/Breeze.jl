@@ -351,11 +351,9 @@ function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, �
     # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
-    # Snapshot outer-step-start state into U⁰ for use by all stages.
-    # The substepper also seeds its stage-1 cache and time-averaged
-    # transport velocity from this state.
+    # Snapshot outer-step-start state into U⁰ and seed the time-averaged transport velocity.
     store_initial_state!(model)
-    freeze_linearization_state!(ts.substepper, model)
+    seed_time_averaged_velocities!(ts.substepper, model)
 
     # Stage 1: U* = Uⁿ + (Δt/3) R(Uⁿ)
     acoustic_rk3_substep!(model, Δt, β₁, RoundToNearest(), callbacks)

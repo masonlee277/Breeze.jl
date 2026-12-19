@@ -206,6 +206,9 @@ fill_architecture_halos!(fields, arch) = fill_halo_regions!(fields)
 # Yin-Yang grid rotates it across panels.
 fill_substep_halos!(fields, grid::MultiRegionGrids) = fill_halo_regions!(fields)
 
+# Height-coordinate predictors are column-local; terrain grids exchange halos for horizontal slope terms.
+@inline fill_predictor_halos!(dynamics, ρθ′★, model) = nothing
+
 # TODO: delete this block once Oceananigans' topology-aware operators dispatch on every `AbstractGrid`
 # and include the interpolations (CliMA/Oceananigans.jl#6520), and import `δxTᶠᵃᵃ`, `δyTᵃᶠᵃ`,
 # `δxTᶜᵃᵃ`, `δyTᵃᶜᵃ`, `ℑxTᶠᵃᵃ`, `ℑyTᵃᶠᵃ`, `ℑxTᶜᵃᵃ`, `ℑyTᵃᶜᵃ` from Oceananigans.Operators. Oceananigans
@@ -3112,7 +3115,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
     # vertical advection applied to ρθ′★.
     @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection)
-    fill_halo_regions!(substepper.density_potential_temperature_predictor)
+    fill_predictor_halos!(model.dynamics, substepper.density_potential_temperature_predictor, model)
 
     # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
     @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)

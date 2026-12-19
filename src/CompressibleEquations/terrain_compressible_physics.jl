@@ -398,6 +398,21 @@ end
 @inline ∇ᶻp′(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρθ′, Cᴸ) =
     ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 
+@inline function vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics::TerrainCompressibleDynamics,
+                                                    ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
+                                                    p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, ::Type{FT}) where FT
+    ∂r_p′★ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ)
+    ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
+    Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★
+
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
+    ρ′ᶜᶜᶠ★ = ℑzᵃᵃᶠ(i, j, k, grid, ρ′★)
+    ρ′ᶜᶜᶠˢ⁻ = ℑzᵃᵃᶠ(i, j, k, grid, ρ′)
+    Gρwᵇ = qᵈ * g * (δτˢ⁻ * ρ′ᶜᶜᶠˢ⁻ + δτᵐ⁺ * ρ′ᶜᶜᶠ★)
+
+    return Gρwᵖ, Gρwᵇ, p′★⁻, p′⁻, ρ′★⁻, ρ′⁻
+end
+
 @inline function terrain_x_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                         ::SlopeOutsideInterpolation,
                                                         ρθ′, Cᴸ)

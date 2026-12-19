@@ -34,7 +34,7 @@ using Oceananigans: fields
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
-using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!
+using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!, masked_multiply
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
 using Oceananigans.Operators: Operators
@@ -91,7 +91,6 @@ Fields:
   chemistry/TKE); the slow ρθ tendency uses the current RK predictor velocity instead, not this cache.
 - `slow_vertical_momentum_tendency` (Gˢρw, z-faces): advection+Coriolis+closure+forcing (PGF/buoyancy
   excluded — those are in the fast operator).
-- `vertical_solver_source_term` (z-faces): explicit RHS of the (ρw)′ tridiagonal system.
 - `vertical_solver`: factorized `BatchedTridiagonalSolver` of the implicit (ρw)′ update, factored once
   per stage (`factor_vertical_solver!`) so that each substep solves by substitution.
 - `vertical_velocity_cache`, `density_cache`: the stage-entry predictor velocity and the dry
@@ -142,7 +141,6 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     time_averaged_velocities :: TAV
 
     slow_vertical_momentum_tendency :: GT
-    vertical_solver_source_term :: GT
     vertical_solver :: TS
 
     vertical_velocity_cache :: WC                 # stage-entry predictor w, split by momentum and ρθ
@@ -179,7 +177,6 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.previous_density_potential_temperature_perturbation),
                        adapt(to, a.time_averaged_velocities),
                        adapt(to, a.slow_vertical_momentum_tendency),
-                       adapt(to, a.vertical_solver_source_term),
                        adapt(to, a.vertical_solver),
                        adapt(to, a.vertical_velocity_cache),
                        adapt(to, a.density_cache),
@@ -382,7 +379,6 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                                 w = ZFaceField(grid))
 
     slow_vertical_momentum_tendency = ZFaceField(grid)
-    vertical_solver_source_term = ZFaceField(grid) # RHS stays FT, like the (ρw)′ solve target
 
     # Factored once per stage; the substeps solve by substitution. The column solvers are sized by the
     # region they solve on, so one is built per region.
@@ -415,7 +411,6 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               previous_density_potential_temperature_perturbation,
                               time_averaged_velocities,
                               slow_vertical_momentum_tendency,
-                              vertical_solver_source_term,
                               vertical_solver,
                               vertical_velocity_cache,
                               density_cache,
@@ -1164,7 +1159,7 @@ end
 #
 # yields the tridiag coefficients (ω≡ωᵐ⁺). Every PGF and buoyancy entry carries the face dry-mass
 # fraction qᵈ(k) (`dynamics_mass_fractionᶜᶜᶠ`), matching the explicit halves in
-# `_build_vertical_rhs!`. Damping and sponge act on (ρw)′ itself and take no factor:
+# `_solve_vertical_momentum!`. Damping and sponge act on (ρw)′ itself and take no factor:
 #
 #   A[k,k+1] = qᵈ(k)[−(ωΔτ)² Cᴸ(k)  θᴸ_face(k+1) rdz_c(k)   /Δzᶠ(k) − (ωΔτ)² g rdz_c(k)/2]
 #   A[k,k]   = 1 + qᵈ(k)[(ωΔτ)² θᴸ_face(k)(Cᴸ(k)rdz_c(k)+Cᴸ(k−1)rdz_c(k−1))/Δzᶠ(k) + (ωΔτ)² g(rdz_c(k)−rdz_c(k−1))/2]
@@ -1176,7 +1171,7 @@ end
 #   (ρw)′ₙ − ωαΔz² ∂z²(ρw)′ₙ = (ρw)′ₒ + (1−ω)αΔz² ∂z²(ρw)′ₒ.
 #
 # With dᵐ⁺≡ωαΔz², the −∂z² stencil adds  A[k,k±1] += −dᵐ⁺ rdz_c(k or k−1)/Δzᶠ(k),  A[k,k] += +dᵐ⁺(rdz_c(k)
-# + rdz_c(k−1))/Δzᶠ(k); the matching (1−ω) term goes on the predictor RHS in `_build_vertical_rhs!`.
+# + rdz_c(k−1))/Δzᶠ(k); the matching (1−ω) term goes on the predictor RHS in `_solve_vertical_momentum!`.
 # Constant-Courant scaling γ_z=αΔz²/Δτ makes dᵐ⁺ Δτ-independent. `damp_vertical=false`/`NoDivergenceDamping` ⇒ 0.
 
 # Implicit upper Rayleigh sponge (Klemp, Dudhia & Hassiotis 2008): a layer of thickness `depth`
@@ -1190,7 +1185,7 @@ end
 #     the slow tendency Gˢρw (`sponge_slow_tendency`, assembled once per stage);
 #   * the acoustic part −γ (ρw)′ is CN-weighted into the column tridiag: `|δτᵐ⁺|·γ` on the LHS
 #     diagonal (`sponge_term_diag`), matched by `|δτˢ⁻|·γ·ρw_old` on the RHS in
-#     `_build_vertical_rhs!` (`sponge_rhs`). Local in z, so no off-diagonal coupling.
+#     `_solve_vertical_momentum!` (`sponge_rhs`). Local in z, so no off-diagonal coupling.
 #
 # Damping only the perturbation would leave an established (quasi-steady) gravity wave untouched —
 # (ρw)′ measures the *change* over a stage, not the wave itself — and the absorbing layer would be a
@@ -1201,7 +1196,7 @@ end
 # γ = rate × ramp(z) is a function of the reference face coordinate alone, so it is precomputed
 # once per z-face by `materialize_sponge` and read here with a single load. It is read twice per
 # face per acoustic substep: from the tridiag diagonal, inside the serial-in-k Thomas sweep, and
-# from `_build_vertical_rhs!`.
+# on its explicit RHS in `_solve_vertical_momentum!`.
 @inline sponge_damping(i, j, k, grid, ::Nothing) = zero(grid)
 @inline sponge_damping(i, j, k, grid, sponge::UpperSponge) = @inbounds sponge.damping_profile[i, j, k]
 
@@ -1218,8 +1213,8 @@ function materialize_sponge(grid, sponge::UpperSponge)
     damping_rate = convert(FT, sponge.damping_rate)
     depth = convert(FT, sponge.depth)
 
-    # Faces 1:Nz+1 are the whole read range (the tridiag covers 1:Nz and `_build_vertical_rhs!`
-    # is launched over 1:Nz+1), so the halo values are left at the field's initial zero.
+    # Faces 1:Nz+1 are the whole read range (the tridiag covers 1:Nz and top face Nz+1 is impenetrable),
+    # so the halo values are left at the field's initial zero.
     damping_profile = Field{Nothing, Nothing, Face}(grid)
 
     @apply_regionally launch_sponge_damping_profile!(damping_profile, grid, damping_rate, depth, sponge.ramp)
@@ -1272,15 +1267,17 @@ end
 @inline sponge_term_diag(i, j, k, grid, sponge, δτᵐ⁺) =
     abs(δτᵐ⁺) * sponge_damping(i, j, k, grid, sponge)
 
-# `_build_vertical_rhs!` loads ρw′ at this face anyway, so there is nothing for a `::Nothing`
+# `_solve_vertical_momentum!` loads ρw′ at this face anyway, so there is nothing for a `::Nothing`
 # specialization to save here (unlike `sponge_slow_tendency` below).
 @inline sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw_old) =
     @inbounds abs(δτˢ⁻) * sponge_damping(i, j, k, grid, sponge) * ρw_old[i, j, k]
 
+@inline sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw⁰::Number) = abs(δτˢ⁻) * sponge_damping(i, j, k, grid, sponge) * ρw⁰
+
 # Rayleigh damping of the stage-entry vertical momentum, folded into the slow tendency Gˢρw. `ρwᴸ`
 # is the **Cartesian** ρw on both height-coordinate and terrain-following grids (see the terrain
 # assembly for why targeting ρw̃ would force the mean flow). `direction = sign(Δτ)` keeps the term
-# dissipative when integrating backwards, since `_build_vertical_rhs!` scales Gˢρw by the *signed*
+# dissipative when integrating backwards, since `_solve_vertical_momentum!` scales Gˢρw by the *signed*
 # Δτ (the acoustic half gets the same treatment through its `abs(δτ)` weights). Riding in Gˢρw also
 # means this half is scaled by `vertical_momentum_tendency_factor` along with the rest of the slow
 # tendency — irrelevant at its default of 1, but worth knowing if that knob is ever turned down.
@@ -1474,9 +1471,8 @@ end
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual)
 
-    # The only fill of the ρ′ halos in the stage: no substep kernel reads ρ′ off its own column, and the
-    # k = 0, Nz+1 values that `_build_vertical_rhs!` reads only feed its discarded boundary rows. Filled
-    # here, with (ρθ)′ and its stash in one launch per side, so those discarded reads stay finite.
+    # The only fill of the ρ′ halos in the stage: no substep kernel reads ρ′ off its own column. Filled
+    # here, with (ρθ)′ and its stash in one launch per side, so any halo reads stay finite.
     fill_halo_regions!((substepper.density_perturbation,
                         substepper.density_potential_temperature_perturbation,
                         substepper.previous_density_potential_temperature_perturbation))
@@ -2050,7 +2046,7 @@ pressure_gradient_stencil(dynamics) = nothing
 @inline force_remainder(i, j, k, grid, r::SEFR{Val{:y}}) =
     @inbounds r.dry_mass_fraction.y[i, j, k] * remainder_y_gradient(i, j, k, grid, r.pressure_gradient_stencil, linearized_pressure_remainder, r)
 
-# The bottom and top faces carry no vertical momentum tendency (see `_build_vertical_rhs!`).
+# The bottom and top faces carry no vertical momentum tendency (see `_solve_vertical_momentum!`).
 @inline function force_remainder(i, j, k, grid, r::SEFR{Val{:z}})
     g = r.thermodynamic_constants.gravitational_acceleration
     ∂z_R = ∂zᶜᶜᶠ(i, j, k, grid, linearized_pressure_remainder, r)
@@ -2098,6 +2094,22 @@ close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ
 #     - δτˢ⁻ = (1 − ω) Δτ
 #
 # See derivation in the split-explicit derivation in `docs/src/compressible_dynamics.md`.
+@inline function compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                    grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+    @inbounds begin
+        V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
+        ∇ʰ_M  = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, ρv′))
+        ∇ʰ_θM = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
+
+        ρ★ = ρ′[i, j, k] +
+            Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
+
+        ρθ★ = ρθ′[i, j, k] +
+            Δτ * (fθ * Gˢρᵡ[i, j, k] - ∇ʰ_θM) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu′, ρv′, ρw′)
+    end
+    return ρ★, ρθ★
+end
+
 @kernel function _build_predictors!(ρ′★, ρθ′★, ρθ′ˢ⁻, ρ′, ρθ′, ρw′, ρu′, ρv′,
                                     grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
 
@@ -2105,52 +2117,117 @@ close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ
 
     @inbounds begin
         ρθ′ˢ⁻[i, j, k] = ρθ′[i, j, k] # stash old (ρθ)′ for the divergence damping
-
-        V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
-        ∇ʰ_M  = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, ρv′))
-        ∇ʰ_θM = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
-
-        ρ′★[i, j, k] = ρ′[i, j, k] +
-            Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
-
-        ρθ′★[i, j, k] = ρθ′[i, j, k] +
-            Δτ * (fθ * Gˢρᵡ[i, j, k] - ∇ʰ_θM) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu′, ρv′, ρw′)
+        ρ★, ρθ★ = compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                     grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+        ρ′★[i, j, k] = ρ★
+        ρθ′★[i, j, k] = ρθ★
     end
 end
 
-# Face-level RHS for `(ρw)′ᵐ⁺`: split weights δτᵐ⁺ (predictor) and δτˢ⁻ (old-step) per
-# derivation (15). `dˢ⁻ = (1−ω) α Δz²` is the explicit half of the implicit vertical
-# damping (0 when damping off). Boundary rows: f[1] = 0 (matches b[1] = 1 ⇒ (ρw)′[1] = 0);
-# top face Nz+1 lives outside the solver (impenetrability w(top) = 0).
-@kernel function _build_vertical_rhs!(ρw′_rhs, ρ′★, ρθ′★, ρ′, ρθ′, ρw′,
-                                      grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, g, dˢ⁻,
-                                      fw, Gˢρw, sponge)
+# Predictor build with inline `- θᴸ ρ′★` removal for adaptive-implicit vertical advection
+@kernel function _build_predictors_without_mass_part!(ρ′★, ρθ′★, ρθ′ˢ⁻, ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                                      grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+
     i, j, k = @index(Global, NTuple)
-    Nz = size(grid, 3)
 
     @inbounds begin
-        ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ)
-        ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ)
-        Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
-
-        qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
-        ρ′ᶜᶜᶠ★  = ℑzᵃᵃᶠ(i, j, k, grid, ρ′★)
-        ρ′ᶜᶜᶠˢ⁻ = ℑzᵃᵃᶠ(i, j, k, grid, ρ′)
-        Gρwᵇ = qᵈ * g * (δτˢ⁻ * ρ′ᶜᶜᶠˢ⁻ + δτᵐ⁺ * ρ′ᶜᶜᶠ★) # buoyancy
-
-        ∂z²_ρw′ˢ⁻ = ∂zᶜᶜᶠ(i, j, k, grid, ∂zᶜᶜᶜ, ρw′)
-        Gρwᵈ = - dˢ⁻ * ∂z²_ρw′ˢ⁻ # damping
-
-        Gρwˢ = sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw′)
-
-        rhs = ρw′[i, j, k] + Δτ * fw * Gˢρw[i, j, k] - Gρwᵖ - Gρwᵇ - Gρwᵈ - Gρwˢ
-
-        # Interior faces 2:Nz carry the acoustic RHS; boundary faces 1 and Nz+1 are pinned to 0
-        # (tridiag b[1] = 1 ⇒ (ρw)′[1] = 0; impenetrability w(top) = 0). Branchless (launched over
-        # 1:Nz+1, no warp divergence); the boundary stencils read unfilled k=0/Nz+1 halos but the
-        # result is discarded.
-        ρw′_rhs[i, j, k] = ifelse((k != 1) & (k != Nz + 1), rhs, zero(rhs))
+        ρθ′ˢ⁻[i, j, k] = ρθ′[i, j, k]
+        ρ★, ρθ★ = compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                     grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+        ρ★₀ = convert(eltype(ρ′★), ρ★)
+        ρθ★₀ = convert(eltype(ρθ′★), ρθ★)
+        ρ′★[i, j, k] = ρ★₀
+        ρθ′★[i, j, k] = ρθ★₀ - θᴸ[i, j, k] * ρ★₀
     end
+end
+
+@inline function vertical_damping_rhs(i, j, k, grid, dˢ⁻, ρw⁻, ρw⁰, ρw⁺)
+    dˢ⁻ == 0 && return zero(ρw⁰)
+    ∂z⁺ = (ρw⁺ - ρw⁰) * Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
+    ∂z⁻ = (ρw⁰ - ρw⁻) * Δz⁻¹ᶜᶜᶜ(i, j, k - 1, grid)
+    return - dˢ⁻ * (∂z⁺ - ∂z⁻) * Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+end
+
+# Fused face-level RHS evaluation and factorized Thomas column solve for `(ρw)′ᵐ⁺`.
+# Keeps a 2-register `(ρw⁻, ρw⁰)` window so in-place writes never clobber `∂z²(ρw)′` at `k + 1`.
+@kernel function _solve_vertical_momentum!(ρw′, ρ′★, ρθ′★, ρ′, ρθ′, a, β, t,
+                                           grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, g, dˢ⁻,
+                                           fw, Gˢρw, sponge)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    FT = eltype(grid)
+    Φ = eltype(ρw′)
+
+    @inbounds begin
+        ρw⁻ = ρw′[i, j, 1]
+        ϕ⁻ = zero(Φ)
+        ρw′[i, j, 1] = ϕ⁻
+
+        if Nz >= 2
+            ρw⁰ = ρw′[i, j, 2]
+            C⁻ = Cᴸ[i, j, 1]
+            p′★⁻ = C⁻ * ρθ′★[i, j, 1]
+            p′⁻ = C⁻ * ρθ′[i, j, 1]
+            ρ′★⁻ = ρ′★[i, j, 1]
+            ρ′⁻ = ρ′[i, j, 1]
+
+            for k = 2:Nz
+                ρw⁺ = (dˢ⁻ != 0 || k < Nz) ? ρw′[i, j, k + 1] : zero(Φ)
+
+                Gρwᵖ, Gρwᵇ, p′★⁻, p′⁻, ρ′★⁻, ρ′⁻ =
+                    vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
+                                                       ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
+                                                       p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, FT)
+
+                Gρwᵈ = vertical_damping_rhs(i, j, k, grid, dˢ⁻, ρw⁻, ρw⁰, ρw⁺)
+                Gρwˢ = sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw⁰)
+
+                rhs = ρw⁰ + Δτ * fw * Gˢρw[i, j, k] - Gρwᵖ - Gρwᵇ - Gρwᵈ - Gρwˢ
+
+                aᵏ⁻¹ = a[i, j, k - 1]
+                βᵏ = β[i, j, k]
+                definitely_diagonally_dominant = abs(βᵏ) > 10 * eps(Φ)
+                ϕ★ = (rhs - masked_multiply(aᵏ⁻¹, ϕ⁻)) / βᵏ
+                ϕ⁻ = convert(Φ, ifelse(definitely_diagonally_dominant, ϕ★, rhs))
+                ρw′[i, j, k] = ϕ⁻
+
+                ρw⁻ = ρw⁰
+                ρw⁰ = ρw⁺
+            end
+
+            ϕ⁺ = ϕ⁻
+            for k = Nz-1:-1:2
+                ϕ⁺ = convert(Φ, ρw′[i, j, k] - masked_multiply(t[i, j, k + 1], ϕ⁺))
+                ρw′[i, j, k] = ϕ⁺
+            end
+        end
+    end
+end
+
+@inline function vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
+                                                    ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
+                                                    p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, ::Type{FT}) where FT
+    @inbounds begin
+        C⁰ = Cᴸ[i, j, k]
+        p′★⁰ = C⁰ * ρθ′★[i, j, k]
+        p′⁰ = C⁰ * ρθ′[i, j, k]
+        ρ′★⁰ = ρ′★[i, j, k]
+        ρ′⁰ = ρ′[i, j, k]
+    end
+
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
+    Δz⁻¹ᶠ = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+
+    ∂r_p′★ = qᵈ * ((p′★⁰ - p′★⁻) * Δz⁻¹ᶠ)
+    ∂r_p′ˢ⁻ = qᵈ * ((p′⁰ - p′⁻) * Δz⁻¹ᶠ)
+    Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★
+
+    half = one(FT) / 2
+    ρ′ᶜᶜᶠ★ = half * (ρ′★⁻ + ρ′★⁰)
+    ρ′ᶜᶜᶠˢ⁻ = half * (ρ′⁻ + ρ′⁰)
+    Gρwᵇ = qᵈ * g * (δτˢ⁻ * ρ′ᶜᶜᶠˢ⁻ + δτᵐ⁺ * ρ′ᶜᶜᶠ★)
+
+    return Gρwᵖ, Gρwᵇ, p′★⁰, p′⁰, ρ′★⁰, ρ′⁰
 end
 
 # θᴸ · (ρu)′ at an x-face. Used in the area-weighted horizontal
@@ -2838,22 +2915,42 @@ function implicit_advection_substep!(model, substepper, advection::AdaptiveImpli
     ρθ′ = substepper.density_potential_temperature_predictor
     ρ′ = substepper.density_predictor
     θᴸ = substepper.linearization_potential_temperature
+    solver = substepper.implicit_advection_solver
     grid = model.grid
     arch = architecture(grid)
 
-    # The withheld transport acts on the potential-temperature part of (ρθ)′ only. Its mass part
-    # θᴸ ρ′ is already carried by the acoustic mass flux, and ρ′ takes no implicit transport, so
-    # solving for the whole (ρθ)′ would move θᴸ ρ′ a second time and spoil θ = ρθ / ρᵈ even in a
-    # uniform-θ atmosphere, by an amount that grows with the implicit Courant number.
-    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, -1)
-    solve!(ρθ′, substepper.implicit_advection_solver, ρθ′)
-    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, +1)
+    # Solve the factorized implicit advection system on `(ρθ′ − θᴸ ρ′)` and restore `+ θᴸ ρ′` in back-substitution.
+    launch!(arch, grid, :xy, _solve_implicit_advection_and_add_density!,
+            ρθ′, ρ′, θᴸ, solver.factors.a, solver.factors.β, solver.t, grid)
     return nothing
 end
 
-@kernel function _add_scaled_density!(ρθ′, θᴸ, ρ′, sign)
-    i, j, k = @index(Global, NTuple)
-    @inbounds ρθ′[i, j, k] += sign * θᴸ[i, j, k] * ρ′[i, j, k]
+@kernel function _solve_implicit_advection_and_add_density!(ρθ′, ρ′, θᴸ, a, β, t, grid)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    Φ = eltype(ρθ′)
+
+    @inbounds begin
+        ϕ⁻ = convert(Φ, ρθ′[i, j, 1] / β[i, j, 1])
+        ρθ′[i, j, 1] = ϕ⁻
+
+        for k = 2:Nz
+            aᵏ⁻¹ = a[i, j, k - 1]
+            βᵏ = β[i, j, k]
+            fᵏ = ρθ′[i, j, k]
+            definitely_diagonally_dominant = abs(βᵏ) > 10 * eps(Φ)
+            ϕ★ = (fᵏ - masked_multiply(aᵏ⁻¹, ϕ⁻)) / βᵏ
+            ϕ⁻ = convert(Φ, ifelse(definitely_diagonally_dominant, ϕ★, fᵏ))
+            ρθ′[i, j, k] = ϕ⁻
+        end
+
+        ϕ⁺ = ϕ⁻
+        ρθ′[i, j, Nz] = ϕ⁺ + θᴸ[i, j, Nz] * ρ′[i, j, Nz]
+        for k = Nz-1:-1:1
+            ϕ⁺ = convert(Φ, ρθ′[i, j, k] - masked_multiply(t[i, j, k + 1], ϕ⁺))
+            ρθ′[i, j, k] = ϕ⁺ + θᴸ[i, j, k] * ρ′[i, j, k]
+        end
+    end
 end
 
 # The (ρθ)′ implicit-advection system is the same on every substep of a stage — its coefficients depend only on
@@ -3055,8 +3152,8 @@ function launch_acoustic_predictors!(substepper, model, stage, advection)
     Gⁿ = model.timestepper.Gⁿ
     (; Δτ, δτˢ⁻, Gˢρᵡ) = stage
 
-    # `_build_predictors!` also stashes old (ρθ)′ into ρθ′ˢ⁻.
-    launch!(arch, grid, :xyz, _build_predictors!,
+    kernel! = advection isa AdaptiveImplicitVerticalAdvection ? _build_predictors_without_mass_part! : _build_predictors!
+    launch!(arch, grid, :xyz, kernel!,
             substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
             substepper.previous_density_potential_temperature_perturbation,
@@ -3073,7 +3170,7 @@ function launch_acoustic_predictors!(substepper, model, stage, advection)
     return nothing
 end
 
-# Steps C and D on one region: the (ρw)′ tridiagonal RHS and solve, and the post-solve recovery,
+# Steps C and D on one region: the fused (ρw)′ tridiagonal RHS + solve, and the post-solve recovery,
 # which are local to each column. The caller fills the halos.
 function launch_acoustic_column_solve!(substepper, model, stage)
     grid = model.grid
@@ -3092,26 +3189,20 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
-    launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
-            _build_vertical_rhs!,
-            substepper.vertical_solver_source_term,
+    # Step C: fused vertical RHS evaluation and implicit tridiag solve for `(ρw)′`.
+    solver = substepper.vertical_solver
+    launch!(arch, grid, :xy, _solve_vertical_momentum!,
+            substepper.momentum_perturbation.w,
             substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
-            substepper.momentum_perturbation.w,
+            solver.factors.a, solver.factors.β, solver.t,
             grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
             substepper.linearization_pressure_coefficient,
             g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
             substepper.slow_vertical_momentum_tendency,
             substepper.sponge)
-
-    # Step C: implicit tridiag solve for (ρw)′ with implicit-half δτᵐ⁺
-    # and (when active) implicit vertical damping prefactor `dᵐ⁺`.
-    # `sponge` may add an implicit Rayleigh contribution on the
-    # diagonal in a layer below the lid. The system is the same on every substep
-    # of the stage, so it was factored once (`factor_vertical_solver!`).
-    solve!(substepper.momentum_perturbation.w, substepper.vertical_solver, substepper.vertical_solver_source_term)
 
     # Step D: post-solve recovery of ρ′, (ρθ)′ using new (ρw)′
     launch!(arch, grid, :xyz, _post_solve_recovery!,

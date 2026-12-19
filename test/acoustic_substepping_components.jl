@@ -29,9 +29,12 @@ using Breeze.CompressibleEquations: ExplicitTimeStepping, SplitExplicitTimeDiscr
                                     horizontal_damping_scale, κˣ, κʸ,
                                     FixedHorizontalDampingScale, LocalHorizontalDampingScale,
                                     NoHorizontalDampingScale
-using Breeze.CompressibleEquations: _build_vertical_rhs!, _explicit_horizontal_step!,
+using Breeze.CompressibleEquations: _build_predictors!, _build_predictors_without_mass_part!,
+                                    _solve_implicit_advection_and_add_density!,
+                                    _explicit_horizontal_step!,
+                                    _solve_vertical_momentum!,
                                     implicit_damping_factors, prepare_acoustic_cache!, acoustic_substep_loop!,
-                                    factor_vertical_solver!,
+                                    factor_vertical_solver!, factor_implicit_advection!,
                                     solve_tridiagonal_columns_in_place!,
                                     filter_implicit_requests, split_tuple,
                                     implicit_operator_key, implicit_steps_in_place!
@@ -141,7 +144,7 @@ end
     # `nothing` in the dynamics slot takes the default unit mass fraction and checks the bare
     # coefficient algebra. A uniformly moist compressible state then weights every PGF and
     # buoyancy entry of a row by that row's face fraction qᵈ = ρᵈ/ρ = 1 − qᵗ, and leaves the
-    # damping entry alone — the matrix side of the weighting `_build_vertical_rhs!` applies.
+    # damping entry alone — the matrix side of the weighting `_solve_vertical_momentum!` applies.
     qᵗ = FT(0.02)
     moist_model = AtmosphereModel(grid; dynamics = CompressibleDynamics(ExplicitTimeStepping()))
     set!(moist_model; θ=300, ρ=1.1, qᵗ=qᵗ)
@@ -717,53 +720,205 @@ for arch in arches
         end
     end
 
-    # `_build_vertical_rhs!` reads (ρw)′ at faces k−1, k, k+1 for the implicit vertical-damping
-    # term `∂z²(ρw)′`, so its destination must not be `momentum_perturbation.w`: a thread would
-    # otherwise read a neighbour another thread has already overwritten. The driver writes into
-    # the dedicated `vertical_solver_source_term` field instead.
-    @testset "Vertical RHS build leaves (ρw)′ intact [$(arch), $(FT)]" for FT in as_test_float_types(arch)
+    # `_solve_vertical_momentum!` evaluates the vertical RHS on the fly during the forward Thomas
+    # sweep while overwriting `(ρw)′` in place. With `damp_vertical=true` (`dˢ⁻ ≠ 0`), `∂z²(ρw)′`
+    # reads `(ρw)′` at faces k−1, k, k+1, so the fused sweep must keep prior `(ρw)′` values in
+    # registers to match an explicit operator assembly + `solve!` and satisfy `A * (ρw)′ = rhs`.
+    @testset "Fused vertical solve matches explicit RHS + solve [$(arch), $(FT)]" for FT in as_test_float_types(arch)
         old_FT = Oceananigans.defaults.FloatType
         Oceananigans.defaults.FloatType = FT
+        z_faces = FT[0, 500, 1200, 2100, 3200, 4500, 6000, 7800, 10000]
         grid = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5),
-                               x=(0, 8kilometers), y=(0, 8kilometers), z=(0, 8kilometers))
+                               x=(0, 8kilometers), y=(0, 8kilometers), z=z_faces)
 
         damping = ThermalDivergenceDamping(coefficient=FT(0.05), damp_vertical=true)
-        td = SplitExplicitTimeDiscretization(substeps=4; damping)
+        sponge = UpperSponge(depth=FT(3000), damping_rate=FT(0.02))
+        td = SplitExplicitTimeDiscretization(substeps=4; damping, sponge)
         dynamics = CompressibleDynamics(td; reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model; θ=300, u=0, ρ=model.dynamics.reference_state.density)
 
         substepper = model.timestepper.substepper
-        @test parent(substepper.vertical_solver_source_term) !== parent(substepper.momentum_perturbation.w)
 
-        # `dˢ⁻ ≠ 0` is what makes the aliased stencil observable in the first place.
+        # `dˢ⁻ ≠ 0` makes any in-place read-after-write hazard on `(ρw)′` immediately observable.
         ω = FT(substepper.forward_weight)
         dᵐ⁺, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
         @test dˢ⁻ != 0
 
-        time_step!(model, 6)
-
-        ρw′ = deepcopy(interior(substepper.momentum_perturbation.w))
         Δτ = FT(1.5)
-        launch!(architecture(grid), grid,
-                KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
-                _build_vertical_rhs!,
-                substepper.vertical_solver_source_term,
+        δτᵐ⁺ = ω * Δτ
+        δτˢ⁻ = (1 - ω) * Δτ
+        g = FT(model.thermodynamic_constants.gravitational_acceleration)
+        prepare_acoustic_cache!(substepper, model)
+        factor_vertical_solver!(substepper, grid, model.dynamics, model.thermodynamic_constants, δτᵐ⁺)
+
+        # Seed non-trivial perturbations so every RHS term (PGF, buoyancy, vertical damping, sponge) is active.
+        set!(substepper.density_perturbation, (x, y, z) -> FT(1e-3) * sinpi(2x / 8kilometers) * cospi(z / 10000))
+        set!(substepper.density_predictor, (x, y, z) -> FT(1.2e-3) * cospi(2y / 8kilometers) * sinpi(z / 10000))
+        set!(substepper.density_potential_temperature_perturbation, (x, y, z) -> FT(0.2) * sinpi(2x / 8kilometers) * sinpi(z / 10000))
+        set!(substepper.density_potential_temperature_predictor, (x, y, z) -> FT(0.25) * cospi(2y / 8kilometers) * cospi(z / 10000))
+        set!(substepper.slow_vertical_momentum_tendency, (x, y, z) -> FT(1e-2) * sinpi(z / 10000))
+        set!(substepper.momentum_perturbation.w, (x, y, z) -> FT(0.3) * sinpi(z / 10000) * (1 + FT(0.2) * sinpi(2x / 8kilometers)))
+
+        # Independently assemble the explicit face-level RHS from the discrete vertical operators
+        Nx, Ny, Nz = size(grid)
+        Δzᶜ = diff(z_faces)
+        zᶜ = (z_faces[1:end-1] .+ z_faces[2:end]) ./ 2
+        Δzᶠ = diff(zᶜ)
+        ρ′ = Array(interior(substepper.density_perturbation))
+        ρ′★ = Array(interior(substepper.density_predictor))
+        ρθ′ = Array(interior(substepper.density_potential_temperature_perturbation))
+        ρθ′★ = Array(interior(substepper.density_potential_temperature_predictor))
+        ρw′ = Array(interior(substepper.momentum_perturbation.w))
+        C = Array(interior(substepper.linearization_pressure_coefficient))
+        Gˢρw = Array(interior(substepper.slow_vertical_momentum_tendency))
+        γ = Array(interior(substepper.sponge.damping_profile))
+        fw = substepper.vertical_momentum_tendency_factor
+        half = one(FT) / 2
+
+        source_values = zeros(FT, Nx, Ny, Nz + 1)
+        for j in 1:Ny, i in 1:Nx, k in 2:Nz
+            ∂zP★ = (C[i, j, k] * ρθ′★[i, j, k] - C[i, j, k - 1] * ρθ′★[i, j, k - 1]) * inv(Δzᶠ[k - 1])
+            ∂zPˢ⁻ = (C[i, j, k] * ρθ′[i, j, k] - C[i, j, k - 1] * ρθ′[i, j, k - 1]) * inv(Δzᶠ[k - 1])
+            Gρwᵖ = δτˢ⁻ * ∂zPˢ⁻ + δτᵐ⁺ * ∂zP★
+            Gρwᵇ = g * (δτˢ⁻ * half * (ρ′[i, j, k - 1] + ρ′[i, j, k]) +
+                        δτᵐ⁺ * half * (ρ′★[i, j, k - 1] + ρ′★[i, j, k]))
+            ∂z⁺ = (ρw′[i, j, k + 1] - ρw′[i, j, k]) * inv(Δzᶜ[k])
+            ∂z⁻ = (ρw′[i, j, k] - ρw′[i, j, k - 1]) * inv(Δzᶜ[k - 1])
+            Gρwᵈ = - dˢ⁻ * (∂z⁺ - ∂z⁻) * inv(Δzᶠ[k - 1])
+            Gρwˢ = abs(δτˢ⁻) * γ[1, 1, k] * ρw′[i, j, k]
+            source_values[i, j, k] = ρw′[i, j, k] + Δτ * fw * Gˢρw[i, j, k] - Gρwᵖ - Gρwᵇ - Gρwᵈ - Gρwˢ
+        end
+
+        source_term = ZFaceField(grid)
+        interior(source_term) .= on_architecture(arch, source_values)
+        ρw′₀ = ZFaceField(grid)
+        solve!(ρw′₀, substepper.vertical_solver, source_term)
+
+        solver = substepper.vertical_solver
+        launch!(architecture(grid), grid, :xy,
+                _solve_vertical_momentum!,
+                substepper.momentum_perturbation.w,
                 substepper.density_predictor,
                 substepper.density_potential_temperature_predictor,
                 substepper.density_perturbation,
                 substepper.density_potential_temperature_perturbation,
-                substepper.momentum_perturbation.w,
-                grid, model.dynamics, Δτ, ω * Δτ, (1 - ω) * Δτ,
-                substepper.linearization_pressure_coefficient,
-                FT(model.thermodynamic_constants.gravitational_acceleration), dˢ⁻,
+                solver.factors.a, solver.factors.β, solver.t,
+                grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
+                substepper.linearization_pressure_coefficient, g, dˢ⁻,
                 substepper.vertical_momentum_tendency_factor,
                 substepper.slow_vertical_momentum_tendency,
                 substepper.sponge)
 
-        # Building the RHS must not touch its own (ρw)′ input.
-        @test interior(substepper.momentum_perturbation.w) == ρw′
-        @test !any(isnan, parent(substepper.vertical_solver_source_term))
+        solved = Array(interior(substepper.momentum_perturbation.w))
+        if arch isa CPU
+            @test solved == Array(interior(ρw′₀))
+        else
+            @test isapprox(solved, Array(interior(ρw′₀)); rtol=8eps(FT), atol=8eps(FT))
+        end
+
+        # Independently verify the tridiagonal linear-system residual A * (ρw)′ ≈ rhs on an interior column
+        i₀, j₀ = 3, 4
+        θᴸ = substepper.linearization_potential_temperature
+        Cᴸ = substepper.linearization_pressure_coefficient
+        params = (θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, substepper.sponge, model.dynamics)
+        a = @allowscalar [get_coefficient(i₀, j₀, k, grid, AcousticTridiagLower(), nothing, ZDirection(), params...) for k in 1:Nz-1]
+        b = @allowscalar [get_coefficient(i₀, j₀, k, grid, AcousticTridiagDiagonal(), nothing, ZDirection(), params...) for k in 1:Nz]
+        c = @allowscalar [get_coefficient(i₀, j₀, k, grid, AcousticTridiagUpper(), nothing, ZDirection(), params...) for k in 1:Nz-1]
+        x = solved[i₀, j₀, 1:Nz]
+        Ax = [b[k] * x[k] + (k > 1 ? a[k - 1] * x[k - 1] : zero(FT)) + (k < Nz ? c[k] * x[k + 1] : zero(FT)) for k in 1:Nz]
+        @test isapprox(Ax, source_values[i₀, j₀, 1:Nz]; rtol=16eps(FT), atol=16eps(FT))
+        @test !any(isnan, Array(parent(substepper.momentum_perturbation.w)))
+        Oceananigans.defaults.FloatType = old_FT
+    end
+
+    @testset "Fused adaptive-implicit Step B matches explicit predictor + solve [$(arch), $(FT)]" for FT in as_test_float_types(arch)
+        old_FT = Oceananigans.defaults.FloatType
+        Oceananigans.defaults.FloatType = FT
+        z_faces = FT[0, 500, 1200, 2100, 3200, 4500, 6000, 7800, 10000]
+        grid = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5),
+                               x=(0, 8kilometers), y=(0, 8kilometers), z=z_faces)
+
+        advection = WENO(FT; order=5, time_discretization=AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(0.5)))
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=4);
+                                        reference_potential_temperature=300)
+        model = AtmosphereModel(grid; dynamics, advection)
+        set!(model; θ=(x, y, z) -> FT(300) + FT(5) * sinpi(z / 10000),
+                    u=FT(1), w=(x, y, z) -> FT(400) * sinpi(z / 10000),
+                    ρ=model.dynamics.reference_state.density)
+
+        substepper = model.timestepper.substepper
+        Δτ = FT(1.5)
+        ω = FT(substepper.forward_weight)
+        δτˢ⁻ = (1 - ω) * Δτ
+        prepare_acoustic_cache!(substepper, model)
+        parent(substepper.vertical_velocity_cache) .= parent(model.velocities.w)
+        parent(substepper.density_cache) .= parent(model.dynamics.dry_density)
+        factor_implicit_advection!(model, substepper, advection, Δτ)
+        @test any(!iszero, Array(substepper.implicit_advection_solver.factors.a))
+
+        set!(substepper.density_perturbation, (x, y, z) -> FT(1e-3) * sinpi(2x / 8kilometers) * cospi(z / 10000))
+        set!(substepper.density_potential_temperature_perturbation, (x, y, z) -> FT(0.2) * sinpi(2x / 8kilometers) * sinpi(z / 10000))
+        set!(substepper.momentum_perturbation.u, (x, y, z) -> FT(0.4) * cospi(2x / 8kilometers))
+        set!(substepper.momentum_perturbation.v, (x, y, z) -> FT(0.3) * sinpi(2y / 8kilometers))
+        set!(substepper.momentum_perturbation.w, (x, y, z) -> FT(0.5) * sinpi(z / 10000))
+        set!(model.timestepper.Gⁿ.ρᵈ, (x, y, z) -> FT(1e-4) * cospi(z / 10000))
+        set!(substepper.scaled_thermodynamic_tendency, (x, y, z) -> FT(2e-2) * sinpi(z / 10000))
+        fill_halo_regions!((substepper.density_perturbation,
+                            substepper.density_potential_temperature_perturbation,
+                            substepper.momentum_perturbation.u,
+                            substepper.momentum_perturbation.v,
+                            substepper.momentum_perturbation.w))
+
+        ρ′★₀ = CenterField(grid)
+        ρθ′★₀ = CenterField(grid)
+        ρθ′ˢ⁻₀ = CenterField(grid)
+        θᴸ = substepper.linearization_potential_temperature
+
+        launch!(architecture(grid), grid, :xyz, _build_predictors!,
+                ρ′★₀, ρθ′★₀, ρθ′ˢ⁻₀,
+                substepper.density_perturbation,
+                substepper.density_potential_temperature_perturbation,
+                substepper.momentum_perturbation.w,
+                substepper.momentum_perturbation.u,
+                substepper.momentum_perturbation.v,
+                grid, model.dynamics, Δτ, δτˢ⁻,
+                model.timestepper.Gⁿ.ρᵈ,
+                substepper.scaled_thermodynamic_tendency,
+                substepper.thermodynamic_tendency_factor, θᴸ)
+        interior(ρθ′★₀) .-= interior(θᴸ) .* interior(ρ′★₀)
+        solve!(ρθ′★₀, substepper.implicit_advection_solver, ρθ′★₀)
+        interior(ρθ′★₀) .+= interior(θᴸ) .* interior(ρ′★₀)
+
+        launch!(architecture(grid), grid, :xyz, _build_predictors_without_mass_part!,
+                substepper.density_predictor,
+                substepper.density_potential_temperature_predictor,
+                substepper.previous_density_potential_temperature_perturbation,
+                substepper.density_perturbation,
+                substepper.density_potential_temperature_perturbation,
+                substepper.momentum_perturbation.w,
+                substepper.momentum_perturbation.u,
+                substepper.momentum_perturbation.v,
+                grid, model.dynamics, Δτ, δτˢ⁻,
+                model.timestepper.Gⁿ.ρᵈ,
+                substepper.scaled_thermodynamic_tendency,
+                substepper.thermodynamic_tendency_factor, θᴸ)
+        solver = substepper.implicit_advection_solver
+        launch!(architecture(grid), grid, :xy, _solve_implicit_advection_and_add_density!,
+                substepper.density_potential_temperature_predictor,
+                substepper.density_predictor, θᴸ,
+                solver.factors.a, solver.factors.β, solver.t, grid)
+
+        @test all(isfinite, Array(interior(substepper.density_potential_temperature_predictor)))
+        if arch isa CPU
+            @test Array(interior(substepper.density_predictor)) == Array(interior(ρ′★₀))
+            @test Array(interior(substepper.density_potential_temperature_predictor)) == Array(interior(ρθ′★₀))
+            @test Array(interior(substepper.previous_density_potential_temperature_perturbation)) == Array(interior(ρθ′ˢ⁻₀))
+        else
+            @test isapprox(Array(interior(substepper.density_predictor)), Array(interior(ρ′★₀)); rtol=8eps(FT), atol=8eps(FT))
+            @test isapprox(Array(interior(substepper.density_potential_temperature_predictor)), Array(interior(ρθ′★₀)); rtol=8eps(FT), atol=8eps(FT))
+            @test Array(interior(substepper.previous_density_potential_temperature_perturbation)) == Array(interior(ρθ′ˢ⁻₀))
+        end
         Oceananigans.defaults.FloatType = old_FT
     end
 

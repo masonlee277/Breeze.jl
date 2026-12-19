@@ -516,6 +516,9 @@ end
                                                                     fields, ::Val{id}, args...) where id =
     @inbounds fields.tupled_implicit_linear_coefficients[id][i, j, k]
 
+AtmosphereModels.implicit_closure_operator_key(::FlavorOfTKEClosure, fields, ::Nothing) = fields.Kᵘ
+AtmosphereModels.implicit_closure_operator_key(::FlavorOfTKEClosure, fields, ::Val{id}) where id = (fields.tupled_tracer_diffusivities[id], fields.tupled_implicit_linear_coefficients[id])
+
 #####
 ##### Stability functions: dispatch on the stability-function type. The arguments beyond the
 ##### closure — the velocities and the stored N² — are what a Richardson-number-dependent variant

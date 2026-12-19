@@ -48,13 +48,16 @@ using Oceananigans.Grids: Center, Face, ZDirection
 using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume
 using Oceananigans.Utils: SumOfArrays
 using Oceananigans.TurbulenceClosures:
+    ScalarDiffusivity,
     VerticallyImplicitDiffusionLowerDiagonal,
     VerticallyImplicitDiffusionDiagonal,
     VerticallyImplicitDiffusionUpperDiagonal,
     _implicit_linear_coefficient,
     _ivd_lower_diagonal,
     _ivd_upper_diagonal,
-    boundary_flux_diagonal
+    boundary_flux_diagonal,
+    diffusivity,
+    viscosity
 
 # Breeze-owned wrapper routing a prognostic's implicit solve to the density-weighted
 # coefficients below. Wrapping the scheme puts a Breeze-owned type in the `get_coefficient`
@@ -266,6 +269,16 @@ end
     d_bc   = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
     return d_diff + d_adv + d_bc
 end
+
+#####
+##### Shared-operator key for batched column solves
+#####
+
+implicit_closure_operator_key(::Nothing, closure_fields, tracer_index) = nothing
+implicit_closure_operator_key(closures::Tuple, closure_fields::Tuple, tracer_index) = map((c, K) -> implicit_closure_operator_key(c, K, tracer_index), closures, closure_fields)
+implicit_closure_operator_key(closure::ScalarDiffusivity, closure_fields, ::Nothing) = (:viscosity, viscosity(closure, closure_fields))
+implicit_closure_operator_key(closure::ScalarDiffusivity, closure_fields, tracer_index::Val) = diffusivity(closure, closure_fields, tracer_index)
+implicit_closure_operator_key(closure, closure_fields, tracer_index) = tracer_index
 
 #####
 ##### Sedimentation of condensate content by the implicit remainder

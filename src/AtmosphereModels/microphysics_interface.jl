@@ -1059,6 +1059,9 @@ This works for **non-equilibrium schemes** where cloud condensate is prognostic.
 Non-equilibrium schemes don't need `𝒰` to build their state (they use prognostic fields).
 
 **Saturation adjustment schemes** should override this to read from diagnostic fields.
+Non-equilibrium schemes whose `grid_moisture_fractions` read diagnostic fields updated later
+in `update_microphysical_fields!` must opt out of fused pressure diagnosis via
+`computes_pressure_with_thermodynamics(::MyMicrophysics) = false`.
 """
 @inline function grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛ, μ_fields)
     μ = extract_microphysical_prognostics(i, j, k, microphysics, μ_fields)

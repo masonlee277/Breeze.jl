@@ -9,7 +9,8 @@ using Breeze.Microphysics.PredictedParticleProperties:
     evaluate_at,
     ice_terminal_velocities,
     prepare_interpolation,
-    rain_terminal_velocities
+    rain_terminal_velocities,
+    tabulate_rain_from_quadrature
 
 @testset "Rime-density-indexed table transforms" begin
     # Tables that return whichever argument the rime-density index occupies: the last of
@@ -83,6 +84,15 @@ end
 
     log_lambda = 3.5
     @test p3.rain.velocity_mass(log_lambda) > 0
+end
+
+@testset "Rain tables build on default_arch [$FT]" for FT in test_float_types()
+    rain_cpu = tabulate_rain_from_quadrature(RainDrops(FT), CPU(), FT)
+    rain_arch = tabulate_rain_from_quadrature(RainDrops(FT), default_arch, FT)
+
+    @test Array(rain_arch.velocity_mass.table) ≈ Array(rain_cpu.velocity_mass.table)
+    @test Array(rain_arch.velocity_number.table) ≈ Array(rain_cpu.velocity_number.table)
+    @test Array(rain_arch.evaporation.table) ≈ Array(rain_cpu.evaporation.table)
 end
 
 # The rain quadrature runs before a scheme exists, so `read_lookup_tables` hands it the

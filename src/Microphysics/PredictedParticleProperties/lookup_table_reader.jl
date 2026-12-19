@@ -250,9 +250,9 @@ function tabulate_rain_from_quadrature(rain::RainDrops, arch=CPU(),
     # evaporation velocity-diameter table alike.
     fall_speed = convert(RainFallSpeed{FT}, rain.fall_speed)
 
-    mass_weighted_velocity = RainMassWeightedVelocity(FT; points=quadrature_points, floors, fall_speed)
-    number_weighted_velocity = RainNumberWeightedVelocity(FT; points=quadrature_points, floors, fall_speed)
-    velocity_diameter_integral = RainVelocityDiameterIntegral(FT; points=quadrature_points, fall_speed)
+    mass_weighted_velocity = on_architecture(arch, RainMassWeightedVelocity(FT; points=quadrature_points, floors, fall_speed))
+    number_weighted_velocity = on_architecture(arch, RainNumberWeightedVelocity(FT; points=quadrature_points, floors, fall_speed))
+    velocity_diameter_integral = on_architecture(arch, RainVelocityDiameterIntegral(FT; points=quadrature_points, fall_speed))
 
     tab_vel_mass = TabulatedFunction(mass_weighted_velocity, arch, FT;
                                      range=log_lambda_range, points=lambda_points)

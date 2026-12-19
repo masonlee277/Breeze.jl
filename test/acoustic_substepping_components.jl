@@ -33,8 +33,9 @@ using Breeze.CompressibleEquations: _build_vertical_rhs!, _explicit_horizontal_s
                                     implicit_damping_factors, prepare_acoustic_cache!, acoustic_substep_loop!,
                                     factor_vertical_solver!,
                                     solve_tridiagonal_columns_in_place!,
-                                    filter_implicit_requests, split_tuple, implicit_steps_in_place!
-using Breeze.AtmosphereModels: SlowDynamics,
+                                    filter_implicit_requests, split_tuple,
+                                    implicit_operator_key, implicit_steps_in_place!
+using Breeze.AtmosphereModels: SlowDynamics, StageEndDensity, OutflowEnabledVelocity, implicit_step_scheme,
                                x_pressure_gradient, y_pressure_gradient, z_pressure_gradient,
                                buoyancy_forceᶜᶜᶜ, continuity_density, standard_pressure
 using Breeze.Thermodynamics: ExnerReferenceState, surface_density, LiquidIceDensityState, MoistureMassFractions,
@@ -42,20 +43,25 @@ using Breeze.Thermodynamics: ExnerReferenceState, surface_density, LiquidIceDens
 using Breeze.Microphysics: adjust_thermodynamic_state
 using GPUArraysCore: @allowscalar
 using Oceananigans
-using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Advection: AbstractAdvectionScheme, AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Architectures: architecture, on_architecture
-using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.BoundaryConditions: BoundaryConditions, fill_halo_regions!, IMEXFluxBoundaryCondition
 using Oceananigans.Grids: ZDirection
 using Oceananigans.Solvers: BatchedTridiagonalSolver, get_coefficient, solve!
-using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, implicit_diffusion_solver
+using Oceananigans.TimeSteppers: implicit_step!
+using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, VerticalScalarDiffusivity,
+                                       implicit_diffusion_solver, build_closure_fields
 using Oceananigans.Units
-using Oceananigans.Utils: KernelParameters, launch!
+using Oceananigans.Utils: KernelParameters, SumOfArrays, launch!, with_tracers
 using Test
 using Metal: Metal, MetalBackend
 
 const arches = (Metal.functional() || get(ENV, "BREEZE_FORCE_METAL_FUNCTIONAL", "false") == "true") ? (default_arch, GPU(MetalBackend())) : (default_arch,)
 
 as_test_float_types(arch) = arch isa GPU{MetalBackend} ? (Float32,) : test_float_types()
+
+struct CustomImplicitAdvection <: AbstractAdvectionScheme{1, Float64, Nothing} end
+BoundaryConditions.needs_implicit_solver(::CustomImplicitAdvection) = true
 
 @testset "Horizontal acoustic step applies the frozen and perturbation pressure gradients" begin
     FT = Float64
@@ -543,6 +549,172 @@ for arch in arches
         @test Array(batch[1]) == reference
         @test Array(batch[2]) == other_references[1]
         @test Array(batch[3]) == other_references[2]
+    end
+
+    @testset "Shared-factorization implicit_steps_in_place! reproduces implicit_step! [$(arch), $(FT)]" for FT in as_test_float_types(arch)
+        Nz = 9
+        z_faces = [200 * (0.2 * (k / Nz) + 0.8 * (k / Nz)^2) for k in 0:Nz]
+        grid = RectilinearGrid(arch, FT; size=(4, 3, Nz), halo=(3, 3, 3), x=(0, 80), y=(0, 60), z=z_faces,
+                               topology=(Periodic, Periodic, Bounded))
+        Δt = FT(8)
+        clock = Clock{FT}(time = zero(FT))
+        solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
+        scratch = ntuple(_ -> similar(solver.t), 4)
+
+        fill_wave!(f, α, β, γ, offset, scale) = begin
+            dims = size(parent(f))
+            arr = FT[offset + scale * sin(α * i + β * j + γ * k) for i in 1:dims[1], j in 1:dims[2], k in 1:dims[3]]
+            copyto!(parent(f), on_architecture(arch, arr))
+            return f
+        end
+
+        ρ⁻  = fill_wave!(CenterField(grid), 1, 2, 1, FT(1.1), FT(0.1))
+        ρᵈ⁺ = fill_wave!(CenterField(grid), 2, 1, 2, FT(1.0), FT(0.08))
+        ρᵈ⁻ = fill_wave!(CenterField(grid), 1, 1, 3, FT(1.0), FT(0.08))
+        ρ_stage = StageEndDensity(ρ⁻, ρᵈ⁺, ρᵈ⁻)
+
+        wᵗ = fill_wave!(ZFaceField(grid), 1, 2, 2, FT(5), FT(8))
+        wⁱ = fill_wave!(ZFaceField(grid), 2, 1, 1, FT(-4), FT(2))
+        wʳ = fill_wave!(ZFaceField(grid), 1, 3, 1, FT(-6), FT(2))
+        w_ice  = (; w = OutflowEnabledVelocity(SumOfArrays{2}(wᵗ, wⁱ)))
+        w_rain = (; w = OutflowEnabledVelocity(SumOfArrays{2}(wᵗ, wʳ)))
+        w_base = (; w = wᵗ)
+
+        aiva = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.3))
+        aiva.Δt[] = Δt
+        op = implicit_step_scheme(WENO(FT; order=5, time_discretization=aiva))
+        op_bounded = implicit_step_scheme(WENO(FT; order=5, bounds=(zero(FT), FT(Inf)), time_discretization=aiva))
+
+        closure = TKEBasedTurbulenceClosure(FT)
+        scalar_names = (:c1, :c2, :c3, :c4, :c5, :c6, :c7, :c8, :c9, :ρe)
+        closure_fields = build_closure_fields(grid, clock, scalar_names, NamedTuple(), closure)
+        fill_wave!(closure_fields.Kᶜ, 1, 1, 2, FT(8), FT(3))
+        fill_wave!(closure_fields.Kᵉ, 2, 1, 1, FT(6), FT(2))
+        fill_wave!(closure_fields.Lᵉ, 1, 2, 1, FT(-0.04), FT(0.02))
+
+        explicit_bcs = (
+            FieldBoundaryConditions(grid, (Center(), Center(), Center())),
+            FieldBoundaryConditions(grid, (Center(), Center(), Center()); bottom = ValueBoundaryCondition(FT(1.5))),
+            FieldBoundaryConditions(grid, (Center(), Center(), Center()); top = GradientBoundaryCondition(FT(0.2))),
+            FieldBoundaryConditions(grid, (Center(), Center(), Center()); bottom = FluxBoundaryCondition(FT(-0.3))),
+        )
+        imex_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Center());
+                                           bottom = IMEXFluxBoundaryCondition(zero(FT), FT(-0.02)))
+
+        # 7 shared-operator scalars (split 6 + 1 across shared_column_solve_batch_size, with the 1-element
+        # remainder packed into singles), 1 IMEX-BC scalar (isolated), 1 unique sedimentation scalar, and TKE.
+        batched_fields = ntuple(10) do n
+            bcs = n == 8 ? imex_bcs : explicit_bcs[mod1(n, length(explicit_bcs))]
+            fill_wave!(CenterField(grid; boundary_conditions = bcs), n, 2, 3, FT(1.5), FT(0.4))
+        end
+        initial_values = map(f -> Array(interior(f)), batched_fields)
+        clone_fields(fs) = map(fs) do f
+            g = CenterField(grid; boundary_conditions = f.boundary_conditions)
+            copyto!(parent(g), parent(f))
+            return g
+        end
+        reference_fields = clone_fields(batched_fields)
+        vector_fields    = clone_fields(batched_fields)
+
+        make_requests(fs) = (
+            (fs[1], Val(1), op, w_ice), (fs[2], Val(2), op_bounded, w_ice), (fs[3], Val(3), op, w_ice),
+            (fs[4], Val(4), op_bounded, w_ice), (fs[5], Val(5), op, w_ice), (fs[6], Val(6), op, w_ice),
+            (fs[7], Val(7), op, w_ice), (fs[8], Val(8), op, w_ice), (fs[9], Val(9), op, w_rain),
+            (fs[10], Val(10), op, w_base),
+        )
+
+        # Operator key collapses identical operators (including distinct WENO bounds sharing cfl/Δt/w)
+        # and separates every differing operator component.
+        reqs = make_requests(batched_fields)
+        key1 = implicit_operator_key(closure, closure_fields, reqs[1]...)
+        @test implicit_operator_key(closure, closure_fields, reqs[2]...) === key1
+        @test implicit_operator_key(closure, closure_fields, reqs[7]...) === key1
+        @test implicit_operator_key(closure, closure_fields, reqs[8]...) !== key1
+        @test implicit_operator_key(closure, closure_fields, reqs[9]...) !== key1
+        @test implicit_operator_key(closure, closure_fields, reqs[10]...) !== key1
+
+        op_split_density = implicit_step_scheme(WENO(FT; order=5, time_discretization=aiva), ρᵈ⁺)
+        @test implicit_operator_key(closure, closure_fields, batched_fields[1], Val(1), op_split_density, w_ice) !== key1
+
+        aiva_other_cfl = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.6))
+        aiva_other_cfl.Δt[] = Δt
+        op_other_cfl = implicit_step_scheme(WENO(FT; order=5, time_discretization=aiva_other_cfl))
+        @test implicit_operator_key(closure, closure_fields, batched_fields[1], Val(1), op_other_cfl, w_ice) !== key1
+
+        aiva_other_dt = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.3))
+        aiva_other_dt.Δt[] = FT(4)
+        op_other_dt = implicit_step_scheme(WENO(FT; order=5, time_discretization=aiva_other_dt))
+        @test implicit_operator_key(closure, closure_fields, batched_fields[1], Val(1), op_other_dt, w_ice) !== key1
+
+        custom_key = implicit_operator_key(closure, closure_fields, batched_fields[1], Val(1), CustomImplicitAdvection(), w_ice)
+        no_adv_key = implicit_operator_key(closure, closure_fields, batched_fields[1], Val(1), nothing, w_ice)
+        @test custom_key !== no_adv_key
+
+        for (ϕ, id, scheme, vel) in make_requests(reference_fields)
+            implicit_step!(ϕ, solver, closure, closure_fields, id, clock, NamedTuple(), Δt, scheme, vel, ρ_stage)
+        end
+        implicit_steps_in_place!(reqs, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, ρ_stage)
+
+        for n in 1:10
+            a = Array(interior(batched_fields[n]))
+            b = Array(interior(reference_fields[n]))
+            @test maximum(abs, a .- initial_values[n]) > FT(1e-2)
+            @test a == b
+        end
+
+        # Vector requests and single-scratch (`batch_size == 1`) both reproduce `implicit_step!` bitwise.
+        implicit_steps_in_place!(collect(make_requests(vector_fields)), solver, (solver.t,),
+                                 closure, closure_fields, clock, NamedTuple(), Δt, ρ_stage)
+        for n in 1:10
+            @test Array(interior(vector_fields[n])) == Array(interior(reference_fields[n]))
+        end
+
+        # ScalarDiffusivity (shared vs distinct κ), closure tuple (ScalarDiffusivity, TKE), and ZFaceField.
+        κ_map = (c1 = FT(4), c2 = FT(4), c3 = FT(9), c4 = FT(4), c5 = FT(4),
+                 c6 = FT(4), c7 = FT(4), c8 = FT(4), c9 = FT(4), ρe = FT(4))
+        vsd = with_tracers(scalar_names, VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(), FT; ν = FT(3), κ = κ_map))
+        tuple_closure = (vsd, closure)
+        tuple_cf = build_closure_fields(grid, clock, scalar_names, NamedTuple(), tuple_closure)
+        copyto!(parent(tuple_cf[2].Kᶜ), parent(closure_fields.Kᶜ))
+        copyto!(parent(tuple_cf[2].Kᵉ), parent(closure_fields.Kᵉ))
+        copyto!(parent(tuple_cf[2].Lᵉ), parent(closure_fields.Lᵉ))
+
+        c_batch = ntuple(n -> fill_wave!(CenterField(grid), n, 1, 2, FT(1.5), FT(0.3)), 3)
+        c_ref   = clone_fields(c_batch)
+        w_batch = ntuple(n -> fill_wave!(ZFaceField(grid), n, 2, 1, FT(0.5), FT(0.2)), 2)
+        w_ref   = map(w_batch) do f
+            g = ZFaceField(grid)
+            copyto!(parent(g), parent(f))
+            return g
+        end
+
+        @test implicit_operator_key(vsd, nothing, c_batch[1], Val(1), op, w_ice) ===
+              implicit_operator_key(vsd, nothing, c_batch[2], Val(2), op, w_ice)
+        @test implicit_operator_key(vsd, nothing, c_batch[1], Val(1), op, w_ice) !==
+              implicit_operator_key(vsd, nothing, c_batch[3], Val(3), op, w_ice)
+        @test implicit_operator_key(tuple_closure, tuple_cf, c_batch[1], Val(1), op, w_ice) ===
+              implicit_operator_key(tuple_closure, tuple_cf, c_batch[2], Val(2), op, w_ice)
+        @test implicit_operator_key(tuple_closure, tuple_cf, c_batch[1], Val(1), op, w_ice) !==
+              implicit_operator_key(tuple_closure, tuple_cf, c_batch[3], Val(3), op, w_ice)
+        @test implicit_operator_key(tuple_closure, tuple_cf, w_batch[1], nothing, op, w_base) ===
+              implicit_operator_key(tuple_closure, tuple_cf, w_batch[2], nothing, op, w_base)
+        @test implicit_operator_key(tuple_closure, tuple_cf, w_batch[1], nothing, op, w_base) !==
+              implicit_operator_key(tuple_closure, tuple_cf, c_batch[1], Val(1), op, w_base)
+
+        mixed_requests(cs, wfs) = ((cs[1], Val(1), op, w_ice), (cs[2], Val(2), op, w_ice),
+                                   (cs[3], Val(3), op, w_ice),
+                                   (wfs[1], nothing, op, w_base), (wfs[2], nothing, op, w_base))
+        for (ϕ, id, scheme, vel) in mixed_requests(c_ref, w_ref)
+            implicit_step!(ϕ, solver, tuple_closure, tuple_cf, id, clock, NamedTuple(), Δt, scheme, vel, ρ_stage)
+        end
+        implicit_steps_in_place!(mixed_requests(c_batch, w_batch), solver, scratch,
+                                 tuple_closure, tuple_cf, clock, NamedTuple(), Δt, ρ_stage)
+        for n in 1:3
+            @test Array(interior(c_batch[n])) == Array(interior(c_ref[n]))
+        end
+        for n in 1:2
+            @test Array(interior(w_batch[n])) == Array(interior(w_ref[n]))
+        end
     end
 
     # `_build_vertical_rhs!` reads (ρw)′ at faces k−1, k, k+1 for the implicit vertical-damping

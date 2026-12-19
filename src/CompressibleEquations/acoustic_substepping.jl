@@ -31,7 +31,8 @@ using Oceananigans: Field, CenterField, XFaceField, YFaceField, ZFaceField, arch
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.MultiRegion: MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans: fields
-using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
+using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme
+using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
 using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!
@@ -58,6 +59,7 @@ using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
 
 using Adapt: Adapt, adapt
+using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key
 
 #####
 ##### Section 1 — Substepper struct
@@ -2960,42 +2962,115 @@ end
     return :(($head, $tail))
 end
 
-@inline solve_implicit_batches!(::Tuple{}, ::Val, implicit_solver, scratch, shared) = nothing
+# Shared-operator fields reuse `implicit_solver.t` (one factorization), so up to 6 fit in registers without spilling.
+const shared_column_solve_batch_size = 6
 
-@inline function solve_implicit_batches!(requests::Tuple, ::Val{B}, implicit_solver, scratch, shared) where B
-    if B <= 1
-        request = first(requests)
-        ϕ = first(request)
-        column = implicit_step_column(request...)
-        solve!(ϕ, implicit_solver, ϕ, implicit_step_arguments(shared, column, ϕ)...)
-        return solve_implicit_batches!(Base.tail(requests), Val(1), implicit_solver, scratch, shared)
-    else
-        batch, remaining = split_tuple(requests, Val(B))
-        fields = map(first, batch)
-        columns = map(request -> implicit_step_column(request...), batch)
-        solve_tridiagonal_columns_in_place!(fields, implicit_solver, scratch, implicit_step_arguments, shared, columns)
-        return solve_implicit_batches!(remaining, Val(B), implicit_solver, scratch, shared)
-    end
+# Per-request key identifying fields whose vertical tridiagonal matrices are identical.
+function implicit_operator_key(implicit_closure, implicit_closure_fields, field, tracer_index, advection, velocities)
+    loc = location(field)
+    w = isnothing(velocities) ? nothing : velocities.w
+    closure_key = implicit_closure_operator_key(implicit_closure, implicit_closure_fields, tracer_index)
+    advection_key = implicit_advection_operator_key(advection, loc, w)
+    bc_key = needs_implicit_solver(field.boundary_conditions) ? field : nothing
+    return (loc, closure_key, advection_key, bc_key)
 end
 
-# `Oceananigans.TimeSteppers.implicit_step!` for several fields per column thread, same coefficients
-# and arithmetic; a request is `(field, tracer_index, advection, velocities)`. Invariants: no field's
+implicit_advection_operator_key(op::DensityWeightedImplicitOperator, loc, w) = (implicit_advection_operator_key(op.scheme, loc, w), op.density)
+implicit_advection_operator_key(advection, loc, w) = needs_implicit_solver(advection) ? (advection, w) : nothing
+
+function implicit_advection_operator_key(advection::AdaptiveImplicitVerticalAdvection, loc, w)
+    loc === (Center, Center, Center) || return (advection, w)
+    td = time_discretization(vertical_scheme(advection))
+    return (:adaptive_implicit_center, td.cfl, td.Δt[], w)
+end
+
+@inline collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, ::Tuple{}) = nothing
+
+@inline function collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, requests::Tuple)
+    request = first(requests)
+    if needs_implicit_step(implicit_closure, request...)
+        push!(needed, request)
+        push!(keys, implicit_operator_key(implicit_closure, implicit_closure_fields, request...))
+    end
+    return collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, Base.tail(requests))
+end
+
+function collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, requests)
+    for request in requests
+        if needs_implicit_step(implicit_closure, request...)
+            push!(needed, request)
+            push!(keys, implicit_operator_key(implicit_closure, implicit_closure_fields, request...))
+        end
+    end
+    return nothing
+end
+
+function solve_implicit_request_group!(fields::F, representative::R, implicit_solver, shared) where {F, R}
+    # Shared groups have no IMEX boundary conditions, so `boundary_flux_diagonal` folds away without `ϕ`.
+    ϕ = fields isa Tuple ? nothing : first(representative)
+    args = implicit_step_arguments(shared, implicit_step_column(representative...), ϕ)
+    solve!(fields, implicit_solver, fields, args...)
+    return nothing
+end
+
+# `Oceananigans.TimeSteppers.implicit_step!` for several fields per column thread; a request is
+# `(field, tracer_index, advection, velocities)`. Requests sharing the same vertical tridiagonal
+# operator are grouped and factored once into `implicit_solver.t`. Invariants: no field's
 # coefficients may depend on another field of `requests`, and `Δt` must be in the grid's float type
 # (`kernel_time_step`) since it enters every coefficient of the sweep.
-function implicit_steps_in_place!(requests::Tuple, implicit_solver::BatchedTridiagonalSolver, scratch,
+function implicit_steps_in_place!(requests, implicit_solver::BatchedTridiagonalSolver, scratch,
                                   closure, closure_fields, clock, model_fields, Δt, density)
     implicit_closure, implicit_closure_fields = implicit_step_closures(closure, closure_fields)
+    needed = sizehint!(Any[], length(requests))
+    keys   = sizehint!(Any[], length(requests))
+    collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, requests)
+    isempty(needed) && return nothing
+
     shared = (; closure = implicit_closure, closure_fields = implicit_closure_fields,
                 Δt, clock, model_fields, density)
 
-    needed = filter_implicit_requests(implicit_closure, requests)
-    isempty(needed) && return nothing
+    n = length(needed)
+    handled = falses(n)
+    singles = Any[]
+
+    for i in 1:n
+        handled[i] && continue
+        group_key = keys[i]
+        group = Any[needed[i]]
+        for j in (i + 1):n
+            if !handled[j] && keys[j] === group_key
+                handled[j] = true
+                push!(group, needed[j])
+            end
+        end
+
+        if length(group) == 1
+            push!(singles, needed[i])
+        else
+            representative = group[1]
+            for chunk in Iterators.partition(group, shared_column_solve_batch_size)
+                if length(chunk) == 1
+                    push!(singles, first(chunk))
+                else
+                    fields = Tuple(first(request) for request in chunk)
+                    solve_implicit_request_group!(fields, representative, implicit_solver, shared)
+                end
+            end
+        end
+    end
 
     batch_size = min(column_solve_batch_size, length(scratch))
-    if batch_size <= 1 || size(implicit_solver.grid, 3) < 2
-        solve_implicit_batches!(needed, Val(1), implicit_solver, scratch, shared)
-    else
-        solve_implicit_batches!(needed, Val(batch_size), implicit_solver, scratch, shared)
+    one_by_one = batch_size == 1 || size(implicit_solver.grid, 3) < 2
+    for chunk in Iterators.partition(singles, one_by_one ? 1 : batch_size)
+        if length(chunk) == 1
+            request = first(chunk)
+            solve_implicit_request_group!(first(request), request, implicit_solver, shared)
+        else
+            fields  = Tuple(first(request) for request in chunk)
+            columns = Tuple(implicit_step_column(request...) for request in chunk)
+            solve_tridiagonal_columns_in_place!(fields, implicit_solver, scratch, implicit_step_arguments,
+                                                shared, columns)
+        end
     end
 
     return nothing

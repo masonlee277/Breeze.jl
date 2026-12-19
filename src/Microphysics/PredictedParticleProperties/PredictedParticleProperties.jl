@@ -223,6 +223,9 @@ include("rain_quadrature.jl")
 ##### list is not repeated twice per type. Scalar fields pass through unchanged.
 #####
 
+@adapt_architecture RainMassWeightedVelocity
+@adapt_architecture RainNumberWeightedVelocity
+@adapt_architecture RainVelocityDiameterIntegral
 @adapt_architecture RimeDensityIndexedTable4D
 @adapt_architecture RimeDensityIndexedTable5D
 @adapt_architecture IceFallSpeed

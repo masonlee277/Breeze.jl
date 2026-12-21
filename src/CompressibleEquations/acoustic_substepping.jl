@@ -2248,17 +2248,17 @@ close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ
 #
 # See derivation in the split-explicit derivation in `docs/src/compressible_dynamics.md`.
 @inline function compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
-                                    grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+                                    grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
     @inbounds begin
         V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
         ∇ʰ_M  = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, ρv′))
         ∇ʰ_θM = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
 
         ρ★ = ρ′[i, j, k] +
-            Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
+            Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, nothing, ρu′, ρv′, ρw′)
 
         ρθ★ = ρθ′[i, j, k] +
-            Δτ * (fθ * Gˢρᵡ[i, j, k] - ∇ʰ_θM) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu′, ρv′, ρw′)
+            Δτ * (fθ * Gˢρᵡ[i, j, k] - ∇ʰ_θM) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, nothing, ρu′, ρv′, ρw′)
     end
     return ρ★, ρθ★
 end
@@ -2271,28 +2271,9 @@ end
     @inbounds begin
         ρθ′ˢ⁻[i, j, k] = ρθ′[i, j, k] # stash old (ρθ)′ for the divergence damping
         ρ★, ρθ★ = compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
-                                     grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+                                     grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
         ρ′★[i, j, k] = ρ★
         ρθ′★[i, j, k] = ρθ★
-        accumulate_substep!(ū, i, j, k, ρu′[i, j, k], first_substep)
-        accumulate_substep!(v̄, i, j, k, ρv′[i, j, k], first_substep)
-    end
-end
-
-# Predictor build with inline `- θᴸ ρ′★` removal for adaptive-implicit vertical advection
-@kernel function _build_predictors_without_mass_part!(ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, ρ′, ρθ′, ρw′, ρu′, ρv′,
-                                                      grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
-
-    i, j, k = @index(Global, NTuple)
-
-    @inbounds begin
-        ρθ′ˢ⁻[i, j, k] = ρθ′[i, j, k]
-        ρ★, ρθ★ = compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
-                                     grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
-        ρ★₀ = convert(eltype(ρ′★), ρ★)
-        ρθ★₀ = convert(eltype(ρθ′★), ρθ★)
-        ρ′★[i, j, k] = ρ★₀
-        ρθ′★[i, j, k] = ρθ★₀ - θᴸ[i, j, k] * ρ★₀
         accumulate_substep!(ū, i, j, k, ρu′[i, j, k], first_substep)
         accumulate_substep!(v̄, i, j, k, ρv′[i, j, k], first_substep)
     end
@@ -3181,50 +3162,64 @@ function enforce_wall_impenetrability!(substepper, model)
     return nothing
 end
 
-# Implicit half of the IMEX split for the thermodynamic perturbation over one substep,
-# (I + Δτ Lⁱ) ρθ′★ⁿᵉʷ = ρθ′★, solved on the θ predictor between Step B and Step C so the pressure
-# solve and recovery act on a transport-consistent predictor. Coefficients read the frozen
-# stage-entry state; the base-state part rides Gˢρθ (see `add_implicit_advection_tendency!`).
-implicit_advection_substep!(model, substepper, advection, Δτ) = nothing
-
-function implicit_advection_substep!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, Δτ)
-    ρθ′ = substepper.density_potential_temperature_predictor
-    ρ′ = substepper.density_predictor
-    θᴸ = substepper.linearization_potential_temperature
-    solver = substepper.implicit_advection_solver
-    grid = model.grid
-    arch = architecture(grid)
-
-    # Solve the factorized implicit advection system on `(ρθ′ − θᴸ ρ′)` and restore `+ θᴸ ρ′` in back-substitution.
-    launch!(arch, grid, :xy, _solve_implicit_advection_and_add_density!,
-            ρθ′, ρ′, θᴸ, solver.factors.a, solver.factors.β, solver.t, grid)
-    return nothing
+@inline function predictor_perturbation_rhs!(i, j, k, ρ′★, ρθ′ˢ⁻, ū, v̄,
+                                             ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                             grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
+    @inbounds begin
+        ρθ′ˢ⁻[i, j, k] = ρθ′[i, j, k]
+        accumulate_substep!(ū, i, j, k, ρu′[i, j, k], first_substep)
+        accumulate_substep!(v̄, i, j, k, ρv′[i, j, k], first_substep)
+        ρ★, ρθ★ = compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                     grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+        ρ★₀ = convert(eltype(ρ′★), ρ★)
+        ρ′★[i, j, k] = ρ★₀
+        θρ★ = θᴸ[i, j, k] * ρ★₀
+    end
+    return ρθ★, θρ★
 end
 
-@kernel function _solve_implicit_advection_and_add_density!(ρθ′, ρ′, θᴸ, a, β, t, grid)
+# Fused predictor build and factorized implicit vertical advection column sweep: solves
+# `(I + Δτ Lⁱ)(ρθ′★ − θᴸ ρ′★)` in the upward/downward sweeps and restores `+ θᴸ ρ′★`.
+@kernel function _build_and_solve_implicit_advection_predictors!(ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄,
+                                                                 ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                                                 a, β, t,
+                                                                 grid, Δτ, δτˢ⁻,
+                                                                 Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
-    Φ = eltype(ρθ′)
+    Φ = eltype(ρθ′★)
 
     @inbounds begin
-        ϕ⁻ = convert(Φ, ρθ′[i, j, 1] / β[i, j, 1])
-        ρθ′[i, j, 1] = ϕ⁻
+        ρθ★, θρ★ = predictor_perturbation_rhs!(i, j, 1, ρ′★, ρθ′ˢ⁻, ū, v̄,
+                                               ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                               grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
+        f¹ = convert(Φ, convert(Φ, ρθ★) - θρ★)
+        ϕ⁻ = convert(Φ, f¹ / β[i, j, 1])
 
-        for k = 2:Nz
-            aᵏ⁻¹ = a[i, j, k - 1]
-            βᵏ = β[i, j, k]
-            fᵏ = ρθ′[i, j, k]
-            definitely_diagonally_dominant = abs(βᵏ) > 10 * eps(Φ)
-            ϕ★ = (fᵏ - masked_multiply(aᵏ⁻¹, ϕ⁻)) / βᵏ
-            ϕ⁻ = convert(Φ, ifelse(definitely_diagonally_dominant, ϕ★, fᵏ))
-            ρθ′[i, j, k] = ϕ⁻
-        end
+        if Nz == 1
+            ρθ′★[i, j, 1] = ϕ⁻ + θρ★
+        else
+            ρθ′★[i, j, 1] = ϕ⁻
 
-        ϕ⁺ = ϕ⁻
-        ρθ′[i, j, Nz] = ϕ⁺ + θᴸ[i, j, Nz] * ρ′[i, j, Nz]
-        for k = Nz-1:-1:1
-            ϕ⁺ = convert(Φ, ρθ′[i, j, k] - masked_multiply(t[i, j, k + 1], ϕ⁺))
-            ρθ′[i, j, k] = ϕ⁺ + θᴸ[i, j, k] * ρ′[i, j, k]
+            for k = 2:Nz
+                ρθ★, θρ★ = predictor_perturbation_rhs!(i, j, k, ρ′★, ρθ′ˢ⁻, ū, v̄,
+                                                       ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                                       grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
+                fᵏ = convert(Φ, convert(Φ, ρθ★) - θρ★)
+                aᵏ⁻¹ = a[i, j, k - 1]
+                βᵏ = β[i, j, k]
+                definitely_diagonally_dominant = abs(βᵏ) > 10 * eps(Φ)
+                ϕ★ = (fᵏ - masked_multiply(aᵏ⁻¹, ϕ⁻)) / βᵏ
+                ϕ⁻ = convert(Φ, ifelse(definitely_diagonally_dominant, ϕ★, fᵏ))
+                k < Nz && (ρθ′★[i, j, k] = ϕ⁻)
+            end
+
+            ϕ⁺ = ϕ⁻
+            ρθ′★[i, j, Nz] = ϕ⁺ + θρ★
+            for k = Nz-1:-1:1
+                ϕ⁺ = convert(Φ, ρθ′★[i, j, k] - masked_multiply(t[i, j, k + 1], ϕ⁺))
+                ρθ′★[i, j, k] = ϕ⁺ + θᴸ[i, j, k] * ρ′★[i, j, k]
+            end
         end
     end
 end
@@ -3517,17 +3512,14 @@ regional_substep_view(model) =
        thermodynamic_constants = model.thermodynamic_constants, momentum = model.momentum,
        timestepper = (; Gⁿ = model.timestepper.Gⁿ))
 
-# Step B on one region: the column predictors, then the implicit half of the IMEX vertical-advection
-# split for the thermodynamic perturbation, applied to the predictor before Step C so the pressure
-# solve and recovery substitution see a transport-consistent ρθ′★ (issue #897).
+# Step B on one region: column predictors and, when active, implicit vertical advection.
 function launch_acoustic_predictors!(substepper, model, stage, advection, first_substep = false)
     grid = model.grid
     arch = architecture(grid)
     Gⁿ = model.timestepper.Gⁿ
     (; Δτ, δτˢ⁻, Gˢρᵡ) = stage
 
-    kernel! = advection isa AdaptiveImplicitVerticalAdvection ? _build_predictors_without_mass_part! : _build_predictors!
-    launch!(arch, grid, :xyz, kernel!,
+    launch!(arch, grid, :xyz, _build_predictors!,
             substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
             substepper.previous_density_potential_temperature_perturbation,
@@ -3537,12 +3529,37 @@ function launch_acoustic_predictors!(substepper, model, stage, advection, first_
             substepper.density_potential_temperature_perturbation,
             substepper.momentum_perturbation.w,
             substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
-            grid, model.dynamics, Δτ, δτˢ⁻,
+            grid, nothing, Δτ, δτˢ⁻,
             Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
             substepper.linearization_potential_temperature,
             first_substep)
 
-    implicit_advection_substep!(model, substepper, advection, Δτ)
+    return nothing
+end
+
+function launch_acoustic_predictors!(substepper, model, stage,
+                                     advection::AdaptiveImplicitVerticalAdvection, first_substep = false)
+    grid = model.grid
+    arch = architecture(grid)
+    Gⁿ = model.timestepper.Gⁿ
+    (; Δτ, δτˢ⁻, Gˢρᵡ) = stage
+    solver = substepper.implicit_advection_solver
+
+    launch!(arch, grid, :xy, _build_and_solve_implicit_advection_predictors!,
+            substepper.density_predictor,
+            substepper.density_potential_temperature_predictor,
+            substepper.previous_density_potential_temperature_perturbation,
+            substepper.time_averaged_velocities.u,
+            substepper.time_averaged_velocities.v,
+            substepper.density_perturbation,
+            substepper.density_potential_temperature_perturbation,
+            substepper.momentum_perturbation.w,
+            substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
+            solver.factors.a, solver.factors.β, solver.t,
+            grid, Δτ, δτˢ⁻,
+            Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
+            substepper.linearization_potential_temperature,
+            first_substep)
 
     return nothing
 end

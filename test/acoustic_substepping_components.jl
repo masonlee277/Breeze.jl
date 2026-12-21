@@ -29,11 +29,11 @@ using Breeze.CompressibleEquations: ExplicitTimeStepping, SplitExplicitTimeDiscr
                                     horizontal_damping_scale, κˣ, κʸ,
                                     FixedHorizontalDampingScale, LocalHorizontalDampingScale,
                                     NoHorizontalDampingScale
-using Breeze.CompressibleEquations: _build_predictors!, _build_predictors_without_mass_part!,
-                                    _solve_implicit_advection_and_add_density!,
+using Breeze.CompressibleEquations: _build_predictors!,
                                     _explicit_horizontal_step!,
                                     _solve_vertical_momentum!, _solve_vertical_momentum_and_recover!,
                                     _post_solve_recovery!,
+                                    launch_acoustic_predictors!, regional_substep_view,
                                     implicit_damping_factors, prepare_acoustic_cache!, acoustic_substep_loop!,
                                     factor_vertical_solver!, factor_implicit_advection!,
                                     solve_tridiagonal_columns_in_place!,
@@ -66,6 +66,86 @@ as_test_float_types(arch) = arch isa GPU{MetalBackend} ? (Float32,) : test_float
 
 struct CustomImplicitAdvection <: AbstractAdvectionScheme{1, Float64, Nothing} end
 BoundaryConditions.needs_implicit_solver(::CustomImplicitAdvection) = true
+
+# Verify `launch_acoustic_predictors!` matches the independent 3-step oracle
+# (`_build_predictors!` -> `ρθ′★ -= θᴸ ρ′★` -> `solve!` -> `ρθ′★ += θᴸ ρ′★`)
+# for both `first_substep = true` (overwrite) and `first_substep = false` (accumulate).
+function assert_fused_implicit_predictor_parity(model, advection, Δτ; require_offdiag = true)
+    grid = model.grid
+    arch = architecture(grid)
+    FT = eltype(grid)
+    substepper = model.timestepper.substepper
+    ω = FT(substepper.forward_weight)
+    δτᵐ⁺ = ω * Δτ
+    δτˢ⁻ = (1 - ω) * Δτ
+
+    prepare_acoustic_cache!(substepper, model)
+    parent(substepper.vertical_velocity_cache) .= parent(model.velocities.w)
+    parent(substepper.density_cache) .= parent(model.dynamics.dry_density)
+    factor_implicit_advection!(model, substepper, advection, Δτ)
+    require_offdiag && @test any(!iszero, Array(substepper.implicit_advection_solver.factors.a))
+
+    Lx = grid.Lx
+    Ly = grid.Ly
+    Lz = grid.Lz
+    set!(substepper.density_perturbation, (x, y, z) -> FT(1e-3) * sinpi(2x / Lx) + FT(2e-4) * cospi(z / Lz))
+    set!(substepper.density_potential_temperature_perturbation, (x, y, z) -> FT(0.2) * cospi(2y / Ly) + FT(0.05) * sinpi(z / Lz))
+    set!(substepper.momentum_perturbation.u, (x, y, z) -> FT(0.4) * cospi(2x / Lx))
+    set!(substepper.momentum_perturbation.v, (x, y, z) -> FT(0.3) * sinpi(2y / Ly))
+    set!(substepper.momentum_perturbation.w, (x, y, z) -> FT(0.5) * sinpi(z / Lz))
+    set!(model.timestepper.Gⁿ.ρᵈ, (x, y, z) -> FT(1e-4) * cospi(z / Lz))
+    set!(substepper.scaled_thermodynamic_tendency, (x, y, z) -> FT(2e-2) * (1 + sinpi(z / Lz)))
+    fill_halo_regions!((substepper.density_perturbation,
+                        substepper.density_potential_temperature_perturbation,
+                        substepper.momentum_perturbation.u,
+                        substepper.momentum_perturbation.v,
+                        substepper.momentum_perturbation.w))
+
+    θᴸ = substepper.linearization_potential_temperature
+    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ = substepper.scaled_thermodynamic_tendency,
+             U⁰ = model.timestepper.U⁰, forcing_interval = Δτ)
+    view = regional_substep_view(model)
+    ρ′★₀ = CenterField(grid)
+    ρθ′★₀ = CenterField(grid)
+    ρθ′ˢ⁻₀ = CenterField(grid)
+    ū₀ = XFaceField(grid)
+    v̄₀ = YFaceField(grid)
+
+    for first_substep in (true, false)
+        fill!(parent(ρ′★₀), 0); fill!(parent(ρθ′★₀), 0); fill!(parent(ρθ′ˢ⁻₀), 0)
+        fill!(parent(ū₀), FT(-11)); fill!(parent(v̄₀), FT(9))
+        launch!(arch, grid, :xyz, _build_predictors!,
+                ρ′★₀, ρθ′★₀, ρθ′ˢ⁻₀, ū₀, v̄₀,
+                substepper.density_perturbation, substepper.density_potential_temperature_perturbation,
+                substepper.momentum_perturbation.w, substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
+                grid, model.dynamics, Δτ, δτˢ⁻, model.timestepper.Gⁿ.ρᵈ,
+                substepper.scaled_thermodynamic_tendency, substepper.thermodynamic_tendency_factor, θᴸ, first_substep)
+        interior(ρθ′★₀) .-= interior(θᴸ) .* interior(ρ′★₀)
+        solve!(ρθ′★₀, substepper.implicit_advection_solver, ρθ′★₀)
+        interior(ρθ′★₀) .+= interior(θᴸ) .* interior(ρ′★₀)
+
+        fill!(parent(substepper.density_predictor), 0)
+        fill!(parent(substepper.density_potential_temperature_predictor), 0)
+        fill!(parent(substepper.previous_density_potential_temperature_perturbation), 0)
+        fill!(parent(substepper.time_averaged_velocities.u), FT(-11))
+        fill!(parent(substepper.time_averaged_velocities.v), FT(9))
+        launch_acoustic_predictors!(substepper, view, stage, advection, first_substep)
+
+        @test all(isfinite, Array(interior(substepper.density_potential_temperature_predictor)))
+        for (actual, expected) in ((substepper.density_predictor, ρ′★₀),
+                                   (substepper.density_potential_temperature_predictor, ρθ′★₀),
+                                   (substepper.previous_density_potential_temperature_perturbation, ρθ′ˢ⁻₀),
+                                   (substepper.time_averaged_velocities.u, ū₀),
+                                   (substepper.time_averaged_velocities.v, v̄₀))
+            if arch isa CPU
+                @test Array(interior(actual)) == Array(interior(expected))
+            else
+                @test isapprox(Array(interior(actual)), Array(interior(expected)); rtol = 8eps(FT), atol = 8eps(FT))
+            end
+        end
+    end
+    return nothing
+end
 
 @testset "Horizontal acoustic step applies the frozen and perturbation pressure gradients" begin
     FT = Float64
@@ -882,79 +962,7 @@ for arch in arches
                     u=FT(1), w=(x, y, z) -> FT(400) * sinpi(z / 10000),
                     ρ=model.dynamics.reference_state.density)
 
-        substepper = model.timestepper.substepper
-        Δτ = FT(1.5)
-        ω = FT(substepper.forward_weight)
-        δτˢ⁻ = (1 - ω) * Δτ
-        prepare_acoustic_cache!(substepper, model)
-        parent(substepper.vertical_velocity_cache) .= parent(model.velocities.w)
-        parent(substepper.density_cache) .= parent(model.dynamics.dry_density)
-        factor_implicit_advection!(model, substepper, advection, Δτ)
-        @test any(!iszero, Array(substepper.implicit_advection_solver.factors.a))
-
-        set!(substepper.density_perturbation, (x, y, z) -> FT(1e-3) * sinpi(2x / 8kilometers) * cospi(z / 10000))
-        set!(substepper.density_potential_temperature_perturbation, (x, y, z) -> FT(0.2) * sinpi(2x / 8kilometers) * sinpi(z / 10000))
-        set!(substepper.momentum_perturbation.u, (x, y, z) -> FT(0.4) * cospi(2x / 8kilometers))
-        set!(substepper.momentum_perturbation.v, (x, y, z) -> FT(0.3) * sinpi(2y / 8kilometers))
-        set!(substepper.momentum_perturbation.w, (x, y, z) -> FT(0.5) * sinpi(z / 10000))
-        set!(model.timestepper.Gⁿ.ρᵈ, (x, y, z) -> FT(1e-4) * cospi(z / 10000))
-        set!(substepper.scaled_thermodynamic_tendency, (x, y, z) -> FT(2e-2) * sinpi(z / 10000))
-        fill_halo_regions!((substepper.density_perturbation,
-                            substepper.density_potential_temperature_perturbation,
-                            substepper.momentum_perturbation.u,
-                            substepper.momentum_perturbation.v,
-                            substepper.momentum_perturbation.w))
-
-        ρ′★₀ = CenterField(grid)
-        ρθ′★₀ = CenterField(grid)
-        ρθ′ˢ⁻₀ = CenterField(grid)
-        θᴸ = substepper.linearization_potential_temperature
-
-        launch!(architecture(grid), grid, :xyz, _build_predictors!,
-                ρ′★₀, ρθ′★₀, ρθ′ˢ⁻₀, nothing, nothing,
-                substepper.density_perturbation,
-                substepper.density_potential_temperature_perturbation,
-                substepper.momentum_perturbation.w,
-                substepper.momentum_perturbation.u,
-                substepper.momentum_perturbation.v,
-                grid, model.dynamics, Δτ, δτˢ⁻,
-                model.timestepper.Gⁿ.ρᵈ,
-                substepper.scaled_thermodynamic_tendency,
-                substepper.thermodynamic_tendency_factor, θᴸ, false)
-        interior(ρθ′★₀) .-= interior(θᴸ) .* interior(ρ′★₀)
-        solve!(ρθ′★₀, substepper.implicit_advection_solver, ρθ′★₀)
-        interior(ρθ′★₀) .+= interior(θᴸ) .* interior(ρ′★₀)
-
-        launch!(architecture(grid), grid, :xyz, _build_predictors_without_mass_part!,
-                substepper.density_predictor,
-                substepper.density_potential_temperature_predictor,
-                substepper.previous_density_potential_temperature_perturbation,
-                nothing, nothing,
-                substepper.density_perturbation,
-                substepper.density_potential_temperature_perturbation,
-                substepper.momentum_perturbation.w,
-                substepper.momentum_perturbation.u,
-                substepper.momentum_perturbation.v,
-                grid, model.dynamics, Δτ, δτˢ⁻,
-                model.timestepper.Gⁿ.ρᵈ,
-                substepper.scaled_thermodynamic_tendency,
-                substepper.thermodynamic_tendency_factor, θᴸ, false)
-        solver = substepper.implicit_advection_solver
-        launch!(architecture(grid), grid, :xy, _solve_implicit_advection_and_add_density!,
-                substepper.density_potential_temperature_predictor,
-                substepper.density_predictor, θᴸ,
-                solver.factors.a, solver.factors.β, solver.t, grid)
-
-        @test all(isfinite, Array(interior(substepper.density_potential_temperature_predictor)))
-        if arch isa CPU
-            @test Array(interior(substepper.density_predictor)) == Array(interior(ρ′★₀))
-            @test Array(interior(substepper.density_potential_temperature_predictor)) == Array(interior(ρθ′★₀))
-            @test Array(interior(substepper.previous_density_potential_temperature_perturbation)) == Array(interior(ρθ′ˢ⁻₀))
-        else
-            @test isapprox(Array(interior(substepper.density_predictor)), Array(interior(ρ′★₀)); rtol=8eps(FT), atol=8eps(FT))
-            @test isapprox(Array(interior(substepper.density_potential_temperature_predictor)), Array(interior(ρθ′★₀)); rtol=8eps(FT), atol=8eps(FT))
-            @test Array(interior(substepper.previous_density_potential_temperature_perturbation)) == Array(interior(ρθ′ˢ⁻₀))
-        end
+        assert_fused_implicit_predictor_parity(model, advection, FT(1.5))
         Oceananigans.defaults.FloatType = old_FT
     end
 
@@ -1735,6 +1743,62 @@ end
         @test all(isfinite, Array(interior(m_dyn.closure_fields.νₑ)))
         @test Array(interior(m_dyn.closure_fields.𝒥ᴸᴹ)) != initial_LM
         @test Array(interior(m_dyn.closure_fields.𝒥ᴹᴹ)) != initial_MM
+    finally
+        Oceananigans.defaults.FloatType = old_FT
+    end
+end
+
+@testset "Fused adaptive-implicit Step B edge cases [$(default_arch), $(FT)]" for FT in test_float_types()
+    old_FT = Oceananigans.defaults.FloatType
+    Oceananigans.defaults.FloatType = FT
+    try
+        aiva = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
+        advection = UpwindBiased(FT; order = 1, time_discretization = aiva)
+        td = SplitExplicitTimeDiscretization(substeps = 4)
+
+        # Nz == 1 and Nz == 2
+        for Nz in (1, 2)
+            grid = RectilinearGrid(default_arch, FT; size = (4, 4, Nz), halo = (3, 3, 3),
+                                   x = (0, FT(4000)), y = (0, FT(4000)), z = (0, FT(2000)),
+                                   topology = (Periodic, Periodic, Bounded))
+            model = AtmosphereModel(grid; dynamics = CompressibleDynamics(td; reference_potential_temperature = 300),
+                                    advection)
+            set!(model; θ = FT(300), u = FT(2), w = (x, y, z) -> FT(400) * sinpi(z / FT(2000)),
+                 ρ = model.dynamics.reference_state.density)
+            assert_fused_implicit_predictor_parity(model, advection, FT(1.5); require_offdiag = (Nz >= 2))
+        end
+
+        # Open lateral boundary conditions (Bounded x/y with NormalFlowBoundaryCondition)
+        ogrid = RectilinearGrid(default_arch, FT; size = (6, 6, 4), halo = (3, 3, 3),
+                                x = (0, FT(6000)), y = (0, FT(6000)), z = (0, FT(4000)),
+                                topology = (Bounded, Bounded, Bounded))
+        obcs = (ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(FT(2)),
+                                             east = NormalFlowBoundaryCondition(FT(3))),
+                ρv = FieldBoundaryConditions(south = NormalFlowBoundaryCondition(FT(4)),
+                                             north = NormalFlowBoundaryCondition(FT(5))))
+        omodel = AtmosphereModel(ogrid; dynamics = CompressibleDynamics(td; reference_potential_temperature = 300),
+                                 advection, boundary_conditions = obcs)
+        set!(omodel; θ = FT(300), u = FT(1), w = (x, y, z) -> FT(400) * sinpi(z / FT(4000)),
+             ρ = omodel.dynamics.reference_state.density)
+        assert_fused_implicit_predictor_parity(omodel, advection, FT(1.5))
+        # Outer bounded faces of ū/v̄ lie outside 1:Nx / 1:Ny and keep their sentinel value.
+        @test all(==(FT(-11)), Array(interior(omodel.timestepper.substepper.time_averaged_velocities.u))[end, :, :])
+        @test all(==(FT(9)),   Array(interior(omodel.timestepper.substepper.time_averaged_velocities.v))[:, end, :])
+
+        # Terrain-following vertical coordinate
+        zf = Breeze.TerrainFollowingDiscretization.TerrainFollowingVerticalDiscretization(
+            collect(range(zero(FT), FT(4000), length = 7));
+            formulation = Breeze.TerrainFollowingDiscretization.LinearDecay())
+        tgrid = RectilinearGrid(default_arch, FT; size = (6, 6, 6), halo = (3, 3, 3),
+                                x = (0, FT(6000)), y = (0, FT(6000)), z = zf,
+                                topology = (Periodic, Periodic, Bounded))
+        Breeze.TerrainFollowingDiscretization.materialize_terrain!(
+            tgrid, (x, y) -> FT(200) * exp(-((x - FT(3000))^2 + (y - FT(3000))^2) / FT(1500)^2))
+        tmodel = AtmosphereModel(tgrid; dynamics = CompressibleDynamics(td; reference_potential_temperature = 300),
+                                 advection)
+        set!(tmodel; θ = FT(300), u = FT(1), w = (x, y, z) -> FT(400) * sinpi(z / FT(4000)),
+             ρ = tmodel.dynamics.reference_state.density)
+        assert_fused_implicit_predictor_parity(tmodel, advection, FT(1.5))
     finally
         Oceananigans.defaults.FloatType = old_FT
     end

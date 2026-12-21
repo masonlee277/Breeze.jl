@@ -388,7 +388,7 @@ end
 # Fold the base-state part of the IMEX vertical-advection split's implicit half into the slow
 # tendency: Gˢρθ gains the first-order upwind flux divergence of the frozen stage-entry (ρθ, ρᵈ)
 # carried by wⁱ = (1 - s) w, so the acoustic pressure adjusts to the implicit-half transport
-# inside the loop (issue #897). The perturbation part is `implicit_advection_substep!`.
+# inside the loop (issue #897). The perturbation part is fused into Step B.
 add_implicit_advection_tendency!(model) =
     add_implicit_advection_tendency!(model,
         field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation)))
@@ -407,9 +407,9 @@ function add_implicit_advection_tendency!(model, advection::AdaptiveImplicitVert
     return nothing
 end
 
-# The implicit half of the IMEX thermodynamic split is applied inside the acoustic loop
-# (`implicit_advection_substep!`), so post-loop the thermodynamic variable keeps only
-# density-weighted closure diffusion under an adaptive-implicit scheme.
+# The implicit half of the IMEX thermodynamic split is applied inside the acoustic loop,
+# so post-loop the thermodynamic variable keeps only density-weighted closure diffusion
+# under an adaptive-implicit scheme.
 postloop_thermodynamic_scheme(advection, ρ) = implicit_step_scheme(advection, ρ)
 postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ) = implicit_step_scheme(nothing, ρ)
 

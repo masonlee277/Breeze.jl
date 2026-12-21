@@ -513,3 +513,284 @@ end
         @test all(isfinite, Array(interior(model.tracers.ρb)))
     end
 end
+
+struct ScaledLazyTestRHS{F, S}
+    field :: F
+    scale :: S
+end
+
+function Breeze.AtmosphereModels.Adapt.adapt_structure(to, rhs::ScaledLazyTestRHS)
+    return ScaledLazyTestRHS(Breeze.AtmosphereModels.Adapt.adapt(to, rhs.field), rhs.scale)
+end
+
+@inline function Oceananigans.Solvers.get_coefficient(i, j, k, grid, rhs::ScaledLazyTestRHS, p, ::ZDirection, args...)
+    return @inbounds rhs.scale * rhs.field[i, j, k]
+end
+
+struct CustomOffDiagonalClosure{FT} <: Oceananigans.TurbulenceClosures.AbstractTurbulenceClosure{VerticallyImplicitTimeDiscretization, 1}
+    coefficient :: FT
+end
+
+@inline function Oceananigans.TurbulenceClosures.ivd_upper_diagonal(i, j, k, grid, clo::CustomOffDiagonalClosure,
+                                                                    K, id, ℓx, ℓy, ::Center, Δt, clock, fields)
+    active = !(Oceananigans.Grids.peripheral_node(i, j, k + 1, grid, ℓx, ℓy, Face()) | (k == grid.Nz))
+    return -Δt * clo.coefficient * Oceananigans.Operators.Δz⁻¹(i, j, k, grid, ℓx, ℓy, Center()) *
+           Oceananigans.Operators.Δz⁻¹(i, j, k + 1, grid, ℓx, ℓy, Face()) * active
+end
+
+@inline function Oceananigans.TurbulenceClosures.ivd_lower_diagonal(i, j, k′, grid, clo::CustomOffDiagonalClosure,
+                                                                    K, id, ℓx, ℓy, ::Center, Δt, clock, fields)
+    k = k′ + 1
+    active = !(Oceananigans.Grids.peripheral_node(i, j, k, grid, ℓx, ℓy, Face()) | (k == 1))
+    return -Δt * clo.coefficient * Oceananigans.Operators.Δz⁻¹(i, j, k, grid, ℓx, ℓy, Center()) *
+           Oceananigans.Operators.Δz⁻¹(i, j, k, grid, ℓx, ℓy, Face()) * active
+end
+
+using Oceananigans.Utils.KernelAbstractions: @kernel, @index
+
+@kernel function _tridiagonal_residual!(residual, rhs_evaluated, solution, rhs_input,
+                                        sa, sb, sc, grid, parameters, args)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    b = Oceananigans.Solvers.get_coefficient(i, j, k, grid, rhs_input, parameters, ZDirection(), args...)
+    d = Oceananigans.Solvers.get_coefficient(i, j, k, grid, sb, parameters, ZDirection(), args...)
+    dl = k > 1 ? Oceananigans.Solvers.get_coefficient(i, j, k - 1, grid, sa, parameters, ZDirection(), args...) : zero(grid)
+    du = k < Nz ? Oceananigans.Solvers.get_coefficient(i, j, k, grid, sc, parameters, ZDirection(), args...) : zero(grid)
+    x = @inbounds solution[i, j, k]
+    lower = k > 1 ? Oceananigans.Solvers.masked_multiply(dl, @inbounds solution[i, j, k - 1]) : zero(grid)
+    upper = k < Nz ? Oceananigans.Solvers.masked_multiply(du, @inbounds solution[i, j, k + 1]) : zero(grid)
+    @inbounds residual[i, j, k] = d * x + lower + upper - b
+    @inbounds rhs_evaluated[i, j, k] = b
+end
+
+@testset "Face-sliding density-weighted tridiagonal solve [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    vitd = VerticallyImplicitTimeDiscretization()
+    aiva = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.4))
+    weno5 = WENO(FT; order = 5, time_discretization = aiva)
+    Δt = FT(12)
+    aiva.Δt[] = Δt
+    clk = Oceananigans.TimeSteppers.Clock{FT}(time = zero(FT))
+    with_tracers = Oceananigans.Utils.with_tracers
+    closure_tuple = with_tracers((:c,), (VerticalScalarDiffusivity(vitd; ν = FT(20), κ = FT(15)),
+                                         VerticalScalarDiffusivity(vitd; ν = FT(40), κ = FT(35))))
+
+    function tridiagonal_residual(solution, rhs_input, solver, args...; active_mask = nothing)
+        grid = solver.grid
+        residual = CenterField(grid)
+        rhs_evaluated = CenterField(grid)
+        Oceananigans.Utils.launch!(Oceananigans.Architectures.architecture(solver), grid, :xyz,
+                                   _tridiagonal_residual!, residual, rhs_evaluated, solution, rhs_input,
+                                   solver.a, solver.b, solver.c, grid, solver.parameters, args)
+        host_residual = Array(interior(residual))
+        host_rhs = Array(interior(rhs_evaluated))
+        if !isnothing(active_mask)
+            host_residual = host_residual[active_mask]
+            host_rhs = host_rhs[active_mask]
+        end
+        rhs_norm = maximum(abs, host_rhs)
+        return rhs_norm > 0 ? maximum(abs, host_residual) / rhs_norm : maximum(abs, host_residual)
+    end
+
+    for Nz in (1, 2, 3, 16)
+        z_faces = Nz == 1 ? (zero(FT), FT(1000)) : [FT(4000) * (FT(0.2) * (k / Nz) + FT(0.8) * (k / Nz)^2) for k in 0:Nz]
+        grid = RectilinearGrid(default_arch, FT; size=(3, 3, Nz), x=(0, FT(4000)), y=(0, FT(4000)), z=z_faces,
+                               topology=(Periodic, Periodic, Bounded))
+        solver = Oceananigans.TurbulenceClosures.implicit_diffusion_solver(vitd, grid)
+
+        ρ = CenterField(grid)
+        set!(ρ, (x, y, z) -> FT(1.2) * exp(-z / FT(8000)))
+        fill_halo_regions!(ρ)
+        ρ_live = CenterField(grid)
+        set!(ρ_live, (x, y, z) -> FT(1.22) * exp(-z / FT(7800)))
+        fill_halo_regions!(ρ_live)
+        ρ_stage = Breeze.AtmosphereModels.StageEndDensity(ρ, ρ_live, ρ)
+
+        w = ZFaceField(grid)
+        set!(w, (x, y, z) -> FT(15) * sin(FT(2π) * x / FT(4000)) * sin(FT(π) * z / FT(4000)) - FT(6))
+        fill_halo_regions!(w)
+        w_outflow = Breeze.AtmosphereModels.OutflowEnabledVelocity(w)
+
+        c = CenterField(grid)
+        set!(c, (x, y, z) -> FT(1) + FT(0.5) * cos(FT(2π) * x / FT(4000)) * sin(FT(π) * z / FT(4000)))
+        fill_halo_regions!(c)
+        c_rhs = deepcopy(c)
+        bcs_c = (c.boundary_conditions.top, c.boundary_conditions.bottom, c.boundary_conditions.immersed)
+        same_density_operator = Breeze.AtmosphereModels.DensityWeightedImplicitOperator(weno5, nothing)
+        args_c = (closure_tuple, (nothing, nothing), Val(1), Center(), Center(), Center(), Δt, clk, (;),
+                  same_density_operator, w_outflow, ρ_stage, bcs_c..., c, nothing)
+
+        Oceananigans.Solvers.solve!(c, solver, c, args_c...)
+        @test all(isfinite, Array(interior(c)))
+        @test tridiagonal_residual(c, c_rhs, solver, args_c...) < 100 * eps(FT)
+
+        # z-Face solve with distinct diffusion/advection densities and nonzero top face w[Nz+1]
+        q_w = ZFaceField(grid)
+        set!(q_w, (x, y, z) -> FT(2) * sin(FT(π) * z / FT(4000)) + FT(3.5) * (z / FT(4000)))
+        q_w_rhs = deepcopy(q_w)
+        bcs_w = (q_w.boundary_conditions.top, q_w.boundary_conditions.bottom, q_w.boundary_conditions.immersed)
+        distinct_density_operator = Breeze.AtmosphereModels.DensityWeightedImplicitOperator(weno5, ρ_live)
+        args_w = (closure_tuple, (nothing, nothing), nothing, Center(), Center(), Face(), Δt, clk, (;),
+                  distinct_density_operator, w, ρ, bcs_w..., q_w, nothing)
+
+        Oceananigans.Solvers.solve!(q_w, solver, q_w, args_w...)
+        @test all(isfinite, Array(interior(q_w)))
+        @test tridiagonal_residual(q_w, q_w_rhs, solver, args_w...) < 100 * eps(FT)
+
+        if Nz == 16
+            # Horizontal momentum (u at Face,Center,Center and v at Center,Face,Center)
+            for (field_constructor, ℓx, ℓy) in ((XFaceField, Face(), Center()), (YFaceField, Center(), Face()))
+                q_h = field_constructor(grid)
+                set!(q_h, (x, y, z) -> FT(3) + FT(1.5) * sin(FT(2π) * x / FT(4000)) * cos(FT(π) * z / FT(4000)))
+                fill_halo_regions!(q_h)
+                q_h_rhs = deepcopy(q_h)
+                bcs_h = (q_h.boundary_conditions.top, q_h.boundary_conditions.bottom, q_h.boundary_conditions.immersed)
+                args_h = (closure_tuple, (nothing, nothing), nothing, ℓx, ℓy, Center(), Δt, clk, (;),
+                          distinct_density_operator, w, ρ, bcs_h..., q_h, nothing)
+                Oceananigans.Solvers.solve!(q_h, solver, q_h, args_h...)
+                @test tridiagonal_residual(q_h, q_h_rhs, solver, args_h...) < 100 * eps(FT)
+            end
+
+            # Boussinesq (ρ = nothing), diffusion-only (advection = nothing), and advection-only (closure = nothing)
+            for (case_closure, case_fields, case_operator, case_density) in (
+                    (closure_tuple, (nothing, nothing), same_density_operator, nothing),
+                    (closure_tuple, (nothing, nothing), Breeze.AtmosphereModels.DensityWeightedImplicitOperator(nothing, nothing), ρ),
+                    (nothing, nothing, same_density_operator, ρ_stage))
+                c_case = deepcopy(c_rhs)
+                args_case = (case_closure, case_fields, Val(1), Center(), Center(), Center(), Δt, clk, (;),
+                             case_operator, w_outflow, case_density, bcs_c..., c_case, nothing)
+                Oceananigans.Solvers.solve!(c_case, solver, c_case, args_case...)
+                @test tridiagonal_residual(c_case, c_rhs, solver, args_case...) < 100 * eps(FT)
+            end
+
+            # IMEXFluxBoundaryCondition on both bottom and top boundaries
+            imex_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Center());
+                                               bottom = Oceananigans.BoundaryConditions.IMEXFluxBoundaryCondition(FT(0), FT(-0.2)),
+                                               top = Oceananigans.BoundaryConditions.IMEXFluxBoundaryCondition(FT(0), FT(0.15)))
+            c_imex = CenterField(grid; boundary_conditions = imex_bcs)
+            set!(c_imex, c_rhs)
+            args_imex = (closure_tuple, (nothing, nothing), Val(1), Center(), Center(), Center(), Δt, clk, (;),
+                         same_density_operator, w, ρ, imex_bcs.top, imex_bcs.bottom, imex_bcs.immersed, c_imex, nothing)
+            Oceananigans.Solvers.solve!(c_imex, solver, c_imex, args_imex...)
+            @test tridiagonal_residual(c_imex, c_rhs, solver, args_imex...) < 100 * eps(FT)
+
+            # TKEBasedTurbulenceClosure with prognostic Lᵉ linear sink and Kᵉ diffusivity
+            tke_closure = TKEBasedTurbulenceClosure(FT)
+            tke_model = AtmosphereModel(grid; closure = tke_closure, advection = weno5)
+            set!(tke_model; θ = (x, y, z) -> FT(300) + FT(0.005) * z,
+                            u = (x, y, z) -> FT(10) * sin(FT(π) * z / FT(4000)),
+                            w = (x, y, z) -> FT(8) * sin(FT(π) * z / FT(4000)),
+                            ρe = (x, y, z) -> FT(0.5) + FT(1.5) * exp(-z / FT(1000)))
+            Oceananigans.TurbulenceClosures.compute_closure_fields!(tke_model.closure_fields, tke_model.closure, tke_model)
+            @test maximum(abs, Array(interior(tke_model.closure_fields.Lᵉ))) > 0
+            ρe_sol = deepcopy(tke_model.tracers.ρe)
+            ρe_rhs = deepcopy(ρe_sol)
+            bcs_e = (ρe_sol.boundary_conditions.top, ρe_sol.boundary_conditions.bottom, ρe_sol.boundary_conditions.immersed)
+            tke_id = Breeze.AtmosphereModels.closure_scalar_index(tke_model, :ρe)
+            args_e = (tke_closure, tke_model.closure_fields, tke_id, Center(), Center(), Center(), Δt, tke_model.clock,
+                      Oceananigans.fields(tke_model), same_density_operator, tke_model.velocities.w,
+                      tke_model.dynamics.reference_state.density, bcs_e..., ρe_sol, nothing)
+            Oceananigans.Solvers.solve!(ρe_sol, solver, ρe_sol, args_e...)
+            @test all(isfinite, Array(interior(ρe_sol)))
+            @test tridiagonal_residual(ρe_sol, ρe_rhs, solver, args_e...) < 200 * eps(FT)
+
+            # Multi-RHS tuple solve! (in-place, out-of-place, lazy RHS, and length mismatch)
+            c1 = deepcopy(c_rhs); c2 = CenterField(grid)
+            set!(c2, (x, y, z) -> FT(2) + FT(0.3) * sin(FT(2π) * y / FT(4000)) * cos(FT(π) * z / FT(4000)))
+            c2_rhs = deepcopy(c2)
+            args_shared = (closure_tuple, (nothing, nothing), Val(1), Center(), Center(), Center(), Δt, clk, (;),
+                           same_density_operator, w_outflow, ρ_stage, bcs_c..., nothing, nothing)
+            Oceananigans.Solvers.solve!((c1.data, c2.data), solver, (c1.data, c2.data), args_shared...)
+            @test tridiagonal_residual(c1, c_rhs, solver, args_shared...) < 100 * eps(FT)
+            @test tridiagonal_residual(c2, c2_rhs, solver, args_shared...) < 100 * eps(FT)
+
+            c1_out = similar(c_rhs); c2_out = similar(c2_rhs)
+            Oceananigans.Solvers.solve!((c1_out.data, c2_out.data), solver, (c_rhs.data, c2_rhs.data), args_shared...)
+            @test Array(interior(c1_out)) == Array(interior(c1))
+            @test Array(interior(c2_out)) == Array(interior(c2))
+            @test_throws ArgumentError Oceananigans.Solvers.solve!((c1_out.data,), solver, (c_rhs.data, c2_rhs.data), args_shared...)
+
+            lazy_rhs_1 = ScaledLazyTestRHS(c_rhs.data, FT(1.5))
+            lazy_rhs_2 = ScaledLazyTestRHS(c2_rhs.data, FT(0.75))
+            c1_lazy = similar(c_rhs); c2_lazy = similar(c2_rhs)
+            Oceananigans.Solvers.solve!((c1_lazy.data, c2_lazy.data), solver, (lazy_rhs_1, lazy_rhs_2), args_shared...)
+            @test tridiagonal_residual(c1_lazy, lazy_rhs_1, solver, args_shared...) < 100 * eps(FT)
+            @test tridiagonal_residual(c2_lazy, lazy_rhs_2, solver, args_shared...) < 100 * eps(FT)
+
+            # Heterogeneous multi-column batch mixing z-Center and z-Face, both in-place and with lazy RHS
+            c_col = deepcopy(c_rhs); w_col = deepcopy(q_w_rhs)
+            shared = (; closure = closure_tuple, closure_fields = (nothing, nothing),
+                        Δt, clock = clk, model_fields = (;), density = ρ)
+            column_center = (; tracer_index = Val(1), ℓx = Center(), ℓy = Center(), ℓz = Center(),
+                               advection = distinct_density_operator, w = w_outflow,
+                               top = bcs_c[1], bottom = bcs_c[2], immersed = bcs_c[3])
+            column_face = (; tracer_index = nothing, ℓx = Center(), ℓy = Center(), ℓz = Face(),
+                             advection = distinct_density_operator, w,
+                             top = bcs_w[1], bottom = bcs_w[2], immersed = bcs_w[3])
+            scratch = (solver.t, similar(solver.t))
+            Breeze.CompressibleEquations.solve_tridiagonal_columns_in_place!(
+                (c_col, w_col), solver, scratch,
+                Breeze.CompressibleEquations.implicit_step_arguments, shared, (column_center, column_face))
+            args_column_center = Breeze.CompressibleEquations.implicit_step_arguments(shared, column_center, c_col)
+            args_column_face = Breeze.CompressibleEquations.implicit_step_arguments(shared, column_face, w_col)
+            @test tridiagonal_residual(c_col, c_rhs, solver, args_column_center...) < 100 * eps(FT)
+            @test tridiagonal_residual(w_col, q_w_rhs, solver, args_column_face...) < 100 * eps(FT)
+
+            c_col_lazy = similar(c_rhs); w_col_lazy = similar(q_w_rhs)
+            lazy_rhs_w = ScaledLazyTestRHS(q_w_rhs.data, FT(1.25))
+            Breeze.CompressibleEquations.solve_tridiagonal_columns_in_place!(
+                (c_col_lazy, w_col_lazy), solver, scratch,
+                Breeze.CompressibleEquations.implicit_step_arguments, shared, (column_center, column_face),
+                (lazy_rhs_1, lazy_rhs_w))
+            @test tridiagonal_residual(c_col_lazy, lazy_rhs_1, solver, args_column_center...) < 100 * eps(FT)
+            @test tridiagonal_residual(w_col_lazy, lazy_rhs_w, solver, args_column_face...) < 100 * eps(FT)
+
+            # Unsupported custom closure falls back cleanly to generic solve!
+            custom_closure = CustomOffDiagonalClosure(FT(25))
+            @test !Breeze.AtmosphereModels.supports_face_sliding(custom_closure)
+            c_custom = deepcopy(c_rhs)
+            args_custom = (custom_closure, nothing, Val(1), Center(), Center(), Center(), Δt, clk, (;),
+                           Breeze.AtmosphereModels.DensityWeightedImplicitOperator(nothing, nothing), w, ρ,
+                           bcs_c..., c_custom, nothing)
+            Oceananigans.Solvers.solve!(c_custom, solver, c_custom, args_custom...)
+            @test tridiagonal_residual(c_custom, c_rhs, solver, args_custom...) < 100 * eps(FT)
+
+            # ImmersedBoundaryGrid: NaN in inactive cells stays isolated from active fluid cells
+            immersed_grid = ImmersedBoundaryGrid(grid, GridFittedBottom((x, y) -> x < FT(2000) ? FT(1200) : FT(0)))
+            immersed_solver = Oceananigans.TurbulenceClosures.implicit_diffusion_solver(vitd, immersed_grid)
+            ρ_ibg = CenterField(immersed_grid)
+            set!(ρ_ibg, (x, y, z) -> FT(1.2) * exp(-z / FT(8000)))
+            fill_halo_regions!(ρ_ibg)
+            w_ibg = ZFaceField(immersed_grid)
+            set!(w_ibg, (x, y, z) -> FT(10) * sin(FT(π) * z / FT(4000)))
+            fill_halo_regions!(w_ibg)
+            c_ibg = CenterField(immersed_grid)
+            set!(c_ibg, (x, y, z) -> z < (x < FT(2000) ? FT(1200) : FT(0)) ? FT(NaN) : FT(1) + FT(0.5) * sin(FT(π) * z / FT(4000)))
+            c_ibg_rhs = deepcopy(c_ibg)
+            bcs_ibg = (c_ibg.boundary_conditions.top, c_ibg.boundary_conditions.bottom, c_ibg.boundary_conditions.immersed)
+            args_ibg = (closure_tuple, (nothing, nothing), Val(1), Center(), Center(), Center(), Δt, clk, (;),
+                        same_density_operator, w_ibg, ρ_ibg, bcs_ibg..., c_ibg, nothing)
+            Oceananigans.Solvers.solve!(c_ibg, immersed_solver, c_ibg, args_ibg...)
+            active_mask = .!isnan.(Array(interior(c_ibg_rhs)))
+            @test any(active_mask) && any(!, active_mask)
+            @test all(isfinite, Array(interior(c_ibg))[active_mask])
+            @test all(isnan, Array(interior(c_ibg))[.!active_mask])
+            @test tridiagonal_residual(c_ibg, c_ibg_rhs, immersed_solver, args_ibg...; active_mask) < 100 * eps(FT)
+        end
+    end
+
+    # ZFlatGrid fallback runs bounds-safely without triggering face-sliding halo loads
+    flat_grid = RectilinearGrid(default_arch, FT; size = (2, 2), x = (0, FT(4000)), y = (0, FT(4000)),
+                                topology = (Periodic, Periodic, Flat))
+    flat_solver = Oceananigans.TurbulenceClosures.implicit_diffusion_solver(vitd, flat_grid)
+    c_flat = CenterField(flat_grid)
+    set!(c_flat, (x, y) -> FT(1) + FT(0.5) * sin(FT(2π) * x / FT(4000)))
+    c_flat_rhs = deepcopy(c_flat)
+    bcs_flat = (c_flat.boundary_conditions.top, c_flat.boundary_conditions.bottom, c_flat.boundary_conditions.immersed)
+    args_flat = (closure_tuple, (nothing, nothing), Val(1), Center(), Center(), Center(), Δt, clk, (;),
+                 Breeze.AtmosphereModels.DensityWeightedImplicitOperator(nothing, nothing), nothing, nothing,
+                 bcs_flat..., c_flat, nothing)
+    Oceananigans.Solvers.solve!(c_flat, flat_solver, c_flat, args_flat...)
+    @test all(isfinite, Array(interior(c_flat)))
+    @test tridiagonal_residual(c_flat, c_flat_rhs, flat_solver, args_flat...) < 100 * eps(FT)
+end

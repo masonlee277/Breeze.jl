@@ -268,24 +268,29 @@ function initialize_vertical_momentum_perturbation!(substepper, model::TerrainCo
                                                     residual = nothing)
     grid = model.grid
     arch = architecture(grid)
+    _, _, TZ = topology(grid)
+    _, top = closed_sides(TZ)
     launch!(arch, grid, :xyz, _initialize_terrain_vertical_momentum_perturbation!,
-            substepper.momentum_perturbation.w,
+            substepper.momentum_perturbation.w, substepper.time_averaged_velocities.w,
             Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
             model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
-            grid, residual)
+            grid, residual, size(grid, 3), top)
     return nothing
 end
 
-@kernel function _initialize_terrain_vertical_momentum_perturbation!(ρw̃′,
+@kernel function _initialize_terrain_vertical_momentum_perturbation!(ρw̃′, w̄,
                                                                      ρu_outer, ρv_outer, ρw_outer,
                                                                      ρu_stage, ρv_stage, ρw_stage,
-                                                                     grid, residual)
+                                                                     grid, residual, Nz, zero_top)
     i, j, k = @index(Global, NTuple)
     ρw̃_outer = terrain_vertical_transport_momentum(i, j, k, grid,
                                                     ρu_outer, ρv_outer, ρw_outer)
     ρw̃_stage = terrain_vertical_transport_momentum(i, j, k, grid,
                                                     ρu_stage, ρv_stage, ρw_stage)
-    @inbounds ρw̃′[i, j, k] = with_terrain_residual(ρw̃_outer - ρw̃_stage, i, j, k, grid, residual)
+    @inbounds begin
+        ρw̃′[i, j, k] = with_terrain_residual(ρw̃_outer - ρw̃_stage, i, j, k, grid, residual)
+        zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
+    end
 end
 
 # What the rounded start state lacks of the exact one (see `start_state_residual`), as a
@@ -399,6 +404,56 @@ end
     ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 
 @inline fill_predictor_halos!(::TerrainCompressibleDynamics, ρθ′★, model) = fill_substep_halos!(ρθ′★, model)
+
+# On terrain grids Step C reads neighboring columns of `ρθ′` via the slope correction, so Step C
+# and Step D must remain separate kernels to preserve the inter-column barrier before writing `ρθ′`.
+function launch_acoustic_column_solve!(dynamics::TerrainCompressibleDynamics, substepper, model, stage, first_substep)
+    grid = model.grid
+    arch = architecture(grid)
+    FT = eltype(grid)
+    g = convert(FT, model.thermodynamic_constants.gravitational_acceleration)
+    ω = FT(substepper.forward_weight)
+    (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
+
+    _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
+
+    solver = substepper.vertical_solver
+    launch!(arch, grid, :xy, _solve_vertical_momentum!,
+            substepper.momentum_perturbation.w,
+            substepper.density_predictor,
+            substepper.density_potential_temperature_predictor,
+            substepper.density_perturbation,
+            substepper.density_potential_temperature_perturbation,
+            solver.factors.a, solver.factors.β, solver.t,
+            grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
+            substepper.linearization_pressure_coefficient,
+            g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
+            substepper.slow_vertical_momentum_tendency,
+            substepper.sponge)
+
+    launch!(arch, grid, :xyz, _post_solve_recovery!,
+            substepper.density_perturbation,
+            substepper.density_potential_temperature_perturbation,
+            substepper.momentum_perturbation.w,
+            substepper.momentum_perturbation.u,
+            substepper.momentum_perturbation.v,
+            substepper.density_predictor,
+            substepper.density_potential_temperature_predictor,
+            substepper.time_averaged_velocities.w,
+            grid, dynamics, δτᵐ⁺,
+            substepper.linearization_potential_temperature,
+            first_substep)
+
+    return nothing
+end
+
+function fill_initial_perturbation_halos!(::TerrainCompressibleDynamics, substepper, model)
+    fill_halo_regions!((substepper.density_perturbation,
+                        substepper.density_potential_temperature_perturbation,
+                        substepper.previous_density_potential_temperature_perturbation))
+    fill_horizontal_velocity_halos!(substepper.momentum_perturbation)
+    return nothing
+end
 
 @inline function vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics::TerrainCompressibleDynamics,
                                                     ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,

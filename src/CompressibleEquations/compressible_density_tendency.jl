@@ -30,18 +30,21 @@ end
 
 ##### Density tendency
 
-# Continuity equation ∂t ρ = -∇⋅(ρu): the negative divergence of the prognostic momentum.
-function AtmosphereModels.compute_dynamics_tendency!(model::CompressibleModel)
+const HeightCompressibleModel = AtmosphereModel{<:CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Nothing}}
+
+# Continuity equation ∂t ρ = -∇⋅(ρu): fused into vertical momentum tendency for height-coordinate
+# models so the momentum divergence shares the vertical-tendency launch.
+function AtmosphereModels.compute_vertical_momentum_tendency!(model::HeightCompressibleModel, Gρw, w_args)
     grid = model.grid
-    arch = grid.architecture
-    Gρ = model.timestepper.Gⁿ.ρᵈ
-    momentum = model.momentum
-    td = model.dynamics.time_discretization
-    launch!(arch, grid, :xyz, _compute_density_tendency!, Gρ, grid, momentum, td)
+    launch!(grid.architecture, grid, :xyz, _compute_z_momentum_and_density_tendency!,
+            Gρw, model.timestepper.Gⁿ.ρᵈ, grid, w_args, AtmosphereModels.advecting_momentum(model))
     return nothing
 end
 
-@kernel function _compute_density_tendency!(Gρ, grid, momentum, td)
+@kernel function _compute_z_momentum_and_density_tendency!(Gρw, Gρ, grid, w_args, momentum)
     i, j, k = @index(Global, NTuple)
-    @inbounds Gρ[i, j, k] = - divᶜᶜᶜ(i, j, k, grid, momentum.ρu, momentum.ρv, momentum.ρw)
+    @inbounds Gρw[i, j, k] = AtmosphereModels.z_momentum_tendency(i, j, k, grid, w_args...)
+    @inbounds Gρ[i, j, k]  = - divᶜᶜᶜ(i, j, k, grid, momentum.ρu, momentum.ρv, momentum.ρw)
 end
+
+AtmosphereModels.compute_dynamics_tendency!(::HeightCompressibleModel) = nothing

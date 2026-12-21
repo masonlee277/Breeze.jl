@@ -504,6 +504,8 @@ end
 
 @inline Oceananigans.TurbulenceClosures.viscosity(::FlavorOfTKEClosure, fields) = fields.Kᵘ
 
+AtmosphereModels.needs_post_loop_velocities(::FlavorOfTKEClosure) = false
+
 @inline Oceananigans.TurbulenceClosures.diffusivity(::FlavorOfTKEClosure, fields, ::Val{id}) where id =
     fields.tupled_tracer_diffusivities[id]
 

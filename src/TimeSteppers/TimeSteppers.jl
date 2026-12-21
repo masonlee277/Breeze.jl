@@ -21,6 +21,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, foreach_name, name_position, 
 using DocStringExtensions: TYPEDEF
 using Oceananigans: Oceananigans
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
+using Oceananigans.BoundaryConditions: needs_implicit_solver
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers,
                                  update_state!, maybe_prepare_first_time_step!, reconcile_state!
 using Oceananigans.Utils: @apply_regionally

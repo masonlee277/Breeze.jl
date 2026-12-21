@@ -351,8 +351,12 @@ end
 
 function __init__()
     load_kernel_compile_hints_from_env!()
-    enabled = CompressibleEquations.parse_capture_env(get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"))
-    CompressibleEquations.capture_acoustic_substeps!(enabled)
+    acoustic_enabled = CompressibleEquations.parse_capture_env(
+        get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"), "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS")
+    CompressibleEquations.capture_acoustic_substeps!(acoustic_enabled)
+    time_step_enabled = CompressibleEquations.parse_capture_env(
+        get(ENV, "BREEZE_CAPTURE_TIME_STEP", "false"), "BREEZE_CAPTURE_TIME_STEP")
+    TimeSteppers.capture_time_step!(time_step_enabled)
     Microphysics.PredictedParticleProperties.pin_p3_l2!(parse_p3_l2_pin_env())
     return nothing
 end

@@ -18,6 +18,7 @@ using Oceananigans.MultiRegion: MultiRegionGrids, YinYangGridOfSomeKind
 
 using ..AtmosphereModels: AtmosphereModels, materialize_atmosphere_model_forcing,
                           compute_forcing!, is_density_tendency_forcing, wrap_specific_forcing
+using ..TimeSteppers: TimeSteppers
 
 include("geostrophic_forcings.jl")
 include("subsidence_forcing.jl")
@@ -72,5 +73,9 @@ end
 function AtmosphereModels.wrap_specific_forcing(values::Tuple, density_name)
     return map(v -> wrap_specific_forcing(v, density_name), values)
 end
+
+TimeSteppers.is_autonomous_forcing(f::SpecificForcing) = TimeSteppers.is_autonomous_forcing(f.forcing)
+TimeSteppers.is_autonomous_forcing(f::TemperatureForcing) = TimeSteppers.is_autonomous_forcing(f.temperature_tendency)
+TimeSteppers.is_autonomous_forcing(f::GeostrophicForcing) = TimeSteppers.is_autonomous_array(f.geostrophic_velocity)
 
 end

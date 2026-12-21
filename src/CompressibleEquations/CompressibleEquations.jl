@@ -64,7 +64,7 @@ using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans, Center, Face, Field, CenterField, XFaceField, YFaceField, ZFaceField,
-                    KernelFunctionOperation, instantiated_location
+                    KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!
 using Oceananigans.Grids: rnode, znode, halo_size
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,

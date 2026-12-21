@@ -32,6 +32,12 @@ end
 @inline cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ) =
     stokes_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1) / λᶜˡ^2
 
+# Single-source-of-truth activation predicates shared between `terminal_velocities.jl`
+# and the clear-air short-circuit in `p3_compute_fall_speeds!`.
+@inline cloud_fall_speed_active(p3, qᶜˡ) = qᶜˡ >= p3.minimum_mass_mixing_ratio
+@inline rain_fall_speed_active(p3, qʳ) = max(zero(qʳ), qʳ) >= p3.minimum_mass_mixing_ratio
+@inline ice_fall_speed_active(p3, qⁱ) = max(zero(qⁱ), qⁱ) >= p3.minimum_mass_mixing_ratio
+
 # `μᶜˡ` and `λᶜˡ` are the cloud-DSD shape/slope diagnosed by `diagnose_cloud_dsd`;
 # the caller passes the values already computed in `p3_fall_speed_properties`
 # (`properties.μᶜˡ`/`properties.λᶜˡ`) so the fall-speed kernel does not re-diagnose them.
@@ -41,7 +47,7 @@ end
     g = p3_gravitational_acceleration(constants, FT)
     stokes_prefactor = cloud_stokes_prefactor(g, p3.process_rates.liquid_water_density, η,
                                               p3.process_rates.floors)
-    active = qᶜˡ >= p3.minimum_mass_mixing_ratio
+    active = cloud_fall_speed_active(p3, qᶜˡ)
     mass_weighted = cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ)
     number_weighted = cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ)
     return CloudTerminalVelocities{FT}(ifelse(active, mass_weighted, zero(FT)),
@@ -71,7 +77,7 @@ table lookups.
 
     mass_weighted_velocity = p3.rain.velocity_mass(log_slope) * ρ_correction
     number_weighted_velocity = p3.rain.velocity_number(log_slope) * ρ_correction
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active = rain_fall_speed_active(p3, qʳ)
 
     return RainTerminalVelocities{FT}(ifelse(active, mass_weighted_velocity, zero(FT)),
                                       ifelse(active, number_weighted_velocity, zero(FT)))
@@ -117,16 +123,15 @@ and [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     # No velocity clamping is applied; the table bounds are sufficient.
     velocity = tabulated_fall_speed(fs.mass_weighted, m̄, Fᶠ, Fˡ,
                                     ρᶠ, ρ_correction, parameters)
-    active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
+    active = ice_fall_speed_active(p3, qⁱ)
     return ifelse(active, velocity, zero(FT))
 end
 
 @inline function ice_terminal_velocity_mass_weighted(p3, qⁱ, lookups::P3IceLookups)
     FT = typeof(qⁱ)
-    qⁱ₊ = max(0, qⁱ)
     velocity = tabulated_fall_speed(p3.ice.fall_speed.mass_weighted, lookups.prep,
                                     lookups.ρ_correction)
-    active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
+    active = ice_fall_speed_active(p3, qⁱ)
     return ifelse(active, velocity, zero(FT))
 end
 
@@ -189,7 +194,7 @@ speed framework.
 
     velocities = fused_fall_speeds(fs.mass_weighted, fs.number_weighted,
                                     m̄, Fᶠ, Fˡ, ρᶠ, ρ_correction, parameters)
-    active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
+    active = ice_fall_speed_active(p3, qⁱ)
     return IceTerminalVelocities{FT}(
         ifelse(active, velocities.mass_weighted, zero(FT)),
         ifelse(active, velocities.number_weighted, zero(FT)),

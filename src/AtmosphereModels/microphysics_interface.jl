@@ -29,6 +29,7 @@ using Breeze.Utils: sum_properties
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.BoundaryConditions: BoundaryCondition, NormalFlow
 using Oceananigans.Fields: set!, ZeroField, ZFaceField
+using Oceananigans.Grids: Flat, Periodic, topology
 using Oceananigans.Operators: Azᶜᶜᶠ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, V⁻¹ᶜᶜᶜ, δzᵃᵃᶜ
 
 #####
@@ -1226,16 +1227,27 @@ end
 ##### Sedimentation velocity fields
 #####
 
+function sedimentation_velocity_indices(grid)
+    Nx, Ny, Nz = size(grid)
+    TX, TY, TZ = topology(grid)
+    ix = TX == Flat ? Colon() : (1:Nx)
+    iy = TY == Flat ? Colon() : (1:Ny)
+    iz = (TZ == Flat || TZ == Periodic) ? Colon() : (1:length(Face(), TZ(), Nz))
+    return (ix, iy, iz)
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Build a `ZFaceField` suitable for storing a sedimentation velocity: `bottom = nothing`
-ensures a kernel-set bottom-face value is preserved during `fill_halo_regions!`, while the
-default impenetrable top holds `w = 0` so nothing falls in through the model top.
+Build a `ZFaceField` suitable for storing a sedimentation velocity: horizontal dimensions
+carry no halos (sedimentation velocities are only read at interior columns), non-`Periodic`
+vertical dimensions store only the interior faces `1:Nz+1`, and `bottom = nothing` preserves
+kernel-set bottom-face values during `fill_halo_regions!`.
 """
 function sedimentation_velocity_field(grid)
-    boundary_conditions = FieldBoundaryConditions(grid, (Center(), Center(), Face()); bottom=nothing)
-    return ZFaceField(grid; boundary_conditions)
+    @apply_regionally indices = sedimentation_velocity_indices(grid)
+    boundary_conditions = FieldBoundaryConditions(grid, (Center(), Center(), Face()), indices; bottom=nothing)
+    return ZFaceField(grid; indices, boundary_conditions)
 end
 
 # Bottom boundary treatment of a diagnosed fall speed. Index `k = 1` is the bottom face of
@@ -1262,7 +1274,7 @@ return positive magnitudes while Breeze stores signed vertical velocities (negat
 downward), and sedimentation is always downward, so the donor cell for face `k` is cell
 `k` itself. At `k = 1` the precipitation boundary condition `bc` is applied (see
 `bottom_sedimentation_velocity`); the top face (`k = Nz + 1`) lies outside the `:xyz`
-launch region and is held at zero by the impenetrable top boundary condition.
+launch region and remains zero from initialization.
 """
 @inline function write_sedimentation_velocity!(w_field, i, j, k, bc, 𝕎)
     w = -𝕎

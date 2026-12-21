@@ -11,12 +11,13 @@ using Oceananigans.Grids: Center, Face, znode
 using Oceananigans.Operators: volume
 using Oceananigans.Solvers: BatchedTridiagonalSolver
 using Oceananigans.Simulations: TimeStepWizard
-using Oceananigans.TimeSteppers: implicit_step!, time_discretization
+using Oceananigans.TimeSteppers: implicit_step!, time_discretization, update_state!
 using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, VerticallyImplicitTimeDiscretization,
                                        HorizontalFormulation, ThreeDimensionalFormulation
 using Oceananigans.Units: kilometers
 using Oceananigans.Utils: IterationInterval, NormalDivision
 using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization
+using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, materialize_terrain!
 using Test
 
 import Breeze.AtmosphereModels as AM
@@ -813,5 +814,107 @@ import Breeze.AtmosphereModels as AM
         Δt_wizard = wizard.cfl * wizard.cell_advection_timescale(aiva_model)
         @test Δt_wizard ≈ FT(0.5) * τ_horizontal rtol=1e-6
         @test Δt_wizard * (20 / Δz) > 1   # vertical CFL the wizard no longer clamps
+    end
+
+    @testset "Streaming momentum WENO5 parity with engaged compressible AIVA and terrain fallback" begin
+        tolerance = FT === Float64 ? 1e-12 : 1f-5
+        sentinel = FT(777)
+        cgrid = RectilinearGrid(default_arch; size=(8, 8, 8), halo=(5, 5, 5),
+                                x=(0, 8kilometers), y=(0, 8kilometers), z=(0, 8kilometers),
+                                topology=(Periodic, Periodic, Bounded))
+
+        function build_compressible(use_aiva)
+            momentum_advection = use_aiva ? aiva() : WENO(FT; order=5)
+            model = AtmosphereModel(cgrid;
+                                    thermodynamic_constants = constants,
+                                    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                    reference_potential_temperature=300),
+                                    timestepper = :AcousticRungeKutta3,
+                                    momentum_advection,
+                                    scalar_advection = (; ρθ=aiva()),
+                                    coriolis = FPlane(FT; f=FT(1e-4)))
+            set!(model;
+                 ρ = (x, y, z) -> FT(6//5) * exp(-z / 8000),
+                 u = (x, y, z) -> FT(5) + FT(3) * sin(2π * x / 8000) * cos(2π * y / 8000) * cos(π * z / 8000),
+                 v = (x, y, z) -> -FT(4) + FT(5//2) * cos(2π * x / 8000) * sin(2π * y / 8000) * cos(π * z / 8000),
+                 w = (x, y, z) -> FT(20) * sin(π * z / 8000) * (1 + FT(3//10) * sin(2π * x / 8000) * cos(2π * y / 8000)),
+                 θ = (x, y, z) -> FT(300) + FT(2) * sin(2π * x / 8000) * sin(π * z / 8000))
+            model.clock.last_Δt = FT(120)
+            model.clock.last_stage_Δt = FT(120)
+            for name in (:ρu, :ρv, :ρw)
+                fill!(model.timestepper.Gⁿ[name], sentinel)
+            end
+            update_state!(model; compute_tendencies=true)
+            return model
+        end
+
+        explicit_reference = withenv("OCEANANIGANS_WENO5_Z_STREAMING" => "0", "OCEANANIGANS_WENO5_CP_ASYNC" => "0") do
+            build_compressible(false)
+        end
+        baseline = withenv("OCEANANIGANS_WENO5_Z_STREAMING" => "0", "OCEANANIGANS_WENO5_CP_ASYNC" => "0") do
+            build_compressible(true)
+        end
+
+        # Engaged AIVA regime (α > 0.5): explicit fraction strictly below 1 and tendencies differ from explicit WENO5
+        @test minimum_explicit_fraction(cgrid, baseline.advection.momentum, baseline.velocities.w, FT(120)) < 1//2
+        @test !isapprox(Array(interior(baseline.timestepper.Gⁿ.ρu)),
+                        Array(interior(explicit_reference.timestepper.Gⁿ.ρu)); rtol=FT(1e-2), atol=FT(1e-5))
+
+        Nx, Ny, Nz = size(cgrid)
+        for (streaming_env, async_env) in (("1", "0"), ("0", "1"), ("1", "1"))
+            candidate = withenv("OCEANANIGANS_WENO5_Z_STREAMING" => streaming_env,
+                                "OCEANANIGANS_WENO5_CP_ASYNC"    => async_env) do
+                build_compressible(true)
+            end
+            for name in (:ρu, :ρv, :ρw)
+                candidate_tendency = Array(interior(candidate.timestepper.Gⁿ[name]))
+                baseline_tendency = Array(interior(baseline.timestepper.Gⁿ[name]))
+                @test all(isfinite, candidate_tendency)
+                @test !any(==(sentinel), candidate_tendency[1:Nx, 1:Ny, 1:Nz])
+                @test isapprox(candidate_tendency, baseline_tendency; rtol=tolerance, atol=tolerance)
+            end
+        end
+
+        # TerrainCompressibleDynamics falls back to the standard momentum tendency kernels (exact equality)
+        z_faces = TerrainFollowingVerticalDiscretization(collect(range(FT(0), FT(8000), length=9));
+                                                         formulation = LinearDecay())
+        terrain_grid = RectilinearGrid(default_arch, FT; size=(8, 8, 8), halo=(5, 5, 5),
+                                       x=(0, 8kilometers), y=(0, 8kilometers), z=z_faces,
+                                       topology=(Periodic, Periodic, Bounded))
+        materialize_terrain!(terrain_grid, (x, y) -> FT(500) * exp(-((x - 4000)^2) / (2 * 1000^2)))
+
+        function build_terrain()
+            model = AtmosphereModel(terrain_grid;
+                                    thermodynamic_constants = constants,
+                                    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                    reference_potential_temperature=300),
+                                    timestepper = :AcousticRungeKutta3,
+                                    momentum_advection = aiva(),
+                                    coriolis = FPlane(FT; f=FT(1e-4)))
+            set!(model;
+                 ρ = (x, y, z) -> FT(6//5) * exp(-z / 8000),
+                 u = (x, y, z) -> FT(5) + FT(2) * sin(2π * x / 8000) * cos(π * z / 8000),
+                 v = (x, y, z) -> -FT(3) + FT(2) * cos(2π * y / 8000) * cos(π * z / 8000),
+                 w = (x, y, z) -> FT(20) * sin(π * z / 8000),
+                 θ = FT(300))
+            model.clock.last_Δt = FT(120)
+            model.clock.last_stage_Δt = FT(120)
+            for name in (:ρu, :ρv, :ρw)
+                fill!(model.timestepper.Gⁿ[name], sentinel)
+            end
+            update_state!(model; compute_tendencies=true)
+            return model
+        end
+
+        terrain_baseline = withenv("OCEANANIGANS_WENO5_Z_STREAMING" => "0", "OCEANANIGANS_WENO5_CP_ASYNC" => "0") do
+            build_terrain()
+        end
+        terrain_streaming = withenv("OCEANANIGANS_WENO5_Z_STREAMING" => "1", "OCEANANIGANS_WENO5_CP_ASYNC" => "1") do
+            build_terrain()
+        end
+        for name in (:ρu, :ρv, :ρw)
+            @test Array(interior(terrain_streaming.timestepper.Gⁿ[name])) ==
+                  Array(interior(terrain_baseline.timestepper.Gⁿ[name]))
+        end
     end
 end

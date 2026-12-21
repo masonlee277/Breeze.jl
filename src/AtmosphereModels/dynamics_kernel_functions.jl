@@ -52,16 +52,13 @@ Used for the buoyancy flux term in the energy equation.
     return @inbounds ρ_b * w[i, j, k]
 end
 
-# Default: flux-form `∇·(ρ𝐯⊗u)` plus the explicit curvilinear metric correction.
-@inline x_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics) =
-    div_𝐯u(i, j, k, grid, advection, momentum, velocities.u) +
-    U_dot_∇u_metric(i, j, k, grid, advection, momentum, velocities)
-@inline y_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics) =
-    div_𝐯v(i, j, k, grid, advection, momentum, velocities.v) +
-    U_dot_∇v_metric(i, j, k, grid, advection, momentum, velocities)
-@inline z_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics) =
-    div_𝐯w(i, j, k, grid, advection, momentum, velocities.w) +
-    U_dot_∇w_metric(i, j, k, grid, advection, momentum, velocities)
+# Default: flux-form `∇·(ρ𝐯⊗u)`.
+@inline x_momentum_flux_divergence(i, j, k, grid, advection,
+                                   momentum, velocities, dynamics) = div_𝐯u(i, j, k, grid, advection, momentum, velocities.u)
+@inline y_momentum_flux_divergence(i, j, k, grid, advection,
+                                   momentum, velocities, dynamics) = div_𝐯v(i, j, k, grid, advection, momentum, velocities.v)
+@inline z_momentum_flux_divergence(i, j, k, grid, advection,
+                                   momentum, velocities, dynamics) = div_𝐯w(i, j, k, grid, advection, momentum, velocities.w)
 
 #####
 ##### Momentum tendencies
@@ -82,11 +79,12 @@ end
                                      clock,
                                      model_fields,
                                      ρu_forcing,
-                                     dynamics)
+                                     dynamics,
+                                     flux_divergence = x_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics))
 
     qᵈ = dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
 
-    return ( - x_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics)
+    return ( - (flux_divergence + U_dot_∇u_metric(i, j, k, grid, advection, momentum, velocities))
              - qᵈ * x_pressure_gradient(i, j, k, grid, dynamics)
              - x_f_cross_U(i, j, k, grid, coriolis, momentum)
              - ∂ⱼ_𝒯₁ⱼ(i, j, k, grid, reference_density, closure, closure_fields, clock, model_fields, nothing)
@@ -104,11 +102,12 @@ end
                                      clock,
                                      model_fields,
                                      ρv_forcing,
-                                     dynamics)
+                                     dynamics,
+                                     flux_divergence = y_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics))
 
     qᵈ = dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
 
-    return ( - y_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics)
+    return ( - (flux_divergence + U_dot_∇v_metric(i, j, k, grid, advection, momentum, velocities))
              - qᵈ * y_pressure_gradient(i, j, k, grid, dynamics)
              - y_f_cross_U(i, j, k, grid, coriolis, momentum)
              - ∂ⱼ_𝒯₂ⱼ(i, j, k, grid, reference_density, closure, closure_fields, clock, model_fields, nothing)
@@ -132,11 +131,12 @@ end
                                      specific_prognostic_moisture,
                                      microphysics,
                                      microphysical_fields,
-                                     constants)
+                                     constants,
+                                     flux_divergence = z_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics))
 
     qᵈ = dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
 
-    return ( - z_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics)
+    return ( - (flux_divergence + U_dot_∇w_metric(i, j, k, grid, advection, momentum, velocities))
              - qᵈ * explicit_z_pressure_gradient(i, j, k, grid, dynamics)
              + qᵈ * explicit_buoyancy_forceᶜᶜᶠ(i, j, k, grid, dynamics, temperature,
                                                 specific_prognostic_moisture, microphysics, microphysical_fields, constants)

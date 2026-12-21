@@ -25,6 +25,7 @@ using Breeze.AtmosphereModels:
     implicit_sedimentation_step!,
     compute_scalar_tendencies!,
     add_scalar_tendency!,
+    preloop_scalar_sources,
     tracer_density_to_specific!,
     tracer_specific_to_density!
 
@@ -308,13 +309,15 @@ end
 scalar_tendencies_in_update_state(::PreLoopScalarTendencies) = true
 scalar_tendencies_in_update_state(::PostLoopScalarTendencies) = false
 
-# With `PostLoopScalarTendencies`, zero the scalar tendencies: the stage-entry sources are added to
-# them before the loop, and the post-loop build adds to those.
+# With `PostLoopScalarTendencies`, zero only the scalar tendencies that accumulate onto a pre-loop
+# source without an overwriting closure producer; all others are overwritten directly.
 prepare_scalar_tendencies!(::PreLoopScalarTendencies, model) = nothing
 
 function prepare_scalar_tendencies!(::PostLoopScalarTendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    foreach_name(name_val -> fill!(parent(Gⁿ[unval(name_val)]), 0), scalar_prognostic_names(model))
+    foreach_name(scalar_prognostic_names(model)) do name_val
+        preloop_scalar_sources(model, name_val).needs_zeroing && fill!(parent(Gⁿ[unval(name_val)]), 0)
+    end
     return nothing
 end
 
@@ -347,7 +350,7 @@ function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, 
     tracer_density_to_specific!(model)
     prepare_post_loop_scalar_tendencies!(model.timestepper, model)
     kernel = post_loop_scalar_tendency_kernel(model.timestepper, model)
-    compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
+    compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel; overwrite_empty = Val(true))
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)

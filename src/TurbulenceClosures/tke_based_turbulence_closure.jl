@@ -1043,13 +1043,13 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Add the local sources of the TKE equation, ``ρ (P + B⁺)`` — shear production, formed from ``Kᵘ``
-and the velocities at the current Runge–Kutta stage, and the positive
-part of the buoyancy flux, formed at faces where ``Kᶜ`` and ``N²`` live and reconstructed to
-centers — to the tendency of the `ρe` tracer. Under an explicit time discretization the sinks
-``ρ Lᵉ e`` are added too.
+Write (when `accumulate` is `Val(false)`) or add (when `accumulate` is `Val(true)`) the local
+sources of the TKE equation, ``ρ (P + B⁺)`` — shear production, formed from ``Kᵘ`` and the
+velocities at the current Runge–Kutta stage, and the positive part of the buoyancy flux, formed
+at faces where ``Kᶜ`` and ``N²`` live and reconstructed to centers — to the tendency of the `ρe`
+tracer. Under an explicit time discretization the sinks ``ρ Lᵉ e`` are included too.
 """
-@kernel function _add_tke_tendencies!(Gρe, grid, closure, closure_fields, velocities, ρe, ρ)
+@kernel function _compute_tke_tendencies!(Gρe, grid, closure, closure_fields, velocities, ρe, ρ, accumulate)
     i, j, k = @index(Global, NTuple)
 
     closure_ij = getclosure(i, j, closure)
@@ -1065,24 +1065,27 @@ centers — to the tendency of the `ρe` tracer. Under an explicit time discreti
     e = @inbounds ρe[i, j, k] / ρᵢ
     sinks = explicit_tke_sinks(i, j, k, grid, closure_ij, closure_fields, e)
 
-    @inbounds Gρe[i, j, k] += ρᵢ * (P + B⁺ + sinks)
+    write_tendency!(Gρe, i, j, k, ρᵢ * (P + B⁺ + sinks), accumulate)
 end
+
+@inline AtmosphereModels.closure_tendency_names(::FlavorOfTKEClosure) = tuple(TKE_NAME)
 
 # Called by the time steppers at the start of every stage, after the flux boundary conditions have
 # been added to the tendencies; the tracers hold their density-weighted values here.
-function AtmosphereModels.compute_closure_tendencies!(Gⁿ, closure_fields, closure::FlavorOfTKEClosure, model)
-    @apply_regionally launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
+function AtmosphereModels.compute_closure_tendencies!(Gⁿ, closure_fields, closure::FlavorOfTKEClosure, model, overwrite = Val(false))
+    @apply_regionally launch_compute_tke_tendencies!(Gⁿ, closure_fields, closure, model, overwrite)
     return nothing
 end
 
-function launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
+function launch_compute_tke_tendencies!(Gⁿ, closure_fields, closure, model, ::Val{overwrite}) where overwrite
     grid = model.grid
     arch = grid.architecture
     ρ = AtmosphereModels.total_density(model.dynamics)
+    accumulate = Val(!(overwrite && AtmosphereModels.preloop_scalar_sources(model, Val(TKE_NAME)).closure_overwrites))
 
-    launch!(arch, grid, :xyz, _add_tke_tendencies!,
+    launch!(arch, grid, :xyz, _compute_tke_tendencies!,
             Gⁿ[TKE_NAME], grid, closure, closure_fields,
-            model.velocities, model.tracers[TKE_NAME], ρ)
+            model.velocities, model.tracers[TKE_NAME], ρ, accumulate)
 
     return nothing
 end

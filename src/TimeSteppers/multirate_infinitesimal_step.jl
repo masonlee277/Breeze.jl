@@ -1,7 +1,7 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
-                               scalar_advective_tendency, specific_scalar_fields
+                               scalar_advective_tendency, specific_scalar_fields, write_tendency!
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
                                     step_start_force_state, store_step_start_force_state!,
@@ -739,12 +739,13 @@ end
     @inbounds Uⁿ[i, j, k] = u[i, j, k]
 end
 
-# The interior, boundary faces included: no kernel reads the halos of the fields assembled. The
-# terrain-following acoustic loop does read them, so the whole array is covered there.
-stage_assembly_parameters(model, field) = KernelParameters(size(field), (0, 0, 0))
+# The interior, boundary faces included: no kernel reads the halos of the scalar fields assembled.
+# The terrain-following acoustic loop reads halos of the acoustic prognostics, so only those cover the whole array.
+stage_assembly_parameters(model, field, name) = KernelParameters(size(field), (0, 0, 0))
 
-stage_assembly_parameters(::TerrainCompressibleAcousticModel, field) =
-    KernelParameters(axes(field.data)...)
+function stage_assembly_parameters(model::TerrainCompressibleAcousticModel, field, name)
+    return name ∈ acoustic_prognostic_names(model) ? KernelParameters(axes(field.data)...) : KernelParameters(size(field), (0, 0, 0))
+end
 
 # The start state U⁰ = Uⁿ + w Z of one field in stages 2 to s, summed where it is read rather than
 # stored: it is read a few times per stage, when the acoustic loop starts and ends and by the
@@ -1459,22 +1460,23 @@ struct MassConsistentScalarTendencies{S, R}
     mass_flux :: R  # Rᵢ, the mass flux of the stage's correction
 end
 
-AtmosphereModels.launch_scalar_tendency!(kernel::MassConsistentScalarTendencies, arch, grid, name, Gc, args) =
-    launch_mass_consistent_scalar_tendency!(advective_tendency_storage(kernel.split, name), kernel, arch, grid, Gc, args)
+function AtmosphereModels.launch_scalar_tendency!(kernel::MassConsistentScalarTendencies, arch, grid, name, Gc, args, accumulate = Val(true))
+    return launch_mass_consistent_scalar_tendency!(advective_tendency_storage(kernel.split, name), kernel, arch, grid, Gc, args, accumulate)
+end
 
-launch_mass_consistent_scalar_tendency!(C, kernel, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, _add_mass_consistent_scalar_tendency!, Gc, C, grid, kernel.mass_flux, args)
+function launch_mass_consistent_scalar_tendency!(C, kernel, arch, grid, Gc, args, accumulate = Val(true))
+    return launch!(arch, grid, :xyz, _compute_mass_consistent_scalar_tendency!, Gc, C, grid, kernel.mass_flux, args, accumulate)
+end
 
 # A scalar with no storage for its advective part gets the non-advective part alone, as the split does.
-launch_mass_consistent_scalar_tendency!(::Nothing, kernel, arch, grid, Gc, args) =
-    launch_split_scalar_tendency!(nothing, arch, grid, Gc, args)
+function launch_mass_consistent_scalar_tendency!(::Nothing, kernel, arch, grid, Gc, args, accumulate = Val(true))
+    return launch_split_scalar_tendency!(nothing, arch, grid, Gc, args, accumulate)
+end
 
-@kernel function _add_mass_consistent_scalar_tendency!(Gc, C, grid, R, args)
+@kernel function _compute_mass_consistent_scalar_tendency!(Gc, C, grid, R, args, accumulate)
     i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        C[i, j, k] = mass_consistent_advective_tendency(i, j, k, grid, R, args...)
-        Gc[i, j, k] += nonadvective_scalar_tendency(i, j, k, grid, args...)
-    end
+    @inbounds C[i, j, k] = mass_consistent_advective_tendency(i, j, k, grid, R, args...)
+    write_tendency!(Gc, i, j, k, nonadvective_scalar_tendency(i, j, k, grid, args...), accumulate)
 end
 
 # `AtmosphereModels.scalar_advective_tendency` with the mass flux `R` added to the one the
@@ -1586,7 +1588,7 @@ function assemble_stage_forcing!(::TwoRegisterStorage, ts, model, Δt, ::Val{nam
     # Nothing to do in stage 1, nor in any stage of Wicker–Skamarock RK3
     all(is_known_zero, weights) && return nothing
 
-    launch!(architecture(grid), grid, stage_assembly_parameters(model, G), _assemble_increment_forcing!,
+    launch!(architecture(grid), grid, stage_assembly_parameters(model, G, name), _assemble_increment_forcing!,
             G, grid, split, terms, weights)
 
     return nothing
@@ -1632,7 +1634,7 @@ function assemble_stage_forcing!(::Val{i}, ts, model, Δt, ::Val{name}, split) w
     Uⁿ = ts.Uⁿ[name]
     source = stage_increment_source(model, name)
     F = accumulator_fields(ts, name, ks, :forcing)
-    parameters = stage_assembly_parameters(model, G)
+    parameters = stage_assembly_parameters(model, G, name)
     residual = stage_residual(ts.residual, model, name)
 
     if i == 1
@@ -1709,7 +1711,7 @@ function store_stage_increment!(::Val{name}, ::Val{i}, ts, model, Δt) where {na
     ks = later_stages(Val(max(i, 2)), s)
     u = prognostic_fields(model)[name]
     Uⁿ = ts.Uⁿ[name]
-    parameters = stage_assembly_parameters(model, u)
+    parameters = stage_assembly_parameters(model, u, name)
     residual = stage_residual(ts.residual, model, name)
 
     if i == 1
@@ -1736,8 +1738,11 @@ end
 function store_outer_step_state!(ts::MultirateInfinitesimalStep, model)
     grid = model.grid
     arch = architecture(grid)
-    map(ts.Uⁿ, prognostic_fields(model)) do uⁿ, u
-        launch!(arch, grid, stage_assembly_parameters(model, u), _store_outer_step_state!, uⁿ, u)
+    prognostic = prognostic_fields(model)
+    foreach_name(keys(ts.Uⁿ)) do name_val
+        name = unval(name_val)
+        u = prognostic[name]
+        launch!(arch, grid, stage_assembly_parameters(model, u, name), _store_outer_step_state!, ts.Uⁿ[name], u)
     end
     return nothing
 end

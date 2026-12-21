@@ -566,15 +566,19 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 
 # Build the moisture, microphysical and tracer tendencies into `Gⁿ` with `kernel`, then add the
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
+# With `overwrite_empty = Val(true)`, additive post-loop kernels overwrite scalars that have no
+# pre-loop source; by default (`Val(false)`) additive kernels strictly accumulate onto `Gⁿ`.
 # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
 # so passing density-weighted ρ₀q would double-count ρ₀.
-function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel::F) where F
+function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel::F;
+                                    overwrite_empty = Val(false)) where F
     moist_name = moisture_prognostic_name(model.microphysics)
     scalars = specific_scalar_fields(model)
     # Place moisture last (tracer id Val(2)) so it sits adjacent to trailing non-sedimenting tracers (e.g. TKE).
     all_names = (map(Val, keys(scalars))..., Val(moist_name))
     all_fields = (values(scalars)..., specific_prognostic_moisture(model))
-    launch_scalar_tendencies!(all_names, all_fields, Val(3), kernel, model, model_fields, advecting_velocities)
+    launch_scalar_tendencies!(all_names, all_fields, Val(3), kernel, overwrite_empty,
+                              model, model_fields, advecting_velocities)
 
     #####
     ##### Fused microphysics tendencies (no-op by default; schemes opt in)
@@ -650,9 +654,11 @@ function is_purely_advective_scalar(kernel, model, ::Val{name}, field) where nam
     return has_zero_explicit_scalar_diffusion(model.closure, field)
 end
 
-function can_pair_scalar_tendencies(kernel, model, val_name_1::Val{name_1}, field_1, val_name_2::Val{name_2}, field_2) where {name_1, name_2}
+function can_pair_scalar_tendencies(kernel, overwrite_empty, model, val_name_1::Val{name_1}, field_1,
+                                    val_name_2::Val{name_2}, field_2) where {name_1, name_2}
     is_purely_advective_scalar(kernel, model, val_name_1, field_1) || return false
     is_purely_advective_scalar(kernel, model, val_name_2, field_2) || return false
+    scalar_accumulate(overwrite_empty, model, val_name_1) === scalar_accumulate(overwrite_empty, model, val_name_2) || return false
     advection_1 = model.advection[name_1]
     advection_2 = model.advection[name_2]
     advection_1 isa AbstractUpwindBiasedAdvectionScheme || return false
@@ -662,6 +668,10 @@ function can_pair_scalar_tendencies(kernel, model, val_name_1::Val{name_1}, fiel
     velocity_2 = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_2)
     return velocity_1 === velocity_2
 end
+
+@inline effective_advective_kernel(::typeof(compute_scalar_tendency!), ::Val) = compute_scalar_tendency!
+@inline effective_advective_kernel(::typeof(add_scalar_tendency!), ::Val{true}) = add_scalar_tendency!
+@inline effective_advective_kernel(::typeof(add_scalar_tendency!), ::Val{false}) = compute_scalar_tendency!
 
 @noinline function launch_advective_scalar_tendency!(kernel, grid, Gc, advection, ρ, velocity, field)
     arch = grid.architecture
@@ -680,37 +690,42 @@ end
     return nothing
 end
 
-@noinline function _launch_full_scalar_tendency!(val_name::Val{name}, id, field, kernel, model,
+@noinline function _launch_full_scalar_tendency!(val_name::Val{name}, id, field, kernel, accumulate, model,
                                                  model_fields, advecting_velocities) where name
     grid = model.grid
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
     scalar_args = (field, id, val_name, model.forcing[name], model.advection[name], common_args...)
-    launch_scalar_tendency!(kernel, grid.architecture, grid, val_name, getproperty(model.timestepper.Gⁿ, name), scalar_args)
+    launch_scalar_tendency!(kernel, grid.architecture, grid, val_name,
+                            getproperty(model.timestepper.Gⁿ, name), scalar_args, accumulate)
     return nothing
 end
 
 @noinline function launch_full_scalar_tendency!(@nospecialize(val_name), @nospecialize(id), @nospecialize(field),
-                                                @nospecialize(kernel), @nospecialize(model),
+                                                @nospecialize(kernel), @nospecialize(accumulate), @nospecialize(model),
                                                 @nospecialize(model_fields), @nospecialize(advecting_velocities))
-    return _launch_full_scalar_tendency!(val_name, id, field, kernel, model, model_fields, advecting_velocities)
+    return _launch_full_scalar_tendency!(val_name, id, field, kernel, accumulate, model, model_fields, advecting_velocities)
 end
 
-@noinline function launch_single_scalar_tendency!(val_name::Val{name}, id, field, kernel, model,
+@noinline function launch_single_scalar_tendency!(val_name::Val{name}, id, field, kernel, overwrite_empty, model,
                                                   @nospecialize(model_fields), advecting_velocities) where name
+    accumulate = scalar_accumulate(overwrite_empty, model, val_name)
     if is_purely_advective_scalar(kernel, model, val_name, field)
         velocity = sum_of_velocities(advecting_velocities, microphysical_velocities(model.microphysics, model.microphysical_fields, val_name))
-        launch_advective_scalar_tendency!(kernel, model.grid, getproperty(model.timestepper.Gⁿ, name),
+        effective_kernel = effective_advective_kernel(kernel, accumulate)
+        launch_advective_scalar_tendency!(effective_kernel, model.grid, getproperty(model.timestepper.Gⁿ, name),
                                           model.advection[name], total_density(model.dynamics), velocity, field)
     else
-        launch_full_scalar_tendency!(val_name, id, field, kernel, model, model_fields, advecting_velocities)
+        launch_full_scalar_tendency!(val_name, id, field, kernel, accumulate, model, model_fields, advecting_velocities)
     end
     return nothing
 end
 
-@noinline function launch_paired_scalar_tendency!(kernel, model, val_name_1::Val{name_1}, field_1,
+@noinline function launch_paired_scalar_tendency!(kernel, overwrite_empty, model, val_name_1::Val{name_1}, field_1,
                                                   val_name_2::Val{name_2}, field_2, advecting_velocities) where {name_1, name_2}
+    accumulate = scalar_accumulate(overwrite_empty, model, val_name_1)
+    effective_kernel = effective_advective_kernel(kernel, accumulate)
     velocity = sum_of_velocities(advecting_velocities, microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_1))
-    launch_paired_advective_scalar_tendency!(kernel, model.grid,
+    launch_paired_advective_scalar_tendency!(effective_kernel, model.grid,
                                              getproperty(model.timestepper.Gⁿ, name_1),
                                              getproperty(model.timestepper.Gⁿ, name_2),
                                              model.advection[name_1], model.advection[name_2],
@@ -722,25 +737,25 @@ end
 
 # The trailing element is always the prognostic moisture field, whose tracer id is Val(2).
 @noinline function launch_scalar_tendencies!(names::Tuple{Any}, fields::Tuple{Any}, ::Val,
-                                             kernel, model, @nospecialize(model_fields), advecting_velocities)
+                                             kernel, overwrite_empty, model, @nospecialize(model_fields), advecting_velocities)
     launch_single_scalar_tendency!(first(names), Val(2), first(fields),
-                                   kernel, model, model_fields, advecting_velocities)
+                                   kernel, overwrite_empty, model, model_fields, advecting_velocities)
     return nothing
 end
 
 @noinline function launch_scalar_tendencies!(names::Tuple, fields::Tuple, ::Val{id},
-                                             kernel, model, @nospecialize(model_fields), advecting_velocities) where id
+                                             kernel, overwrite_empty, model, @nospecialize(model_fields), advecting_velocities) where id
     name_1, name_2 = names[1], names[2]
     field_1, field_2 = fields[1], fields[2]
-    if can_pair_scalar_tendencies(kernel, model, name_1, field_1, name_2, field_2)
-        launch_paired_scalar_tendency!(kernel, model, name_1, field_1, name_2, field_2, advecting_velocities)
+    if can_pair_scalar_tendencies(kernel, overwrite_empty, model, name_1, field_1, name_2, field_2)
+        launch_paired_scalar_tendency!(kernel, overwrite_empty, model, name_1, field_1, name_2, field_2, advecting_velocities)
         return launch_scalar_tendencies!(Base.tail(Base.tail(names)), Base.tail(Base.tail(fields)), Val(id + 2),
-                                         kernel, model, model_fields, advecting_velocities)
+                                         kernel, overwrite_empty, model, model_fields, advecting_velocities)
     else
         launch_single_scalar_tendency!(name_1, Val(id), field_1,
-                                       kernel, model, model_fields, advecting_velocities)
+                                       kernel, overwrite_empty, model, model_fields, advecting_velocities)
         return launch_scalar_tendencies!(Base.tail(names), Base.tail(fields), Val(id + 1),
-                                         kernel, model, model_fields, advecting_velocities)
+                                         kernel, overwrite_empty, model, model_fields, advecting_velocities)
     end
 end
 
@@ -755,12 +770,47 @@ function specific_scalar_fields(model)
     return merge(microphysical_scalars, model.tracers)
 end
 
-# Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
-# `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
-@noinline launch_scalar_tendency!(kernel::F, arch, grid, name, Gc, args) where F = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+@inline write_tendency!(G, i, j, k, value, ::Val{false}) = (@inbounds G[i, j, k] = value; nothing)
+@inline write_tendency!(G, i, j, k, value, ::Val{true})  = (@inbounds G[i, j, k] += value; nothing)
 
-# Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
-# `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the
+@inline has_flux_bc(::Nothing) = false
+
+@inline function has_flux_bc(bcs::FieldBoundaryConditions)
+    return !(bcs.west isa NotFluxBC && bcs.east isa NotFluxBC &&
+             bcs.south isa NotFluxBC && bcs.north isa NotFluxBC &&
+             bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC)
+end
+
+# Scalar names written by `compute_closure_tendencies!`; closures extending this must honor `overwrite`.
+@inline closure_tendency_names(closure) = ()
+@inline closure_tendency_count(closure, name) = Int(name ∈ closure_tendency_names(closure))
+@inline closure_tendency_count(::Tuple{}, name) = 0
+
+@inline function closure_tendency_count(closures::Tuple, name)
+    return closure_tendency_count(first(closures), name) + closure_tendency_count(Base.tail(closures), name)
+end
+
+@inline function preloop_scalar_sources(model, ::Val{name}) where name
+    flux = has_flux_bc(prognostic_fields(model)[name].boundary_conditions)
+    closures = closure_tendency_count(model.closure, name)
+    return (; has_source = flux || closures > 0, needs_zeroing = flux || closures > 1, closure_overwrites = !flux && closures == 1)
+end
+
+@inline scalar_accumulate(::Val{false}, model, name) = Val(true)
+@inline scalar_accumulate(::Val{true}, model, name) = Val(preloop_scalar_sources(model, name).has_source)
+
+# Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
+# `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`, and `accumulate` is
+# `Val(true)` to add to `Gc` or `Val(false)` to overwrite it.
+launch_scalar_tendency!(kernel, arch, grid, name, Gc, args, accumulate = Val(true)) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+
+function launch_scalar_tendency!(::typeof(add_scalar_tendency!), arch, grid, name, Gc, args, accumulate::Val{A} = Val(true)) where A
+    kernel = A ? add_scalar_tendency! : compute_scalar_tendency!
+    return launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+end
+
+# Adds or assigns the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective
+# part to `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the
 # non-advective part alone: whoever builds with the split evaluates its advective part later.
 struct SplitScalarTendencies{C}
     advective_tendencies :: C
@@ -768,26 +818,27 @@ end
 
 advective_tendency_storage(split::SplitScalarTendencies, ::Val{name}) where name = get(split.advective_tendencies, name, nothing)
 
-launch_scalar_tendency!(split::SplitScalarTendencies, arch, grid, name, Gc, args) =
-    launch_split_scalar_tendency!(advective_tendency_storage(split, name), arch, grid, Gc, args)
-
-launch_split_scalar_tendency!(C, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, add_split_scalar_tendency!, Gc, C, grid, args)
-
-launch_split_scalar_tendency!(::Nothing, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, add_nonadvective_scalar_tendency!, Gc, grid, args)
-
-@kernel function add_split_scalar_tendency!(Gc, C, grid, args)
-    i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        C[i, j, k] = scalar_advective_tendency(i, j, k, grid, args...)
-        Gc[i, j, k] += nonadvective_scalar_tendency(i, j, k, grid, args...)
-    end
+function launch_scalar_tendency!(split::SplitScalarTendencies, arch, grid, name, Gc, args, accumulate = Val(true))
+    return launch_split_scalar_tendency!(advective_tendency_storage(split, name), arch, grid, Gc, args, accumulate)
 end
 
-@kernel function add_nonadvective_scalar_tendency!(Gc, grid, args)
+function launch_split_scalar_tendency!(C, arch, grid, Gc, args, accumulate = Val(true))
+    return launch!(arch, grid, :xyz, compute_split_scalar_tendency!, Gc, C, grid, args, accumulate)
+end
+
+function launch_split_scalar_tendency!(::Nothing, arch, grid, Gc, args, accumulate = Val(true))
+    return launch!(arch, grid, :xyz, compute_nonadvective_scalar_tendency!, Gc, grid, args, accumulate)
+end
+
+@kernel function compute_split_scalar_tendency!(Gc, C, grid, args, accumulate)
     i, j, k = @index(Global, NTuple)
-    @inbounds Gc[i, j, k] += nonadvective_scalar_tendency(i, j, k, grid, args...)
+    @inbounds C[i, j, k] = scalar_advective_tendency(i, j, k, grid, args...)
+    write_tendency!(Gc, i, j, k, nonadvective_scalar_tendency(i, j, k, grid, args...), accumulate)
+end
+
+@kernel function compute_nonadvective_scalar_tendency!(Gc, grid, args, accumulate)
+    i, j, k = @index(Global, NTuple)
+    write_tendency!(Gc, i, j, k, nonadvective_scalar_tendency(i, j, k, grid, args...), accumulate)
 end
 
 # Note: compute_static_energy_tendency! and compute_potential_temperature_tendency!
@@ -869,19 +920,21 @@ such as the shear and buoyancy production of turbulent kinetic energy — to the
 `Gⁿ`. The time steppers call this at the start of every stage, after `compute_flux_bc_tendencies!`.
 A no-op for closures that carry no prognostic.
 """
-compute_closure_tendencies!(model) =
-    compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model)
+function compute_closure_tendencies!(model; overwrite = Val(false))
+    return compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model, overwrite)
+end
 
+compute_closure_tendencies!(Gⁿ, closure_fields, closure, model, overwrite) = compute_closure_tendencies!(Gⁿ, closure_fields, closure, model)
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model) = nothing
 
-compute_closure_tendencies!(Gⁿ, ::Tuple{}, ::Tuple{}, model) = nothing
+compute_closure_tendencies!(Gⁿ, ::Tuple{}, ::Tuple{}, model, overwrite = Val(false)) = nothing
 
-function compute_closure_tendencies!(Gⁿ, closure_fields::Tuple{F, Vararg},
-                                     closures::Tuple{C, Vararg}, model) where {F, C}
-    compute_closure_tendencies!(Gⁿ, first(closure_fields), first(closures), model)
-    compute_closure_tendencies!(Gⁿ, Base.tail(closure_fields), Base.tail(closures), model)
+function compute_closure_tendencies!(Gⁿ, closure_fields::Tuple{F, Vararg}, closures::Tuple{C, Vararg}, model, overwrite = Val(false)) where {F, C}
+    compute_closure_tendencies!(Gⁿ, first(closure_fields), first(closures), model, overwrite)
+    compute_closure_tendencies!(Gⁿ, Base.tail(closure_fields), Base.tail(closures), model, overwrite)
     return nothing
 end
 
-compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model) =
+function compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model, overwrite = Val(false))
     throw(ArgumentError("The numbers of closures and closure fields must match."))
+end

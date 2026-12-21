@@ -58,7 +58,7 @@ using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, 
 using Breeze.AtmosphereModels: AtmosphereModelBuoyancy, density_potential_temperature,
                                fill_bounded_halo_regions!, grid_moisture_fractions,
                                dynamics_pressure, standard_pressure, total_density, thermodynamic_state_density,
-                               precipitating_mass_fraction
+                               precipitating_mass_fraction, write_tendency!
 using Breeze.AtmosphereModels.Diagnostics: microphysics_phase_equilibrium
 using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant,
                              saturation_specific_humidity, equilibrated_surface,

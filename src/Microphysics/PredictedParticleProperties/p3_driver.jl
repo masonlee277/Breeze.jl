@@ -863,22 +863,21 @@ end
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, DiagnosticVaporExcess}) where FT = (;)
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, PrognosticVaporExcess}) where FT = (; G.ρδqᵛ⁺ˡ)
 
-# Replace individual scalar ice tables with `nothing` when packed tables are present.
+# Strip scalar Table-1/Table-2 data pointers when the contiguous packed slab is present,
+# preserving axis ranges and spacings for `ice.packed` tuple views.
 function p3_kernel_microphysics(p3::P3)
     ice = p3.ice
-    isnothing(ice.packed) && return p3
+    isnothing(ice.packed_slab) && return p3
     slim_ice = IceParticles(
         ice.minimum_rime_density,
         ice.maximum_rime_density,
         ice.maximum_shape_parameter,
-        IceFallSpeed(ice.fall_speed.reference_air_density, nothing, nothing),
-        IceDeposition(),
-        IceBulk(ice.bulk.maximum_mean_diameter, ice.bulk.minimum_mean_diameter,
-                nothing, nothing, nothing, nothing, nothing, nothing, nothing),
-        IceCollection(),
-        IceLambdaLimiter(),
-        IceRainCollection(),
-        ice.packed)
+        ice.reference_air_density,
+        ice.maximum_mean_diameter,
+        ice.minimum_mean_diameter,
+        strip_table_pack_data(ice.table_1),
+        strip_table_pack_data(ice.table_2),
+        ice.packed_slab)
     return PredictedParticlePropertiesMicrophysics(
         p3.minimum_mass_mixing_ratio, p3.minimum_number_mixing_ratio,
         slim_ice, p3.rain, p3.cloud, p3.process_rates,

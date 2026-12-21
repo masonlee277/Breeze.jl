@@ -373,20 +373,21 @@ end
 ##### IceParticles: the container combining all ice particle property concepts
 #####
 
-struct IceParticles{FT, FS, DP, BP, CL, LL, IR, PK}
+struct IceParticles{FT, T1, T2, PK}
     # Top-level parameters
     minimum_rime_density :: FT
     maximum_rime_density :: FT
     maximum_shape_parameter :: FT
-    # Concept containers. Each one owns the lookup arrays for its block of Lookup
-    # Table 1, so `on_architecture` transfers every table to the device exactly once.
-    fall_speed :: FS
-    deposition :: DP
-    bulk :: BP
-    collection :: CL
-    lambda_limiter :: LL
-    ice_rain :: IR
-    packed :: PK
+    # Scalar parameters owned by `fall_speed` and `bulk` views
+    reference_air_density :: FT
+    maximum_mean_diameter :: FT
+    minimum_mean_diameter :: FT
+    # Packed Table-1 (4D × 21) and Table-2 (5D × 2) integrals sharing axes, or `nothing`
+    # until materialized by `read_lookup_tables`.
+    table_1 :: T1
+    table_2 :: T2
+    # Contiguous 1D backing slab for co-indexed tuple lookups (`ice.packed`), or `nothing`.
+    packed_slab :: PK
 end
 
 """
@@ -427,16 +428,17 @@ function IceParticles(FT::DataType = Oceananigans.defaults.FloatType;
                       minimum_rime_density = 50,
                       maximum_rime_density = 900,
                       maximum_shape_parameter = 20)
+    fall_speed = IceFallSpeed(FT; thermodynamic_constants)
+    bulk = IceBulk(FT)
     return IceParticles(
         FT(minimum_rime_density),
         FT(maximum_rime_density),
         FT(maximum_shape_parameter),
-        IceFallSpeed(FT; thermodynamic_constants),
-        IceDeposition(FT),
-        IceBulk(FT),
-        IceCollection(),
-        IceLambdaLimiter(),
-        IceRainCollection(),
+        fall_speed.reference_air_density,
+        bulk.maximum_mean_diameter,
+        bulk.minimum_mean_diameter,
+        nothing,
+        nothing,
         nothing)
 end
 

@@ -66,18 +66,22 @@ function read_lookup_tables(directory::AbstractString;
     table1_file = joinpath(directory, "p3_lookupTable_1.dat-v6.9-2momI")
     isfile(table1_file) || error("2momI table not found: $table1_file")
 
-    # Parse Table 1 (ice integrals + embedded rain-ice collection)
-    table1_fields, table2_fields = parse_lookup_table_file(table1_file, FT)
+    # Parse Table 1 (ice integrals) and Table 2 (embedded rain-ice collection) into packed arrays
+    table1_data, table2_data = parse_lookup_table_file(table1_file, FT)
+    table_1 = make_table_pack(table1_data, ice_integrals_axes(FT), arch)
+    table_2 = make_table_pack(table2_data, rain_ice_collection_axes(FT), arch)
+    packed_slab = on_architecture(arch, build_packed_ice_slab(table1_data, table2_data))
 
-    # Build TabulatedFunction objects
-    ice_tables_4d = build_table_1_functions(table1_fields, FT, arch)
-    rain_ice_tables = build_table_2_functions(table2_fields, FT, arch)
-    packed_tables = on_architecture(arch, build_packed_ice_tables(table1_fields, table2_fields, FT))
-
-    # Build Ice with tabulated fields
-    ice = build_ice_properties_from_tables(ice_tables_4d, rain_ice_tables, FT;
-                                           thermodynamic_constants,
-                                           packed = packed_tables)
+    ice_base = IceParticles(FT; thermodynamic_constants)
+    ice = IceParticles(ice_base.minimum_rime_density,
+                       ice_base.maximum_rime_density,
+                       ice_base.maximum_shape_parameter,
+                       ice_base.reference_air_density,
+                       ice_base.maximum_mean_diameter,
+                       ice_base.minimum_mean_diameter,
+                       table_1,
+                       table_2,
+                       packed_slab)
 
     # Resolved before the rain tabulation below, which needs its floors.
     cloud = isnothing(cloud) ? CloudDroplets(FT) : cloud
@@ -110,147 +114,61 @@ function read_lookup_tables(directory::AbstractString;
 end
 
 #####
-##### Build Table 1 (4D) TabulatedFunction objects
+##### Packed co-indexed ice lookup slab
 #####
 
-function build_table_1_functions(table1_fields::Dict, FT::Type, arch)
-    ranges = ice_integrals_axes(FT)
+function build_packed_ice_slab(table1_data::Array{FT, 5}, table2_data::Array{FT, 6}) where FT
+    t1 = reshape(table1_data, size(table1_data, 1), :)
+    t2 = reshape(table2_data, size(table2_data, 1), :)
+    n4 = size(t1, 2)
+    n5 = size(t2, 2)
+    slab = Vector{FT}(undef, PACKED_SLAB_LENGTH)
 
-    result = Dict{Symbol, RimeDensityIndexedTable4D}()
-    for (name, data) in table1_fields
-        table = make_lookup_table(data, ranges, arch)
-        result[name] = RimeDensityIndexedTable4D(table)
+    c = TABLE_1_COLUMN
+    c2 = TABLE_2_COLUMN
+    for p in 1:n4
+        k = p - 1
+
+        # diagnostic: (small_q, large_q, mean_density, 0)
+        b = PACKED_OFFSET_DIAGNOSTIC + 4 * k
+        @inbounds slab[b + 1] = t1[c.small_q, p]
+        @inbounds slab[b + 2] = t1[c.large_q, p]
+        @inbounds slab[b + 3] = t1[c.mean_density, p]
+        @inbounds slab[b + 4] = zero(FT)
+
+        # melting: (small_c, small_re, large_c, large_re)
+        b = PACKED_OFFSET_MELTING + 4 * k
+        @inbounds slab[b + 1] = t1[c.small_ice_ventilation_constant, p]
+        @inbounds slab[b + 2] = t1[c.small_ice_ventilation_reynolds, p]
+        @inbounds slab[b + 3] = t1[c.large_ice_ventilation_constant, p]
+        @inbounds slab[b + 4] = t1[c.large_ice_ventilation_reynolds, p]
+
+        # process: (aggregation, cloud_collection, mass_weighted, shedding)
+        b = PACKED_OFFSET_PROCESS + 4 * k
+        @inbounds slab[b + 1] = t1[c.aggregation, p]
+        @inbounds slab[b + 2] = t1[c.cloud_collection, p]
+        @inbounds slab[b + 3] = t1[c.mass_weighted, p]
+        @inbounds slab[b + 4] = t1[c.shedding, p]
+
+        # ventilation: (ventilation, enhanced_ventilation)
+        b = PACKED_OFFSET_VENTILATION + 2 * k
+        @inbounds slab[b + 1] = t1[c.ventilation, p]
+        @inbounds slab[b + 2] = t1[c.enhanced_ventilation, p]
+
+        # fall_speed: (mass_weighted, number_weighted)
+        b = PACKED_OFFSET_FALL_SPEED + 2 * k
+        @inbounds slab[b + 1] = t1[c.mass_weighted, p]
+        @inbounds slab[b + 2] = t1[c.number_weighted, p]
     end
-    return result
-end
 
-#####
-##### Build Table 2 (5D) TabulatedFunction objects
-#####
-
-function build_table_2_functions(table2_fields::Dict, FT::Type, arch)
-    ranges = rain_ice_collection_axes(FT)
-
-    result = Dict{Symbol, RimeDensityIndexedTable5D}()
-    for (name, data) in table2_fields
-        table = make_lookup_table(data, ranges, arch)
-        result[name] = RimeDensityIndexedTable5D(table)
+    for p in 1:n5
+        # rain_ice: (rain_mass, rain_number)
+        b = PACKED_OFFSET_RAIN_ICE + 2 * (p - 1)
+        @inbounds slab[b + 1] = t2[c2.rain_mass, p]
+        @inbounds slab[b + 2] = t2[c2.rain_number, p]
     end
-    return result
-end
 
-function pack_table_arrays(arrays::Tuple, ranges, arch, wrap)
-    M = length(arrays)
-    first_array = first(arrays)
-    FT = eltype(first_array)
-    N = ndims(first_array)
-    dims = size(first_array)
-    packed = Array{NTuple{M, FT}, N}(undef, dims)
-    for I in CartesianIndices(dims)
-        @inbounds packed[I] = ntuple(m -> arrays[m][I], Val(M))
-    end
-    return wrap(make_lookup_table(packed, ranges, arch))
-end
-
-function build_packed_ice_tables(table1_fields::Dict, table2_fields::Dict, FT::Type)
-    ranges4 = ice_integrals_axes(FT)
-    ranges5 = rain_ice_collection_axes(FT)
-    pad = zeros(FT, size(table1_fields[:small_q]))
-
-    diagnostic = pack_table_arrays(
-        (table1_fields[:small_q], table1_fields[:large_q], table1_fields[:mean_density], pad),
-        ranges4, CPU(), RimeDensityIndexedTable4D)
-    ventilation = pack_table_arrays(
-        (table1_fields[:ventilation], table1_fields[:enhanced_ventilation]),
-        ranges4, CPU(), RimeDensityIndexedTable4D)
-    melting = pack_table_arrays(
-        (table1_fields[:small_ice_ventilation_constant],
-         table1_fields[:small_ice_ventilation_reynolds],
-         table1_fields[:large_ice_ventilation_constant],
-         table1_fields[:large_ice_ventilation_reynolds]),
-        ranges4, CPU(), RimeDensityIndexedTable4D)
-    process = pack_table_arrays(
-        (table1_fields[:aggregation],
-         table1_fields[:cloud_collection],
-         table1_fields[:mass_weighted],
-         table1_fields[:shedding]),
-        ranges4, CPU(), RimeDensityIndexedTable4D)
-    fall_speed = pack_table_arrays(
-        (table1_fields[:mass_weighted], table1_fields[:number_weighted]),
-        ranges4, CPU(), RimeDensityIndexedTable4D)
-    rain_ice = pack_table_arrays(
-        (table2_fields[:rain_mass], table2_fields[:rain_number]),
-        ranges5, CPU(), RimeDensityIndexedTable5D)
-
-    return P3PackedIceTables(diagnostic, ventilation, melting, process, fall_speed, rain_ice)
-end
-
-#####
-##### Build Ice from the tabulated ice integrals
-#####
-
-function build_ice_properties_from_tables(ice_4d, rain_ice, FT;
-                                          thermodynamic_constants = ThermodynamicConstants(FT),
-                                          packed = nothing)
-    # Start from default Ice for physical constants
-    ice_base = IceParticles(FT; thermodynamic_constants)
-
-    # Build sub-structs with tabulated fields replacing integral placeholders
-    fall_speed = IceFallSpeed(
-        ice_base.fall_speed.reference_air_density,
-        ice_4d[:number_weighted],
-        ice_4d[:mass_weighted],
-    )
-
-    deposition = IceDeposition(
-        ice_4d[:ventilation],
-        ice_4d[:enhanced_ventilation],
-        ice_4d[:small_ice_ventilation_constant],
-        ice_4d[:small_ice_ventilation_reynolds],
-        ice_4d[:large_ice_ventilation_constant],
-        ice_4d[:large_ice_ventilation_reynolds]
-    )
-
-    bulk = IceBulk(
-        ice_base.bulk.maximum_mean_diameter,
-        ice_base.bulk.minimum_mean_diameter,
-        ice_4d[:effective_radius],
-        ice_4d[:mean_diameter],
-        ice_4d[:mean_density],
-        ice_4d[:reflectivity],
-        ice_4d[:slope_parameter],
-        ice_4d[:shape_parameter],
-        ice_4d[:shedding]
-    )
-
-    collection = IceCollection(
-        ice_4d[:aggregation],
-        ice_4d[:cloud_collection],
-        ice_4d[:cloud_aerosol_collection],
-        ice_4d[:ice_aerosol_collection]
-    )
-
-    lambda_limiter = IceLambdaLimiter(
-        ice_4d[:small_q],
-        ice_4d[:large_q]
-    )
-
-    ice_rain_coll = IceRainCollection(
-        rain_ice[:rain_mass],
-        rain_ice[:rain_number],
-    )
-
-    return IceParticles(
-        ice_base.minimum_rime_density,
-        ice_base.maximum_rime_density,
-        ice_base.maximum_shape_parameter,
-        fall_speed,
-        deposition,
-        bulk,
-        collection,
-        lambda_limiter,
-        ice_rain_coll,
-        packed)
+    return slab
 end
 
 #####
@@ -318,195 +236,16 @@ function tabulate_rain_from_quadrature(rain::RainDrops, arch=CPU(),
 end
 
 #####
-##### Contiguous GPU backing slab for P3 ice lookup tables
+##### Contiguous GPU backing slab for P3 ice lookup tables (L2 persistence)
 #####
 
-@inline p3_table_array(table::Union{RimeDensityIndexedTable4D, RimeDensityIndexedTable5D}) = table.table.table
-@inline p3_table_array(::Any) = nothing
-
-@inline function p3_scalar_ice_table_arrays(ice::IceParticles)
-    fall_speed = ice.fall_speed
-    deposition = ice.deposition
-    bulk = ice.bulk
-    collection = ice.collection
-    lambda_limiter = ice.lambda_limiter
-    ice_rain = ice.ice_rain
-    return (
-        p3_table_array(fall_speed.number_weighted),
-        p3_table_array(fall_speed.mass_weighted),
-        p3_table_array(deposition.ventilation),
-        p3_table_array(deposition.enhanced_ventilation),
-        p3_table_array(deposition.small_ice_ventilation_constant),
-        p3_table_array(deposition.small_ice_ventilation_reynolds),
-        p3_table_array(deposition.large_ice_ventilation_constant),
-        p3_table_array(deposition.large_ice_ventilation_reynolds),
-        p3_table_array(bulk.effective_radius),
-        p3_table_array(bulk.mean_diameter),
-        p3_table_array(bulk.mean_density),
-        p3_table_array(bulk.reflectivity),
-        p3_table_array(bulk.slope),
-        p3_table_array(bulk.shape),
-        p3_table_array(bulk.shedding),
-        p3_table_array(collection.aggregation),
-        p3_table_array(collection.cloud_collection),
-        p3_table_array(collection.cloud_aerosol_collection),
-        p3_table_array(collection.ice_aerosol_collection),
-        p3_table_array(lambda_limiter.small_q),
-        p3_table_array(lambda_limiter.large_q),
-        p3_table_array(ice_rain.mass),
-        p3_table_array(ice_rain.number),
-    )
-end
-
 @inline function p3_ice_table_arrays(ice::IceParticles)
-    packed = ice.packed
-    if !isnothing(packed)
-        return (
-            p3_table_array(packed.diagnostic),
-            p3_table_array(packed.melting),
-            p3_table_array(packed.process),
-            p3_table_array(packed.ventilation),
-            p3_table_array(packed.fall_speed),
-            p3_table_array(packed.rain_ice),
-        )
+    slab = getfield(ice, :packed_slab)
+    !isnothing(slab) && return (slab,)
+    t1 = getfield(ice, :table_1)
+    t2 = getfield(ice, :table_2)
+    if !isnothing(t1) && !isnothing(t2) && !isnothing(t1.data) && !isnothing(t2.data)
+        return (t1.data, t2.data)
     end
-    return p3_scalar_ice_table_arrays(ice)
-end
-
-function slice_packed_ice_table(device_slab, offset::Int, wrapper::Union{RimeDensityIndexedTable4D, RimeDensityIndexedTable5D})
-    tabulated = wrapper.table
-    T = eltype(tabulated.table)
-    FT = eltype(device_slab)
-    stride = div(sizeof(T), sizeof(FT))
-    count = length(tabulated.table) * stride
-    sliced = reshape(reinterpret(T, view(device_slab, offset + 1 : offset + count)), size(tabulated.table))
-    updated = TabulatedFunction{ndims(sliced), typeof(tabulated.func), typeof(sliced), typeof(tabulated.range), typeof(tabulated.inverse_Δ)}(
-        tabulated.func, sliced, tabulated.range, tabulated.inverse_Δ)
-    rebuilt = wrapper isa RimeDensityIndexedTable4D ? RimeDensityIndexedTable4D(updated) : RimeDensityIndexedTable5D(updated)
-    return rebuilt, offset + count
-end
-
-function pack_packed_ice_tables_on_architecture(arch, packed::P3PackedIceTables)
-    wrappers = (packed.diagnostic, packed.melting, packed.process,
-                packed.ventilation, packed.fall_speed, packed.rain_ice)
-    arrays = map(p3_table_array, wrappers)
-    first_array = first(arrays)
-    first_array isa Array || return on_architecture(arch, packed)
-    T0 = eltype(first_array)
-    T0 <: Tuple || return on_architecture(arch, packed)
-    FT = eltype(T0)
-    all(a -> a isa Array && eltype(a) <: Tuple && eltype(eltype(a)) === FT, arrays) ||
-        return on_architecture(arch, packed)
-
-    total_scalars = sum(a -> length(a) * div(sizeof(eltype(a)), sizeof(FT)), arrays)
-    host_slab = Vector{FT}(undef, total_scalars)
-    offset = 0
-    for array in arrays
-        flat = reinterpret(FT, vec(array))
-        count = length(flat)
-        copyto!(host_slab, offset + 1, flat, 1, count)
-        offset += count
-    end
-
-    device_slab = on_architecture(arch, host_slab)
-    probe_stride = div(sizeof(T0), sizeof(FT))
-    probe = reinterpret(T0, view(device_slab, 1:probe_stride))
-    probe isa Base.ReinterpretArray && return on_architecture(arch, packed)
-
-    offset = 0
-    diagnostic, offset = slice_packed_ice_table(device_slab, offset, packed.diagnostic)
-    melting, offset = slice_packed_ice_table(device_slab, offset, packed.melting)
-    process, offset = slice_packed_ice_table(device_slab, offset, packed.process)
-    ventilation, offset = slice_packed_ice_table(device_slab, offset, packed.ventilation)
-    fall_speed, offset = slice_packed_ice_table(device_slab, offset, packed.fall_speed)
-    rain_ice, offset = slice_packed_ice_table(device_slab, offset, packed.rain_ice)
-
-    return P3PackedIceTables(diagnostic, ventilation, melting, process, fall_speed, rain_ice)
-end
-
-pack_packed_ice_tables_on_architecture(arch, ::Nothing) = nothing
-
-function slice_ice_table(device_slab, offset::Int, wrapper::Union{RimeDensityIndexedTable4D, RimeDensityIndexedTable5D})
-    tabulated = wrapper.table
-    count = length(tabulated.table)
-    sliced = reshape(view(device_slab, offset + 1 : offset + count), size(tabulated.table))
-    updated = TabulatedFunction{ndims(sliced), typeof(tabulated.func), typeof(sliced), typeof(tabulated.range), typeof(tabulated.inverse_Δ)}(
-        tabulated.func, sliced, tabulated.range, tabulated.inverse_Δ)
-    rebuilt = wrapper isa RimeDensityIndexedTable4D ? RimeDensityIndexedTable4D(updated) : RimeDensityIndexedTable5D(updated)
-    return rebuilt, offset + count
-end
-
-function pack_ice_tables_on_architecture(arch, ice::IceParticles)
-    arrays = p3_scalar_ice_table_arrays(ice)
-    first_array = first(arrays)
-    first_array isa Array || return nothing
-    FT = eltype(first_array)
-    all(array -> array isa Array{FT}, arrays) || return nothing
-
-    total_length = sum(length, arrays)
-    host_slab = Vector{FT}(undef, total_length)
-    offset = 0
-    for array in arrays
-        count = length(array)
-        copyto!(host_slab, offset + 1, array, 1, count)
-        offset += count
-    end
-
-    device_slab = on_architecture(arch, host_slab)
-    # Require contiguous slices to stay native device arrays (e.g. CuArray) with zero wrapper overhead.
-    view(device_slab, 1:1) isa typeof(device_slab) || return nothing
-
-    offset = 0
-    number_weighted, offset = slice_ice_table(device_slab, offset, ice.fall_speed.number_weighted)
-    mass_weighted, offset = slice_ice_table(device_slab, offset, ice.fall_speed.mass_weighted)
-    fall_speed = IceFallSpeed(ice.fall_speed.reference_air_density, number_weighted, mass_weighted)
-
-    ventilation, offset = slice_ice_table(device_slab, offset, ice.deposition.ventilation)
-    enhanced_ventilation, offset = slice_ice_table(device_slab, offset, ice.deposition.enhanced_ventilation)
-    small_constant, offset = slice_ice_table(device_slab, offset, ice.deposition.small_ice_ventilation_constant)
-    small_reynolds, offset = slice_ice_table(device_slab, offset, ice.deposition.small_ice_ventilation_reynolds)
-    large_constant, offset = slice_ice_table(device_slab, offset, ice.deposition.large_ice_ventilation_constant)
-    large_reynolds, offset = slice_ice_table(device_slab, offset, ice.deposition.large_ice_ventilation_reynolds)
-    deposition = IceDeposition(ventilation, enhanced_ventilation,
-                               small_constant, small_reynolds,
-                               large_constant, large_reynolds)
-
-    effective_radius, offset = slice_ice_table(device_slab, offset, ice.bulk.effective_radius)
-    mean_diameter, offset = slice_ice_table(device_slab, offset, ice.bulk.mean_diameter)
-    mean_density, offset = slice_ice_table(device_slab, offset, ice.bulk.mean_density)
-    reflectivity, offset = slice_ice_table(device_slab, offset, ice.bulk.reflectivity)
-    slope, offset = slice_ice_table(device_slab, offset, ice.bulk.slope)
-    shape, offset = slice_ice_table(device_slab, offset, ice.bulk.shape)
-    shedding, offset = slice_ice_table(device_slab, offset, ice.bulk.shedding)
-    bulk = IceBulk(ice.bulk.maximum_mean_diameter, ice.bulk.minimum_mean_diameter,
-                   effective_radius, mean_diameter, mean_density,
-                   reflectivity, slope, shape, shedding)
-
-    aggregation, offset = slice_ice_table(device_slab, offset, ice.collection.aggregation)
-    cloud_collection, offset = slice_ice_table(device_slab, offset, ice.collection.cloud_collection)
-    cloud_aerosol, offset = slice_ice_table(device_slab, offset, ice.collection.cloud_aerosol_collection)
-    ice_aerosol, offset = slice_ice_table(device_slab, offset, ice.collection.ice_aerosol_collection)
-    collection = IceCollection(aggregation, cloud_collection, cloud_aerosol, ice_aerosol)
-
-    small_q, offset = slice_ice_table(device_slab, offset, ice.lambda_limiter.small_q)
-    large_q, offset = slice_ice_table(device_slab, offset, ice.lambda_limiter.large_q)
-    lambda_limiter = IceLambdaLimiter(small_q, large_q)
-
-    rain_mass, offset = slice_ice_table(device_slab, offset, ice.ice_rain.mass)
-    rain_number, offset = slice_ice_table(device_slab, offset, ice.ice_rain.number)
-    ice_rain = IceRainCollection(rain_mass, rain_number)
-
-    packed_tables = pack_packed_ice_tables_on_architecture(arch, ice.packed)
-
-    return IceParticles(
-        ice.minimum_rime_density,
-        ice.maximum_rime_density,
-        ice.maximum_shape_parameter,
-        fall_speed,
-        deposition,
-        bulk,
-        collection,
-        lambda_limiter,
-        ice_rain,
-        packed_tables)
+    return ()
 end

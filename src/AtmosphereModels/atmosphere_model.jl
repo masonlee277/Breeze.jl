@@ -359,7 +359,8 @@ function AtmosphereModel(grid;
     # agree on ordering, or forcings will read the wrong field. `auxiliary_model_fields`
     # is the single definition both sites go through.
     model_fields = merge(prognostic_model_fields, fields(formulation), velocities,
-                         auxiliary_model_fields(temperature, dynamics), microphysical_fields)
+                         auxiliary_model_fields(temperature, dynamics),
+                         microphysical_model_fields(microphysics, microphysical_fields))
     continuity_density_field = continuity_density(dynamics)
     mass_density = total_density(dynamics)
 
@@ -870,7 +871,8 @@ dynamics_thermodynamic_fields(dynamics) =
 function Oceananigans.fields(model::AtmosphereModel)
     formulation_fields = fields(model.formulation)
     auxiliary = auxiliary_model_fields(model.temperature, model.dynamics)
-    return merge(prognostic_fields(model), formulation_fields, model.velocities, auxiliary, model.microphysical_fields)
+    return merge(prognostic_fields(model), formulation_fields, model.velocities, auxiliary,
+                 microphysical_model_fields(model.microphysics, model.microphysical_fields))
 end
 
 function Oceananigans.prognostic_fields(model::AtmosphereModel)

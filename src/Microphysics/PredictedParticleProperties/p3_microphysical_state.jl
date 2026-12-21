@@ -302,8 +302,43 @@ function AM.materialize_microphysical_fields(p3::P3, grid, bcs)
     return merge(fields,
                  cloud_number_fields(p3.aerosol, grid),
                  aerosol_fields(p3.aerosol, grid),
-                 vapor_excess_fields(p3.process_rates, grid))
+                 vapor_excess_fields(p3.process_rates, grid),
+                 p3_ice_compaction_workspace(p3, grid))
 end
+
+const P3_WARP_SIZE = 32
+const P3_MAXIMUM_WARPS_X = 1024  # 10 bits: x_warp ∈ 0:1023
+const P3_MAXIMUM_COMPACT_Y = 2048 # 11 bits: j - 1 ∈ 0:2047
+const P3_MAXIMUM_COMPACT_Z = 2048 # 11 bits: k - 1 ∈ 0:2047
+
+function p3_supports_warp_compaction(grid)
+    arch = child_architecture(grid.architecture)
+    supports_warp_compaction(arch) || return false
+    isregional(grid) && return false
+    isnothing(get_active_cells_map(grid, Val(:xyz))) || return false
+    Utils.worksize(grid) == size(grid) || return false
+    Nx, Ny, Nz = size(grid)
+    warps_x = cld(Nx, P3_WARP_SIZE)
+    return Nx >= P3_WARP_SIZE &&
+           warps_x <= P3_MAXIMUM_WARPS_X &&
+           Ny <= P3_MAXIMUM_COMPACT_Y &&
+           Nz <= P3_MAXIMUM_COMPACT_Z &&
+           Int64(warps_x) * Int64(Ny) * Int64(Nz) <= typemax(Int32)
+end
+
+function p3_ice_compaction_workspace(p3::P3, grid)
+    if p3.process_rates isa ProcessRate{<:Any, DiagnosticVaporExcess} && p3_supports_warp_compaction(grid)
+        Nx, Ny, Nz = size(grid)
+        maximum_warps = cld(Nx, P3_WARP_SIZE) * Ny * Nz
+        ArrayType = array_type(child_architecture(grid.architecture))
+        ice_active_warps = ArrayType{Tuple{UInt32, UInt32}}(undef, maximum_warps)
+        ice_active_count = fill!(ArrayType{Int32}(undef, 1), Int32(0))
+        return (; ice_active_warps, ice_active_count)
+    end
+    return (;)
+end
+
+@inline AM.microphysical_model_fields(::P3, μ) = Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count)})
 
 # Type dispatch fixes the optional field set at compile time for GPU kernels.
 @inline cloud_number_fields(::Nothing, grid) = (;)

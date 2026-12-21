@@ -2977,4 +2977,177 @@ end
             end
         end
     end
+
+    @testset "P3 warp-chunk ice compaction [$FT]" for FT in test_float_types()
+        AM = Breeze.AtmosphereModels
+
+        # Bitpack roundtrip including maximum representable warp/y/z bounds
+        for (x_warp, j, k) in ((0, 1, 1), (1, 29, 17), (3, 128, 64), (1023, 2048, 2048))
+            @test PPP.unpack_warp_coord(PPP.pack_warp_coord(x_warp, j, k)) == (x_warp, j, k)
+        end
+
+        previous_float_type = Oceananigans.defaults.FloatType
+        try
+            Oceananigans.defaults.FloatType = FT
+            constants = ThermodynamicConstants(FT)
+
+            function monolithic_p3_tendencies(model, pre_G = nothing)
+                p3 = model.microphysics
+                μ = model.microphysical_fields
+                grid = model.grid
+                arch = grid.architecture
+                tendencies = PPP.p3_tendency_fields(model.timestepper.Gⁿ, p3)
+                for (name, f) in pairs(tendencies)
+                    if isnothing(pre_G)
+                        fill!(parent(f), zero(FT))
+                    else
+                        copyto!(parent(f), pre_G[name])
+                    end
+                end
+                PPP.compute_p3_surface_temperature!(μ.surface_temperature, model.temperature, grid)
+                Oceananigans.Utils.launch!(arch, grid, :xyz, PPP._p3_add_tendencies_kernel!,
+                                           tendencies, AM.StageStart(model, fields -> PPP.p3_tendency_fields(fields, p3)),
+                                           PPP.p3_process_rate_fields(p3, μ), model.formulation,
+                                           model.dynamics, grid, model.thermodynamic_constants, p3,
+                                           AM.total_density(model.dynamics), model.temperature,
+                                           (; w = model.velocities.w),
+                                           PPP.subgrid_supersaturation_fields(p3.condensation, model))
+                return NamedTuple{keys(tendencies)}(map(f -> Array(Oceananigans.interior(f)), values(tendencies)))
+            end
+
+            function check_exact_vs_monolithic(model, pre_G = nothing; allow_explicit_orphan_ulp = false)
+                p3 = model.microphysics
+                tendencies = PPP.p3_tendency_fields(model.timestepper.Gⁿ, p3)
+                ref = monolithic_p3_tendencies(model, pre_G)
+
+                for (name, f) in pairs(tendencies)
+                    if isnothing(pre_G)
+                        fill!(parent(f), zero(FT))
+                    else
+                        copyto!(parent(f), pre_G[name])
+                    end
+                end
+                AM.compute_microphysical_tendencies!(p3, model)
+
+                for name in keys(tendencies)
+                    actual = Array(Oceananigans.interior(tendencies[name]))
+                    if allow_explicit_orphan_ulp && (name === :ρnʳ || name === :ρnⁱ)
+                        # On clear-air cells with unknown stage Δt, `relax_zero_mass_number!` computes
+                        # `-ρn / τ` directly rather than `ρ * (-(ρn / ρ) / τ)`, differing by ≤ 1 ULP.
+                        @test isapprox(actual, ref[name]; rtol = 2eps(FT), atol = zero(FT))
+                    else
+                        @test actual == ref[name]
+                    end
+                end
+            end
+
+            function set_p3_slab!(model, z_cut; clear_air_band = false, partial_warp = true)
+                ρ_ref = model.dynamics.reference_state.density
+                is_icy(x, z) = z >= z_cut && (!partial_warp || x < FT(1500) || x > FT(32500))
+                is_warm_rain(z) = z < min(z_cut, FT(2500)) && (!clear_air_band || z >= FT(1500))
+                Oceananigans.set!(model; ρ = ρ_ref,
+                                  θ = (x, y, z) -> is_icy(x, z) ? FT(266) : FT(325),
+                                  qᵛ = (x, y, z) -> is_icy(x, z) || is_warm_rain(z) ? FT(0.004) : zero(FT),
+                                  qᶜˡ = (x, y, z) -> is_icy(x, z) || is_warm_rain(z) ? FT(8e-4) : zero(FT),
+                                  qʳ = (x, y, z) -> is_icy(x, z) || is_warm_rain(z) ? FT(3e-4) : zero(FT),
+                                  nʳ = (x, y, z) -> (is_icy(x, z) || is_warm_rain(z) || (clear_air_band && z < FT(1500))) ? FT(700) : zero(FT),
+                                  qⁱ = (x, y, z) -> is_icy(x, z) ? FT(9e-4) : zero(FT),
+                                  nⁱ = (x, y, z) -> (is_icy(x, z) || (clear_air_band && z < FT(1500))) ? FT(2e4) : zero(FT),
+                                  qᶠ = (x, y, z) -> is_icy(x, z) ? FT(3e-4) : zero(FT),
+                                  bᶠ = (x, y, z) -> is_icy(x, z) ? FT(7e-7) : zero(FT),
+                                  qʷⁱ = (x, y, z) -> (is_icy(x, z) && z < FT(12000)) ? FT(1e-4) : zero(FT),
+                                  enforce_mass_conservation = false)
+            end
+
+            compact_supported = Oceananigans.Utils.supports_warp_compaction(default_arch)
+
+            # Odd partial-warp grid (37×29×17) and uncompacted column fallback (1×1×64)
+            odd_model = nothing
+            for (Nx, Ny, Nz, expect_compact) in ((37, 29, 17, compact_supported), (1, 1, 64, false))
+                grid = Oceananigans.RectilinearGrid(default_arch, FT; size = (Nx, Ny, Nz),
+                                                    halo = (min(5, Nx), min(5, Ny), min(5, Nz)),
+                                                    x = (zero(FT), FT(Nx * 1000)), y = (zero(FT), FT(Ny * 1000)),
+                                                    z = (zero(FT), FT(20_000)),
+                                                    topology = (Oceananigans.Periodic, Oceananigans.Periodic, Oceananigans.Bounded))
+                dynamics = Breeze.CompressibleDynamics(Breeze.SplitExplicitTimeDiscretization())
+                p3_spec = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants)
+                model = Breeze.AtmosphereModel(grid; dynamics, thermodynamic_constants = constants, microphysics = p3_spec)
+                p3 = model.microphysics
+
+                @test haskey(model.microphysical_fields, :ice_active_warps) == expect_compact
+                @test haskey(model.microphysical_fields, :ice_active_count) == expect_compact
+                @test !haskey(Oceananigans.fields(model), :ice_active_warps)
+                @test !haskey(Oceananigans.fields(model), :ice_active_count)
+
+                # Mixed ice + warm rain + clear-air cells with orphan nʳ, nⁱ
+                set_p3_slab!(model, FT(5000); clear_air_band = true)
+                check_exact_vs_monolithic(model; allow_explicit_orphan_ulp = true)
+
+                # Known stage interval with nonzero pre-existing Gⁿ (including Gⁿ.ρqⁱ > 0 on zero-ice cells)
+                previous_last_Δt = model.clock.last_Δt
+                model.clock.last_Δt = FT(8)
+                @test AM.stage_interval_is_known(AM.StageStart(model, fields -> PPP.p3_tendency_fields(fields, p3)))
+                tendencies = PPP.p3_tendency_fields(model.timestepper.Gⁿ, p3)
+                pre_G = NamedTuple{keys(tendencies)}(map(name -> begin
+                    arr = copy(parent(tendencies[name]))
+                    fill!(arr, name === :ρqⁱ ? FT(1e-6) : FT(1e-7))
+                    arr
+                end, keys(tendencies)))
+                check_exact_vs_monolithic(model, pre_G)
+                model.clock.last_Δt = previous_last_Δt
+
+                if Nx == 37
+                    odd_model = model
+                    # 0% and 100% ice on odd grid (37×29×17)
+                    set_p3_slab!(model, FT(1e9); partial_warp = false)
+                    check_exact_vs_monolithic(model)
+                    set_p3_slab!(model, FT(-1e9); partial_warp = false)
+                    check_exact_vs_monolithic(model)
+
+                    # PrognosticVaporExcess skips compaction workspace allocation
+                    p3_prog = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants,
+                                                                      process_rates = ProcessRate(FT; vapor_excess = PrognosticVaporExcess()))
+                    model_prog = Breeze.AtmosphereModel(grid; dynamics = Breeze.CompressibleDynamics(Breeze.SplitExplicitTimeDiscretization()),
+                                                        thermodynamic_constants = constants, microphysics = p3_prog)
+                    @test !haskey(model_prog.microphysical_fields, :ice_active_warps)
+                    @test !haskey(model_prog.microphysical_fields, :ice_active_count)
+                end
+            end
+
+            # Reuse odd (37×29×17) model for CUDA.capture graph replay across 10% -> 80% -> 0% ice
+            if compact_supported
+                p3 = odd_model.microphysics
+                tendencies = PPP.p3_tendency_fields(odd_model.timestepper.Gⁿ, p3)
+
+                set_p3_slab!(odd_model, FT(18_000))
+                AM.compute_microphysical_tendencies!(p3, odd_model)
+                Oceananigans.Utils.sync_device!(default_arch)
+
+                graph = CUDA.capture() do
+                    AM.compute_microphysical_tendencies!(p3, odd_model)
+                end
+                exec = CUDA.instantiate(graph)
+
+                counts = Int32[]
+                for z_cut in (FT(18_000), FT(4_000), FT(1e9))
+                    set_p3_slab!(odd_model, z_cut)
+                    ref = monolithic_p3_tendencies(odd_model)
+                    for f in values(tendencies)
+                        fill!(parent(f), zero(FT))
+                    end
+                    CUDA.launch(exec)
+                    Oceananigans.Utils.sync_device!(default_arch)
+                    push!(counts, Array(odd_model.microphysical_fields.ice_active_count)[1])
+                    for name in keys(tendencies)
+                        @test Array(Oceananigans.interior(tendencies[name])) == ref[name]
+                    end
+                end
+                @test counts[1] > 0
+                @test counts[2] > counts[1]
+                @test counts[3] == 0
+            end
+        finally
+            Oceananigans.defaults.FloatType = previous_float_type
+        end
+    end
 end

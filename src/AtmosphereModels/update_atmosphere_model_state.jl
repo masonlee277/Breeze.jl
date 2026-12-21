@@ -480,6 +480,8 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
     grid = model.grid
     arch = grid.architecture
 
+    μ_fields = microphysical_model_fields(model.microphysics, model.microphysical_fields)
+
     @apply_regionally launch!(arch, grid, :xyz,
                               _compute_auxiliary_thermodynamic_variables!,
                               model.temperature,
@@ -489,12 +491,12 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
                               grid,
                               model.thermodynamic_constants,
                               model.microphysics,
-                              model.microphysical_fields,
+                              μ_fields,
                               model.moisture_density,
                               diagnose_ρ)
 
     # Batch newly-written diagnostic and auxiliary fields (including total_density when diagnosed here).
-    diagnostic_microphysical_fields = Base.structdiff(model.microphysical_fields,
+    diagnostic_microphysical_fields = Base.structdiff(μ_fields,
                                                       NamedTuple{prognostic_field_names(model.microphysics)})
     dynamics_fields = computes_pressure_with_thermodynamics(model.microphysics) ?
                       auxiliary_dynamics_halo_fields(model.dynamics) : ()

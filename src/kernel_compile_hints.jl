@@ -67,11 +67,13 @@ const Float32FastMathKernels = Union{
     typeof(AtmosphereModels._implicit_sedimentation_step!),
     typeof(CompressibleEquations._solve_tridiagonal_columns_in_place_z!),
     typeof(Microphysics.PredictedParticleProperties._p3_warm_tendencies_kernel!),
+    typeof(Microphysics.PredictedParticleProperties._p3_warm_tendencies_compact_kernel!),
 }
 
 const P3HeavyKernels = Union{
     typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!),
     typeof(Microphysics.PredictedParticleProperties._p3_ice_tendencies_kernel!),
+    typeof(Microphysics.PredictedParticleProperties._p3_ice_tendencies_compacted_kernel!),
 }
 
 @inline function Oceananigans.Utils.kernel_backend(arch, grid, ::P3HeavyKernels)

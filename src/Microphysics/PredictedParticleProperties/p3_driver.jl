@@ -2,7 +2,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Fields: Center, ZeroField
 using Oceananigans.Grids: inactive_cell
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
-using Oceananigans.Utils: Utils, launch!
+using Oceananigans.Utils: launch!
 
 using Breeze.AtmosphereModels: AtmosphereModels as AM
 using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, patankar_sink_fraction,
@@ -11,6 +11,7 @@ using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, pa
 using Breeze: Microphysics
 
 using KernelAbstractions: @kernel, @index
+using KernelAbstractions.NDIteration: StaticSize
 
 const P3 = PredictedParticlePropertiesMicrophysics
 
@@ -247,6 +248,37 @@ end
     return nothing
 end
 
+@inline function add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                                  ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
+    parameters = p3.process_rates
+    is_clear = T <= p3_ice_temperature_gate(parameters) ||
+               first(p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G))
+    if is_clear
+        τ = parameters.sink_limiting_timescale
+        stage_known = AM.stage_interval_is_known(stage)
+        ρnʳ = stage_known ? zero(ρ) : @inbounds(μ.ρnʳ[i, j, k])
+        ρnⁱ = stage_known ? zero(ρ) : @inbounds(μ.ρnⁱ[i, j, k])
+        relax_zero_mass_number!(i, j, k, G.ρnʳ, stage, Val(:ρnʳ), τ, ρnʳ, false)
+        relax_zero_mass_number!(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ), τ, ρnⁱ, true)
+        if p3.aerosol isa AerosolActivation && stage_known
+            relax_zero_mass_number!(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), τ, zero(ρ), false)
+        end
+    else
+        add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                ρ_field, temperature_field, velocities, condensation_fields)
+    end
+    return nothing
+end
+
+@inline pack_warp_coord(x_warp, j, k) = (x_warp % UInt32) | (((j - 1) % UInt32) << 10) | (((k - 1) % UInt32) << 21)
+
+@inline function unpack_warp_coord(coord::UInt32)
+    x_warp = Int(coord & UInt32(0x3ff))
+    j = Int((coord >>> 10) & UInt32(0x7ff)) + 1
+    k = Int(coord >>> 21) + 1
+    return x_warp, j, k
+end
+
 @kernel function _p3_warm_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
                                              temperature_field, velocities, condensation_fields)
     i, j, k = @index(Global, NTuple)
@@ -256,24 +288,43 @@ end
         qᵛ = μ.qᵛ[i, j, k]
     end
     if !p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
-        parameters = p3.process_rates
-        is_clear = T <= p3_ice_temperature_gate(parameters) ||
-                   first(p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G))
-        if is_clear
-            τ = parameters.sink_limiting_timescale
-            @inbounds begin
-                ρnʳ = μ.ρnʳ[i, j, k]
-                ρnⁱ = μ.ρnⁱ[i, j, k]
-            end
-            relax_zero_mass_number!(i, j, k, G.ρnʳ, stage, Val(:ρnʳ), τ, ρnʳ, false)
-            relax_zero_mass_number!(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ), τ, ρnⁱ, true)
-            if p3.aerosol isa AerosolActivation && AM.stage_interval_is_known(stage)
-                relax_zero_mass_number!(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), τ, zero(ρ), false)
-            end
-        else
-            add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                    ρ_field, temperature_field, velocities, condensation_fields)
+        add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                         ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
+    end
+end
+
+@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count,
+                                                     G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                                     ρ_field, temperature_field, velocities, condensation_fields)
+    i, j, k = @index(Global, NTuple)
+    lane = @index(Local, NTuple)[1]
+    in_bounds = i <= grid.Nx
+
+    FT = eltype(grid)
+    ρ = zero(FT)
+    T = zero(FT)
+    qᵛ = zero(FT)
+    needs_ice = false
+    if in_bounds
+        @inbounds begin
+            ρ = ρ_field[i, j, k]
+            T = temperature_field[i, j, k]
+            qᵛ = μ.qᵛ[i, j, k]
         end
+        needs_ice = p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+    end
+
+    # Padded ndrange along x guarantees all 32 lanes reach this ballot uniformly.
+    mask = warp_ballot(needs_ice)
+    if lane == 1 && mask != UInt32(0)
+        slot = atomic_increment!(ice_active_count)
+        x_warp = (i - 1) >>> 5
+        @inbounds ice_active_warps[slot] = (pack_warp_coord(x_warp, j, k), mask)
+    end
+
+    if in_bounds && !needs_ice
+        add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                         ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
     end
 end
 
@@ -288,6 +339,25 @@ end
     if p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
         add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
                                 ρ_field, temperature_field, velocities, condensation_fields)
+    end
+end
+
+@kernel function _p3_ice_tendencies_compacted_kernel!(ice_active_warps, ice_active_count,
+                                                      G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                                      ρ_field, temperature_field, velocities, condensation_fields)
+    thread_index = @index(Global, Linear) - 1
+    lane_offset = thread_index & 31
+    warp_index = thread_index >>> 5
+    active_warps = @inbounds Int(ice_active_count[1])
+
+    if warp_index < active_warps
+        coord, mask = @inbounds ice_active_warps[warp_index + 1]
+        if ((mask >>> lane_offset) & UInt32(1)) != UInt32(0)
+            x_warp, j, k = unpack_warp_coord(coord)
+            i = (x_warp << 5) + lane_offset + 1
+            add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                    ρ_field, temperature_field, velocities, condensation_fields)
+        end
     end
 end
 
@@ -900,15 +970,40 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
         warm_stage = AM.StageStart(model, fields -> p3_warm_tendency_fields(fields, p3))
         warm_fields = p3_warm_microphysical_fields(p3, μ)
 
-        launch!(arch, grid, :xyz, _p3_warm_tendencies_kernel!,
-                warm_tendencies, warm_stage, warm_fields, model.formulation, model.dynamics, grid,
-                model.thermodynamic_constants, warm_only_p3(p3), ρ_field,
-                temperature_field, vertical_velocity, condensation_fields)
+        if haskey(μ, :ice_active_warps)
+            fill!(μ.ice_active_count, Int32(0))
+            dev = device(arch)
+            padded_x_size = P3_WARP_SIZE * cld(grid.Nx, P3_WARP_SIZE)
+            warm_loop! = _p3_warm_tendencies_compact_kernel!(dev, StaticSize((P3_WARP_SIZE, min(4, grid.Ny))),
+                                                             StaticSize((padded_x_size, grid.Ny, grid.Nz)))
+            warm_loop!(convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
+                                                warm_tendencies, warm_stage, warm_fields,
+                                                model.formulation, model.dynamics, grid,
+                                                model.thermodynamic_constants, warm_only_p3(p3), ρ_field,
+                                                temperature_field, vertical_velocity, condensation_fields))...)
 
-        launch!(arch, grid, :xyz, _p3_ice_tendencies_kernel!,
-                tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
-                model.thermodynamic_constants, p3, ρ_field,
-                temperature_field, vertical_velocity, condensation_fields)
+            maximum_warps = length(μ.ice_active_warps)
+            warps_per_block = 4
+            threads_per_block = P3_WARP_SIZE * warps_per_block
+            block_count = cld(maximum_warps, warps_per_block)
+            ice_loop! = _p3_ice_tendencies_compacted_kernel!(dev, StaticSize((threads_per_block,)),
+                                                             StaticSize((block_count * threads_per_block,)))
+            ice_loop!(convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
+                                               tendency_fields, stage, microphysical_fields,
+                                               model.formulation, model.dynamics, grid,
+                                               model.thermodynamic_constants, p3, ρ_field,
+                                               temperature_field, vertical_velocity, condensation_fields))...)
+        else
+            launch!(arch, grid, :xyz, _p3_warm_tendencies_kernel!,
+                    warm_tendencies, warm_stage, warm_fields, model.formulation, model.dynamics, grid,
+                    model.thermodynamic_constants, warm_only_p3(p3), ρ_field,
+                    temperature_field, vertical_velocity, condensation_fields)
+
+            launch!(arch, grid, :xyz, _p3_ice_tendencies_kernel!,
+                    tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
+                    model.thermodynamic_constants, p3, ρ_field,
+                    temperature_field, vertical_velocity, condensation_fields)
+        end
     else
         launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
                 tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,

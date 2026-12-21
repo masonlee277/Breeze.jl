@@ -122,7 +122,10 @@ using SpecialFunctions: erf, erfc
 
 using Adapt: Adapt
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: CPU, on_architecture, child_architecture, ReactantState
+using Oceananigans.Architectures: CPU, ReactantState, array_type, child_architecture,
+                                  convert_to_device, device, on_architecture
+using Oceananigans.Utils: Utils, atomic_increment!, get_active_cells_map, isregional,
+                          supports_warp_compaction, warp_ballot
 using Breeze.AtmosphereModels: allow_sparse_branches, prognostic_field_names
 using Breeze.Microphysics: thermodynamic_adjustment_factor
 using Breeze.Thermodynamics: MoistureMassFractions,

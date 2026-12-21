@@ -802,6 +802,9 @@ user defined `boundary_conditions`.
 """
 materialize_microphysical_fields(microphysics::Nothing, grid, boundary_conditions) = (; qᵛ=CenterField(grid))
 
+# Subset of `microphysical_fields` containing Oceananigans `Field`s, excluding internal scratch buffers.
+@inline microphysical_model_fields(microphysics, microphysical_fields) = microphysical_fields
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

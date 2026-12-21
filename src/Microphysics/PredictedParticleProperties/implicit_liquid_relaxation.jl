@@ -242,11 +242,15 @@ end
 # the rate state, `cloud_relaxation`.
 @inline function seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share, c̃, ñ, Δt, ρ, Dᵛ)
     seeded = activation.mass > 0
+    if allow_sparse_branches(ρ) && !seeded
+        return cloud_relaxation
+    end
     qᶜˡ = max(0, c̃) + Δt * activation_share * activation.mass
     nᶜˡ = seeded_cloud_number(p3.aerosol, p3, max(0, ñ) + Δt * activation_share * activation.number, ρ)
     dsd = diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
     seeded_relaxation = cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, Dᵛ, dsd.μᶜˡ, dsd.λᶜˡ, dsd.nᶜˡ)
-    return ifelse(seeded, max(cloud_relaxation, seeded_relaxation), cloud_relaxation)
+    return allow_sparse_branches(ρ) ? max(cloud_relaxation, seeded_relaxation) :
+                                      ifelse(seeded, max(cloud_relaxation, seeded_relaxation), cloud_relaxation)
 end
 
 @inline seeded_cloud_number(::Nothing, p3, n, ρ) = p3.cloud.number_concentration / ρ

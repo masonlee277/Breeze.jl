@@ -23,11 +23,22 @@ is used.
 # Returns
 - Rime density [kg/m³]
 """
+@inline function unrimed_rime_density(parameters)
+    return clamp(parameters.unrimed_rime_density,
+                 parameters.minimum_rime_density,
+                 parameters.maximum_rime_density)
+end
+
+@inline function active_cloud_riming_for_density(p3, qᶜˡ, cloud_rim, T)
+    return (cloud_rim >= p3.minimum_mass_mixing_ratio) &
+           (qᶜˡ >= p3.minimum_mass_mixing_ratio) &
+           (T < p3.process_rates.freezing_temperature)
+end
+
 @inline function rime_density(p3, qᶜˡ, cloud_rim, T, 𝕎ⁱ, ρ, constants, transport,
-                      μᶜˡ, λᶜˡ)
+                              μᶜˡ, λᶜˡ)
     FT = typeof(T)
     parameters = p3.process_rates
-    qsmall = p3.minimum_mass_mixing_ratio
 
     ℂʳⁱᵐᵉ₃ = parameters.minimum_rime_density
     ℂʳⁱᵐᵉ₄ = parameters.maximum_rime_density
@@ -72,7 +83,7 @@ is used.
         transition_density + slope * (Ri - ℂʳⁱᵐᵉ₁₂)
     )
 
-    active_cloud_riming = (cloud_rim >= qsmall) & (qᶜˡ >= qsmall) & (T < T₀)
+    active_cloud_riming = active_cloud_riming_for_density(p3, qᶜˡ, cloud_rim, T)
     ρᶠ = ifelse(active_cloud_riming, ρ_rime_Ri, ℂʳⁱᵐᵉ₈)
 
     return clamp(ρᶠ, ℂʳⁱᵐᵉ₃, ℂʳⁱᵐᵉ₄)
@@ -110,7 +121,19 @@ where `f1pr28 = ∫_{D≥9mm} m(D) N'(D) dD` (lookup table, Fl-blended mass),
 # Returns
 - Rate of liquid → rain shedding [kg/kg/s]
 """
+@inline p3_shedding_active(parameters, qʷⁱ, Fᶠ, nⁱ) = tracks_liquid_on_ice(parameters) & (qʷⁱ > 0) & (Fᶠ > 0) & (nⁱ > 0)
+
+@inline function p3_freezing_capacity_active(parameters, T, nⁱ, qᶜˡ, qʳ, qʷⁱ)
+    has_hydrometeors = (max(0, qᶜˡ) + max(0, qʳ)) >= parameters.wet_growth_hydrometeor_threshold
+    return (T < parameters.freezing_temperature) & (nⁱ > 0) &
+           (has_hydrometeors | (tracks_liquid_on_ice(parameters) & (qʷⁱ > 0)))
+end
+
 @inline function shedding_rate(p3, qʷⁱ, nⁱ, Fᶠ, Fˡ, lookups::P3IceLookups)
+    FT = typeof(qʷⁱ)
+    if allow_sparse_branches(qʷⁱ) && !p3_shedding_active(p3.process_rates, qʷⁱ, Fᶠ, nⁱ)
+        return zero(FT)
+    end
     qʷⁱ₊ = max(0, qʷⁱ)
     nⁱ₊ = max(0, nⁱ)
 
@@ -125,7 +148,7 @@ where `f1pr28 = ∫_{D≥9mm} m(D) N'(D) dD` (lookup table, Fl-blended mass),
     τ_safety = p3.process_rates.sink_limiting_timescale
     rate = min(rate, qʷⁱ₊ / τ_safety)
 
-    return rate
+    return ifelse(tracks_liquid_on_ice(p3.process_rates), rate, zero(FT))
 end
 
 """

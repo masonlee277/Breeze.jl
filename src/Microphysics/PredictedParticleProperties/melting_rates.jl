@@ -49,6 +49,8 @@ where:
     ice_melting_rate_and_ventilation(p3, qⁱ, nⁱ, qʷⁱ, T, qᵛ, Fᶠ, ρᶠ, ρ, ρᵗʰ,
                                      constants, transport)[1]
 
+@inline p3_melting_active(parameters, T, qⁱ) = (T > parameters.freezing_temperature) & (qⁱ > 0)
+
 # Returns `(melt_rate, small, large)`. The small/large split of the ventilation
 # integral sets the rain-vs-coating partition in `ice_melting_rates`, and comes free
 # with the four table reads the melt rate already makes at the bracket.
@@ -56,6 +58,9 @@ where:
                                                   constants, transport)
     FT = typeof(qⁱ)
     parameters = p3.process_rates
+    if allow_sparse_branches(qⁱ) && !p3_melting_active(parameters, T, qⁱ)
+        return (zero(FT), zero(FT), zero(FT))
+    end
     floors = parameters.floors
 
     # Liquid fraction for the Fˡ-blended ventilation tables.
@@ -193,6 +198,10 @@ end
 # Shared-lookup variant used by `p3_phase1_rates`.
 @inline function ice_melting_rates(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
                                    lookups::P3IceLookups)
+    FT = typeof(qⁱ)
+    if allow_sparse_branches(qⁱ) && !p3_melting_active(p3.process_rates, T, qⁱ)
+        return (partial_melting = zero(FT), complete_melting = zero(FT))
+    end
     total_melt, small, large =
         ice_melting_at_bracket(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
                                lookups.ρ_correction, lookups.prep)

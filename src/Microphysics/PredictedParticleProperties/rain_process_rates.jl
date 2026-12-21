@@ -49,6 +49,10 @@ Available schemes:
     ℂᵃᵘᵗᵒ₃ = parameters.autoconversion_exponent_droplet
     ℂᵃᵘᵗᵒ₄ = parameters.autoconversion_threshold
 
+    if allow_sparse_branches(qᶜˡ) && qᶜˡ < ℂᵃᵘᵗᵒ₄
+        return zero(FT)
+    end
+
     qᶜˡ₊ = ifelse(qᶜˡ >= ℂᵃᵘᵗᵒ₄, max(0, qᶜˡ), zero(FT))
 
     # KK2000 scales with droplet number per volume, so no reference-density
@@ -90,12 +94,15 @@ Falling rain drops collect cloud droplets via gravitational sweep-out. See
     qʳ₊ = max(0, qʳ)
     active = (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
              (qʳ₊ >= p3.minimum_mass_mixing_ratio)
+    if allow_sparse_branches(qᶜˡ) && !active
+        return zero(FT)
+    end
 
     ℂᵃᶜᶜʳ₁ = parameters.accretion_coefficient
     ℂᵃᶜᶜʳ₂ = parameters.accretion_exponent
 
     rate = ℂᵃᶜᶜʳ₁ * (qᶜˡ₊ * qʳ₊)^ℂᵃᶜᶜʳ₂
-    return ifelse(active, rate, zero(FT))
+    return allow_sparse_branches(qᶜˡ) ? rate : ifelse(active, rate, zero(FT))
 end
 
 """
@@ -124,12 +131,15 @@ with ``\\mathbb{C}_{\\mathrm{self},1} = 5.78`` m³ kg⁻¹ s⁻¹ by default.
     FT = typeof(qʳ)
     parameters = p3.process_rates
     qʳ₊ = max(0, qʳ)
-    nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters)
     active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    if allow_sparse_branches(qʳ) && !active
+        return zero(FT)
+    end
+    nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters)
 
     ℂˢᵉˡᶠ₁ = parameters.rain_self_collection_coefficient
     rate = ℂˢᵉˡᶠ₁ * ρ * qʳ₊ * nʳ₊
-    return ifelse(active, rate, zero(FT))
+    return allow_sparse_branches(qʳ) ? rate : ifelse(active, rate, zero(FT))
 end
 
 """
@@ -166,6 +176,10 @@ net rain-number tendency changes sign only when ``f_{brkp} = 0``, at
     parameters = p3.process_rates
 
     qʳ₊ = max(0, qʳ)
+    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    if allow_sparse_branches(qʳ) && !active
+        return zero(FT)
+    end
     nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters)
 
     # Dʳ = 1/λʳ, evaluated after the rain lambda limiter has been applied and the
@@ -189,8 +203,7 @@ net rain-number tendency changes sign only when ``f_{brkp} = 0``, at
     # When Dʳ ≥ Dᵗʰ: modifier < 1 → breakup > 0 (number source)
     # self_collection is a positive magnitude; breakup is positive (number source).
     rate = (FT(1) - breakup_modifier) * self_collection
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
-    return ifelse(active, rate, zero(FT))
+    return allow_sparse_branches(qʳ) ? rate : ifelse(active, rate, zero(FT))
 end
 
 # Mason (1971) thermodynamic resistance Φ = A + B for diffusional growth at a

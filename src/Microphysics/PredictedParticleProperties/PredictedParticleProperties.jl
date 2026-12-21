@@ -122,8 +122,8 @@ using SpecialFunctions: erf, erfc
 
 using Adapt: Adapt
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: CPU, on_architecture
-using Breeze.AtmosphereModels: prognostic_field_names
+using Oceananigans.Architectures: CPU, on_architecture, child_architecture, ReactantState
+using Breeze.AtmosphereModels: allow_sparse_branches, prognostic_field_names
 using Breeze.Microphysics: thermodynamic_adjustment_factor
 using Breeze.Thermodynamics: MoistureMassFractions,
                              PlanarIceSurface,
@@ -234,6 +234,8 @@ include("rain_quadrature.jl")
 @adapt_architecture IceParticles
 @adapt_architecture RainDrops
 @adapt_architecture PredictedParticlePropertiesMicrophysics
+
+const WarmOnlyP3 = PredictedParticlePropertiesMicrophysics{<:Any, Nothing}
 
 #####
 ##### Process-rate helpers, the shared Table-1 lookups (`P3IceLookups`), droplet activation,

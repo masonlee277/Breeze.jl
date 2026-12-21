@@ -57,6 +57,24 @@ end
 # Un-materialized scheme: no table to bracket against.
 @inline ice_table_bracket(::Nothing, m_mean, Fᶠ, Fˡ, ρᶠ, floors) = nothing
 
+@inline empty_ice_table_bracket(::Nothing, ::Type{FT}) where FT = nothing
+
+@inline function empty_ice_table_bracket(table::TabulatedFunction4D, ::Type{FT}) where FT
+    FT_axis = promote_type(FT, typeof(table.inverse_Δ[1]))
+    zero_weight = zero(FT_axis)
+    return PreparedInterpolation{4, FT_axis}(((1, 1, zero_weight), (1, 1, zero_weight),
+                                              (1, 1, zero_weight), (1, 1, zero_weight)))
+end
+
+@inline function empty_ice_table_bracket(table::RimeDensityIndexedTable4D, ::Type{FT}) where FT
+    return empty_ice_table_bracket(table.table, FT)
+end
+
+@inline function empty_ice_lookups(p3, Fˡ, ::Type{FT}) where FT
+    prep = empty_ice_table_bracket(p3.ice.deposition.ventilation, FT)
+    return P3IceLookups{FT, typeof(prep)}(zero(FT), convert(FT, Fˡ), prep, one(FT), zero(FT), zero(FT))
+end
+
 """
     P3IceLookups{FT, P}
 

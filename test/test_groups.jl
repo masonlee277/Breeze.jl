@@ -42,6 +42,7 @@ const TEST_GROUPS = Dict(
         "stochastic_rounding",
         "terrain_divergence_damping",
         "terrain_following_latlon",
+        "test_wave5_acoustic_slab",
         "unit_tests",
         "utils",
     ],

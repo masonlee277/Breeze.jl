@@ -3274,27 +3274,11 @@ end
 # with a formal-parameter-space overflow.
 const column_solve_batch_size = 3
 
-@inline filter_implicit_requests(implicit_closure, ::Tuple{}) = ()
-
-@inline function filter_implicit_requests(implicit_closure, requests::Tuple)
-    request = first(requests)
-    remaining = filter_implicit_requests(implicit_closure, Base.tail(requests))
-    return needs_implicit_step(implicit_closure, request...) ? (request, remaining...) : remaining
-end
-
-@inline @generated function split_tuple(t::Tuple, ::Val{N}) where N
-    M = fieldcount(t)
-    k = clamp(N, 0, M)
-    head = Expr(:tuple, (:(getfield(t, $i)) for i in 1:k)...)
-    tail = Expr(:tuple, (:(getfield(t, $i)) for i in (k + 1):M)...)
-    return :(($head, $tail))
-end
-
 # Shared-operator fields reuse `implicit_solver.t` (one factorization), so up to 6 fit in registers without spilling.
 const shared_column_solve_batch_size = 6
 
 # Per-request key identifying fields whose vertical tridiagonal matrices are identical.
-function implicit_operator_key(implicit_closure, implicit_closure_fields, field, tracer_index, advection, velocities)
+function implicit_operator_key(implicit_closure, implicit_closure_fields, field, tracer_index, advection, velocities, rhs = nothing)
     loc = location(field)
     w = isnothing(velocities) ? nothing : velocities.w
     closure_key = implicit_closure_operator_key(implicit_closure, implicit_closure_fields, tracer_index)
@@ -3312,105 +3296,226 @@ function implicit_advection_operator_key(advection::AdaptiveImplicitVerticalAdve
     return (:adaptive_implicit_center, td.cfl, td.Δt[], w)
 end
 
-@inline collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, ::Tuple{}) = nothing
+@inline field_data(f::Field) = f.data
+@inline field_data(a) = a
 
-@inline function collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, requests::Tuple)
+@inline request_field_data(request) = field_data(first(request))
+
+@inline rhs_data(rhs::RK3RHS) = RK3RHS(field_data(rhs.u⁰), field_data(rhs.G), rhs.Δt)
+@inline rhs_data(f) = field_data(f)
+
+@inline request_rhs(request::NTuple{4, Any}) = field_data(first(request))
+@inline request_rhs(request::NTuple{5, Any}) = rhs_data(request[5])
+
+@inline filter_implicit_requests(implicit_closure, ::Tuple{}) = ()
+
+@inline function filter_implicit_requests(implicit_closure, requests::Tuple)
     request = first(requests)
-    if needs_implicit_step(implicit_closure, request...)
-        push!(needed, request)
-        push!(keys, implicit_operator_key(implicit_closure, implicit_closure_fields, request...))
-    end
-    return collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, Base.tail(requests))
+    remaining = filter_implicit_requests(implicit_closure, Base.tail(requests))
+    return needs_implicit_step(implicit_closure, request...) ? (request, remaining...) : remaining
 end
 
-function collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, requests)
-    for request in requests
-        if needs_implicit_step(implicit_closure, request...)
-            push!(needed, request)
-            push!(keys, implicit_operator_key(implicit_closure, implicit_closure_fields, request...))
+function solve_implicit_request_group!(fields::F, rhss::R, representative::Rep, implicit_solver, shared) where {F, R, Rep}
+    # Shared groups have no IMEX boundary conditions, so the diagonal boundary term folds away without `ϕ`.
+    ϕ = fields isa Tuple ? nothing : first(representative)
+    args = implicit_step_arguments(shared, implicit_step_column(representative...), ϕ)
+    solve!(fields, implicit_solver, rhss, args...)
+    return nothing
+end
+
+@inline @generated function select_by_mask(t::Tuple, ::Val{MASK}) where MASK
+    M = fieldcount(t)
+    exprs = [:(getfield(t, $i)) for i in 1:M if ((MASK >> (i - 1)) & 1) != 0]
+    return Expr(:tuple, exprs...)
+end
+
+@inline @generated function split_tuple(t::Tuple, ::Val{N}) where N
+    M = fieldcount(t)
+    k = clamp(N, 0, M)
+    head = Expr(:tuple, (:(getfield(t, $i)) for i in 1:k)...)
+    tail = Expr(:tuple, (:(getfield(t, $i)) for i in (k + 1):M)...)
+    return :(($head, $tail))
+end
+
+@noinline function solve_shared_mask!(needed::Tuple, ::Val{MASK}, implicit_solver, shared) where MASK
+    group = select_by_mask(needed, Val(MASK))
+    fields = map(request_field_data, group)
+    rhss = map(request_rhs, group)
+    return solve_implicit_request_group!(fields, rhss, first(group), implicit_solver, shared)
+end
+
+@noinline function solve_single_mask!(needed::Tuple, ::Val{MASK}, implicit_solver, shared) where MASK
+    request = first(select_by_mask(needed, Val(MASK)))
+    return solve_implicit_request_group!(request_field_data(request), request_rhs(request),
+                                         request, implicit_solver, shared)
+end
+
+@generated function dispatch_shared_groups!(needed::Tuple, op_keys::Tuple, ::Val{B},
+                                            implicit_solver, shared) where B
+    M = fieldcount(op_keys)
+    all_mask = ~UInt64(0) >> (64 - M)
+    stmts = Any[:(handled = UInt64(0)), :(singles = UInt64(0))]
+    for i in 1:M
+        bit = UInt64(1) << (i - 1)
+        match_stmts = Any[:(matches = UInt64(0))]
+        for j in (i + 1):M
+            jbit = UInt64(1) << (j - 1)
+            push!(match_stmts, :(if getfield(op_keys, $j) === key; matches |= $jbit; end))
         end
+        dispatch_chunk = if i == 1 && 2 <= M <= B
+            quote
+                if chunk == $all_mask
+                    solve_implicit_request_group!(map(request_field_data, needed),
+                                                  map(request_rhs, needed),
+                                                  first(needed), implicit_solver, shared)
+                else
+                    solve_shared_mask!(needed, Val(chunk), implicit_solver, shared)
+                end
+            end
+        else
+            :(solve_shared_mask!(needed, Val(chunk), implicit_solver, shared))
+        end
+        push!(stmts, quote
+            if (handled & $bit) == 0
+                key = getfield(op_keys, $i)
+                $(match_stmts...)
+                matches &= ~handled
+                if matches == 0
+                    singles |= $bit
+                else
+                    rem = $bit | matches
+                    while count_ones(rem) >= 2
+                        chunk = UInt64(0)
+                        for _ in 1:$B
+                            rem == 0 && break
+                            b = rem & -rem
+                            rem &= rem - 1
+                            chunk |= b
+                        end
+                        handled |= chunk
+                        $dispatch_chunk
+                    end
+                end
+            end
+        end)
+    end
+    push!(stmts, :(return singles))
+    return Expr(:block, stmts...)
+end
+
+function dispatch_singles_one_by_one!(needed::Tuple, mask::UInt64, implicit_solver, shared)
+    rem = mask
+    while rem != 0
+        b = rem & -rem
+        rem &= rem - 1
+        solve_single_mask!(needed, Val(b), implicit_solver, shared)
     end
     return nothing
 end
 
-function solve_implicit_request_group!(fields::F, representative::R, implicit_solver, shared) where {F, R}
-    # Shared groups have no IMEX boundary conditions, so `boundary_flux_diagonal` folds away without `ϕ`.
-    ϕ = fields isa Tuple ? nothing : first(representative)
-    args = implicit_step_arguments(shared, implicit_step_column(representative...), ϕ)
-    solve!(fields, implicit_solver, fields, args...)
+@inline solve_single_tuples!(::Tuple{}, ::Val, implicit_solver, scratch, shared) = nothing
+
+@inline function solve_single_tuples!(singles::Tuple, ::Val{B}, implicit_solver, scratch, shared) where B
+    batch, rest = split_tuple(singles, Val(B))
+    if length(batch) == 1
+        request = first(batch)
+        solve_implicit_request_group!(request_field_data(request), request_rhs(request), request, implicit_solver, shared)
+    else
+        fields = map(request_field_data, batch)
+        rhss = map(request_rhs, batch)
+        columns = map(request -> implicit_step_column(request...), batch)
+        solve_tridiagonal_columns_in_place!(fields, implicit_solver, scratch, implicit_step_arguments, shared, columns, rhss)
+    end
+    return solve_single_tuples!(rest, Val(B), implicit_solver, scratch, shared)
+end
+
+@noinline function dispatch_singles_by_mask!(needed::Tuple, ::Val{MASK}, ::Val{B},
+                                             implicit_solver, scratch, shared) where {MASK, B}
+    singles = select_by_mask(needed, Val(MASK))
+    solve_single_tuples!(singles, Val(B), implicit_solver, scratch, shared)
+    return nothing
+end
+
+@inline function dispatch_singles!(needed::Tuple, singles_mask::UInt64, ::Val{B},
+                                   implicit_solver, scratch, shared) where B
+    all_mask = ~UInt64(0) >> (64 - length(needed))
+    if singles_mask == all_mask
+        solve_single_tuples!(needed, Val(B), implicit_solver, scratch, shared)
+    elseif count_ones(singles_mask) == 1
+        dispatch_singles_one_by_one!(needed, singles_mask, implicit_solver, shared)
+    else
+        dispatch_singles_by_mask!(needed, Val(singles_mask), Val(B), implicit_solver, scratch, shared)
+    end
+    return nothing
+end
+
+# Requests are grouped into shared-operator solves of up to `shared_column_solve_batch_size` fields,
+# using a bitmask over chunks of at most `implicit_request_chunk_size` requests (a multiple of
+# `shared_column_solve_batch_size`) to keep tuple specialization bounded even for large request tuples.
+const implicit_request_chunk_size = 3 * shared_column_solve_batch_size
+
+function dispatch_implicit_requests!(needed::Tuple, implicit_solver::BatchedTridiagonalSolver, scratch,
+                                     implicit_closure, implicit_closure_fields, shared)
+    isempty(needed) && return nothing
+
+    op_keys = map(needed) do request
+        return (implicit_operator_key(implicit_closure, implicit_closure_fields, request...),
+                typeof(request_field_data(request)),
+                typeof(request_rhs(request)))
+    end
+    singles_mask = dispatch_shared_groups!(needed, op_keys, Val(shared_column_solve_batch_size), implicit_solver, shared)
+    singles_mask == 0 && return nothing
+
+    batch_size = min(column_solve_batch_size, length(scratch))
+    if batch_size <= 1 || size(implicit_solver.grid, 3) < 2
+        dispatch_singles_one_by_one!(needed, singles_mask, implicit_solver, shared)
+    elseif batch_size == 2
+        dispatch_singles!(needed, singles_mask, Val(2), implicit_solver, scratch, shared)
+    else
+        dispatch_singles!(needed, singles_mask, Val(3), implicit_solver, scratch, shared)
+    end
+
     return nothing
 end
 
 # `Oceananigans.TimeSteppers.implicit_step!` for several fields per column thread; a request is
-# `(field, tracer_index, advection, velocities)`. Requests sharing the same vertical tridiagonal
-# operator are grouped and factored once into `implicit_solver.t`. Invariants: no field's
-# coefficients may depend on another field of `requests`, and `Δt` must be in the grid's float type
+# `(field, tracer_index, advection, velocities)` (in place) or
+# `(field, tracer_index, advection, velocities, rhs)` with a separate/lazy right-hand side.
+# Requests sharing the same vertical tridiagonal operator, field-data type, and RHS type are
+# grouped and factored once into `implicit_solver.t`. Invariants: no field's coefficients may
+# depend on another field of `requests`, and `Δt` must be in the grid's float type
 # (`kernel_time_step`) since it enters every coefficient of the sweep.
-function implicit_steps_in_place!(requests, implicit_solver::BatchedTridiagonalSolver, scratch,
+function implicit_steps_in_place!(requests::Tuple, implicit_solver::BatchedTridiagonalSolver, scratch,
                                   closure, closure_fields, clock, model_fields, Δt, density)
+    if length(requests) > implicit_request_chunk_size
+        head, tail = split_tuple(requests, Val(implicit_request_chunk_size))
+        implicit_steps_in_place!(head, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
+        return implicit_steps_in_place!(tail, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
+    end
+
     implicit_closure, implicit_closure_fields = implicit_step_closures(closure, closure_fields)
-    needed = sizehint!(Any[], length(requests))
-    keys   = sizehint!(Any[], length(requests))
-    collect_needed_requests!(needed, keys, implicit_closure, implicit_closure_fields, requests)
+    needed = filter_implicit_requests(implicit_closure, requests)
     isempty(needed) && return nothing
 
     shared = (; closure = implicit_closure, closure_fields = implicit_closure_fields,
                 Δt, clock, model_fields, density)
+    return dispatch_implicit_requests!(needed, implicit_solver, scratch, implicit_closure, implicit_closure_fields, shared)
+end
 
-    n = length(needed)
-    handled = falses(n)
-    singles = Any[]
-
-    for i in 1:n
-        handled[i] && continue
-        group_key = keys[i]
-        group = Any[needed[i]]
-        for j in (i + 1):n
-            if !handled[j] && keys[j] === group_key
-                handled[j] = true
-                push!(group, needed[j])
-            end
-        end
-
-        if length(group) == 1
-            push!(singles, needed[i])
-        else
-            representative = group[1]
-            for chunk in Iterators.partition(group, shared_column_solve_batch_size)
-                if length(chunk) == 1
-                    push!(singles, first(chunk))
-                else
-                    fields = Tuple(first(request) for request in chunk)
-                    solve_implicit_request_group!(fields, representative, implicit_solver, shared)
-                end
-            end
-        end
-    end
-
-    batch_size = min(column_solve_batch_size, length(scratch))
-    one_by_one = batch_size == 1 || size(implicit_solver.grid, 3) < 2
-    for chunk in Iterators.partition(singles, one_by_one ? 1 : batch_size)
-        if length(chunk) == 1
-            request = first(chunk)
-            solve_implicit_request_group!(first(request), request, implicit_solver, shared)
-        else
-            fields  = Tuple(first(request) for request in chunk)
-            columns = Tuple(implicit_step_column(request...) for request in chunk)
-            solve_tridiagonal_columns_in_place!(fields, implicit_solver, scratch, implicit_step_arguments,
-                                                shared, columns)
-        end
-    end
-
-    return nothing
+function implicit_steps_in_place!(requests::AbstractVector, implicit_solver::BatchedTridiagonalSolver, scratch,
+                                  closure, closure_fields, clock, model_fields, Δt, density)
+    return implicit_steps_in_place!(Tuple(requests), implicit_solver, scratch,
+                                    closure, closure_fields, clock, model_fields, Δt, density)
 end
 
 implicit_steps_in_place!(requests, ::Nothing, args...) = nothing
 
-needs_implicit_step(implicit_closure, field, tracer_index, advection, velocities) =
-    !isnothing(implicit_closure) || needs_implicit_solver(advection) || needs_implicit_solver(field.boundary_conditions)
+function needs_implicit_step(implicit_closure, field, tracer_index, advection, velocities, rhs = nothing)
+    return !isnothing(implicit_closure) || needs_implicit_solver(advection) || needs_implicit_solver(field.boundary_conditions)
+end
 
 # What the coefficients of one field's implicit step take beyond the arguments common to a batch.
-function implicit_step_column(field, tracer_index, advection, velocities)
+function implicit_step_column(field, tracer_index, advection, velocities, rhs = nothing)
     LX, LY, LZ = location(field)
     bcs = field.boundary_conditions
     w = isnothing(velocities) ? nothing : velocities.w

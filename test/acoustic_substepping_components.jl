@@ -36,9 +36,12 @@ using Breeze.CompressibleEquations: _build_predictors!,
                                     launch_acoustic_predictors!, regional_substep_view,
                                     implicit_damping_factors, prepare_acoustic_cache!, acoustic_substep_loop!,
                                     factor_vertical_solver!, factor_implicit_advection!,
+                                    RK3RHS,
                                     solve_tridiagonal_columns_in_place!,
                                     filter_implicit_requests, split_tuple,
                                     implicit_operator_key, implicit_steps_in_place!
+using Breeze.RoundingTreatments: RoundToNearest, StochasticRounding
+using Breeze.TimeSteppers: scalar_substep!
 using Breeze.AtmosphereModels: SlowDynamics, StageEndDensity, OutflowEnabledVelocity, implicit_step_scheme,
                                x_pressure_gradient, y_pressure_gradient, z_pressure_gradient,
                                buoyancy_forceᶜᶜᶜ, continuity_density, standard_pressure
@@ -799,6 +802,157 @@ for arch in arches
         for n in 1:2
             @test Array(interior(w_batch[n])) == Array(interior(w_ref[n]))
         end
+
+        # Lazy RK3RHS fusion reproduces explicit `u = u⁰ + Δt G` followed by `implicit_step!` bitwise
+        # across 6+1 shared-operator chunk splits, multi-column single batches, in-place aliasing,
+        # heterogeneous field-data types, and >64 request tuples.
+        u0s = clone_fields(batched_fields)
+        Gs = ntuple(n -> fill_wave!(CenterField(grid), n + 10, 3, 1, FT(0.05), FT(0.02)), 10)
+        rk3_ref = ntuple(10) do n
+            f = CenterField(grid; boundary_conditions = u0s[n].boundary_conditions)
+            parent(f) .= parent(u0s[n]) .+ Δt .* parent(Gs[n])
+            return f
+        end
+        rk3_fused = ntuple(n -> CenterField(grid; boundary_conditions = u0s[n].boundary_conditions), 10)
+        # Scalar 8 carries an IMEX BC and is updated explicitly before the solve.
+        parent(rk3_fused[8]) .= parent(u0s[8]) .+ Δt .* parent(Gs[8])
+
+        for (ϕ, id, scheme, vel) in make_requests(rk3_ref)
+            implicit_step!(ϕ, solver, closure, closure_fields, id, clock, NamedTuple(), Δt, scheme, vel, ρ_stage)
+        end
+
+        fused_reqs = (
+            (rk3_fused[1], Val(1), op, w_ice, RK3RHS(u0s[1], Gs[1], Δt)),
+            (rk3_fused[2], Val(2), op_bounded, w_ice, RK3RHS(u0s[2], Gs[2], Δt)),
+            (rk3_fused[3], Val(3), op, w_ice, RK3RHS(u0s[3], Gs[3], Δt)),
+            (rk3_fused[4], Val(4), op_bounded, w_ice, RK3RHS(u0s[4], Gs[4], Δt)),
+            (rk3_fused[5], Val(5), op, w_ice, RK3RHS(u0s[5], Gs[5], Δt)),
+            (rk3_fused[6], Val(6), op, w_ice, RK3RHS(u0s[6], Gs[6], Δt)),
+            (rk3_fused[7], Val(7), op, w_ice, RK3RHS(u0s[7], Gs[7], Δt)),
+            (rk3_fused[8], Val(8), op, w_ice),
+            (rk3_fused[9], Val(9), op, w_rain, RK3RHS(u0s[9], Gs[9], Δt)),
+            (rk3_fused[10], Val(10), op, w_base, RK3RHS(u0s[10], Gs[10], Δt)),
+        )
+        implicit_steps_in_place!(fused_reqs, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, ρ_stage)
+        for n in 1:10
+            @test Array(interior(rk3_fused[n])) == Array(interior(rk3_ref[n]))
+        end
+
+        # 7-field shared group (6 + 1 chunk split) and in-place aliasing `u⁰ === ϕ`.
+        seven_u0s = ntuple(n -> fill_wave!(CenterField(grid), n + 20, 2, 1, FT(0.4), FT(0.1)), 7)
+        seven_Gs = ntuple(n -> fill_wave!(CenterField(grid), n + 30, 1, 2, FT(0.05), FT(0.02)), 7)
+        seven_ref = ntuple(7) do n
+            f = CenterField(grid)
+            parent(f) .= parent(seven_u0s[n]) .+ Δt .* parent(seven_Gs[n])
+            implicit_step!(f, solver, vsd, nothing, Val(1), clock, NamedTuple(), Δt, op, w_ice, ρ_stage)
+            return f
+        end
+        seven_fused = ntuple(_ -> CenterField(grid), 7)
+        seven_reqs = ntuple(n -> (seven_fused[n], Val(1), op, w_ice, RK3RHS(seven_u0s[n], seven_Gs[n], Δt)), 7)
+        implicit_steps_in_place!(seven_reqs, solver, scratch, vsd, nothing, clock, NamedTuple(), Δt, ρ_stage)
+        seven_aliased = clone_fields(seven_u0s)
+        seven_alias_reqs = ntuple(n -> (seven_aliased[n], Val(1), op, w_ice, RK3RHS(seven_aliased[n], seven_Gs[n], Δt)), 7)
+        implicit_steps_in_place!(seven_alias_reqs, solver, scratch, vsd, nothing, clock, NamedTuple(), Δt, ρ_stage)
+        for n in 1:7
+            @test Array(interior(seven_fused[n])) == Array(interior(seven_ref[n]))
+            @test Array(interior(seven_aliased[n])) == Array(interior(seven_ref[n]))
+        end
+
+        # Heterogeneous `field_data` types sharing an operator key must not alias in a shared group.
+        full_ref = fill_wave!(CenterField(grid), 41, 1, 1, FT(0.5), FT(0.1))
+        windowed_ref = fill_wave!(CenterField(grid; indices = (1:size(grid, 1), 1:size(grid, 2), :)), 42, 2, 1, FT(0.8), FT(0.2))
+        full_batched = CenterField(grid)
+        windowed_batched = CenterField(grid; indices = (1:size(grid, 1), 1:size(grid, 2), :))
+        copyto!(parent(full_batched), parent(full_ref))
+        copyto!(parent(windowed_batched), parent(windowed_ref))
+        implicit_step!(full_ref, solver, vsd, nothing, Val(1), clock, NamedTuple(), Δt, op, w_ice, ρ_stage)
+        implicit_step!(windowed_ref, solver, vsd, nothing, Val(1), clock, NamedTuple(), Δt, op, w_ice, ρ_stage)
+        implicit_steps_in_place!(((full_batched, Val(1), op, w_ice), (windowed_batched, Val(1), op, w_ice)),
+                                 solver, scratch, vsd, nothing, clock, NamedTuple(), Δt, ρ_stage)
+        @test Array(interior(full_batched)) == Array(interior(full_ref))
+        @test Array(interior(windowed_batched)) == Array(interior(windowed_ref))
+
+        # Request tuples exceeding 64 entries solve all entries without dropping index 65.
+        many_fields = ntuple(n -> fill_wave!(CenterField(grid), n, 1, 1, FT(0.5), FT(0.05)), 65)
+        ref_65 = CenterField(grid)
+        copyto!(parent(ref_65), parent(many_fields[65]))
+        implicit_step!(ref_65, solver, vsd, nothing, Val(1), clock, NamedTuple(), Δt, op, w_ice, ρ_stage)
+        many_reqs = ntuple(n -> (many_fields[n], Val(1), op, w_ice), 65)
+        implicit_steps_in_place!(many_reqs, solver, scratch, vsd, nothing, clock, NamedTuple(), Δt, ρ_stage)
+        @test Array(interior(many_fields[65])) == Array(interior(ref_65))
+
+        # End-to-end `scalar_substep!` / `time_step!` covers RoundToNearest (fused + IMEX BC + explicit-only),
+        # StochasticRounding, and MIS Stage 2 (`StageStartState`), matching explicit update + `implicit_step!` bitwise.
+        model_grid = RectilinearGrid(arch, FT; size = (4, 4, 8), halo = (3, 3, 3),
+                                     x = (0, 4e3), y = (0, 4e3), z = (0, 4e3),
+                                     topology = (Periodic, Periodic, Bounded))
+        imex_bc = FieldBoundaryConditions(bottom = IMEXFluxBoundaryCondition(zero(FT), FT(-0.02)))
+        aiva_m = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
+        aiva_adv = UpwindBiased(FT; order = 1, time_discretization = aiva_m)
+        model_rk3 = AtmosphereModel(model_grid;
+                                    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                    reference_potential_temperature = 300),
+                                    momentum_advection = Centered(),
+                                    scalar_advection = (; ρθ = aiva_adv, ρqᵛ = aiva_adv,
+                                                          ρa = aiva_adv, ρb = aiva_adv, ρc = Centered()),
+                                    tracers = (:ρa, :ρb, :ρc),
+                                    boundary_conditions = (; ρb = imex_bc))
+        set!(model_rk3; θ = 300, ρ = model_rk3.dynamics.reference_state.density,
+             u = FT(1), w = (x, y, z) -> FT(0.2) * sin(FT(π) * z / FT(4e3)),
+             ρa = (x, y, z) -> FT(0.02) + FT(0.01) * sin(FT(π) * z / FT(4e3)),
+             ρb = (x, y, z) -> FT(0.03) + FT(0.01) * cos(FT(π) * z / FT(4e3)),
+             ρc = (x, y, z) -> FT(0.04) + FT(0.01) * sin(FT(2π) * z / FT(4e3)))
+        time_step!(model_rk3, FT(1))
+        for name in (:ρa, :ρb, :ρc)
+            @test all(isfinite, Array(interior(model_rk3.tracers[name])))
+        end
+
+        # Verify `scalar_substep!` with `RoundToNearest` matches explicit RK3 + `implicit_step!` bitwise
+        # for a fused `RK3RHS` scalar (`ρa`), an IMEX-BC scalar (`ρb`), and an explicit-only scalar (`ρc`).
+        Δt_sub = FT(0.5)
+        for name in (:ρa, :ρb, :ρc)
+            fill_wave!(model_rk3.timestepper.Gⁿ[name], 3, 1, 1, FT(0.02), FT(0.01))
+        end
+        u0_ref = NamedTuple{(:ρa, :ρb, :ρc)}(map(n -> copy(Array(interior(model_rk3.timestepper.U⁰[n]))), (:ρa, :ρb, :ρc)))
+        G_ref  = NamedTuple{(:ρa, :ρb, :ρc)}(map(n -> copy(Array(interior(model_rk3.timestepper.Gⁿ[n]))), (:ρa, :ρb, :ρc)))
+        # Build bitwise oracle for `ρa` and `ρb`: explicit RK3 update followed by `implicit_step!`.
+        ρ_imp = Breeze.TimeSteppers.scalar_implicit_density(model_rk3)
+        vels = Breeze.TimeSteppers.tendency_transport_velocities(model_rk3)
+        aiva_m.Δt[] = Δt_sub
+        oracle = NamedTuple{(:ρa, :ρb)}(map((:ρa, :ρb)) do name
+            f_ref = CenterField(model_grid; boundary_conditions = model_rk3.tracers[name].boundary_conditions)
+            parent(f_ref) .= parent(model_rk3.timestepper.U⁰[name]) .+ Δt_sub .* parent(model_rk3.timestepper.Gⁿ[name])
+            sch = implicit_step_scheme(model_rk3.advection[name])
+            vel = Breeze.AtmosphereModels.implicit_advection_velocities(model_rk3.dynamics, vels, name,
+                                                                        model_rk3.microphysics, model_rk3.microphysical_fields)
+            idx = Breeze.AtmosphereModels.closure_scalar_index(model_rk3, name)
+            implicit_step!(f_ref, model_rk3.timestepper.implicit_solver, model_rk3.closure, model_rk3.closure_fields,
+                           idx, model_rk3.clock, fields(model_rk3), Δt_sub, sch, vel, ρ_imp)
+            return Array(interior(f_ref))
+        end)
+        scalar_substep!(model_rk3, Δt_sub, Δt_sub, RoundToNearest())
+        @test Array(interior(model_rk3.tracers.ρa)) == oracle.ρa
+        @test Array(interior(model_rk3.tracers.ρb)) == oracle.ρb
+        @test Array(interior(model_rk3.tracers.ρc)) == u0_ref.ρc .+ Δt_sub .* G_ref.ρc
+
+        # StochasticRounding and MIS Stage 2 (`StageStartState`) take the non-fused explicit path cleanly.
+        scalar_substep!(model_rk3, Δt_sub, Δt_sub, StochasticRounding())
+        @test all(isfinite, Array(interior(model_rk3.tracers.ρa)))
+        model_mis = AtmosphereModel(model_grid;
+                                    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                    reference_potential_temperature = 300),
+                                    advection = aiva_adv,
+                                    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = FT(1), κ = FT(1)),
+                                    tracers = (:ρa, :ρb),
+                                    boundary_conditions = (; ρb = imex_bc),
+                                    timestepper = :MultirateInfinitesimalStep)
+        set!(model_mis; θ = 300, ρ = model_mis.dynamics.reference_state.density,
+             u = FT(1), w = (x, y, z) -> FT(0.2) * sin(FT(π) * z / FT(4e3)),
+             ρa = (x, y, z) -> FT(0.02) + FT(0.01) * sin(FT(π) * z / FT(4e3)),
+             ρb = (x, y, z) -> FT(0.03) + FT(0.01) * cos(FT(π) * z / FT(4e3)))
+        time_step!(model_mis, FT(1))
+        @test all(isfinite, Array(interior(model_mis.tracers.ρa)))
+        @test all(isfinite, Array(interior(model_mis.tracers.ρb)))
     end
 
     # `_solve_vertical_momentum!` evaluates the vertical RHS on the fly during the forward Thomas

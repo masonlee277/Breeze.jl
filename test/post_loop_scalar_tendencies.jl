@@ -9,8 +9,10 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: specific_prognostic_moisture, total_density, transport_velocities,
-                               compute_scalar_tendencies!, compute_scalar_tendency!, SplitScalarTendencies,
+                               compute_scalar_tendencies!, compute_scalar_tendency!, add_scalar_tendency!,
+                               compute_closure_tendencies!, SplitScalarTendencies,
                                tracer_density_to_specific!, tracer_specific_to_density!, SpeciesBorrowing
+using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, materialize_terrain!
 using Breeze.TimeSteppers: PreLoopScalarTendencies, PostLoopScalarTendencies, scalar_prognostic_names,
                            fast_tendency_scratch, fold_stage_increments, structured_stage_storage,
                            stage_increment_source, acoustic_prognostic_names, IncrementFromState, StoredIncrement,
@@ -273,25 +275,143 @@ end
     @test isapprox(minimum(model.tracers.ρc), c * Δt)
 end
 
-@testset "Closure scalar sources survive the post-loop build" begin
+const tke_column_grid = RectilinearGrid(default_arch; size = 16, z = (0, 1000), topology = (Flat, Flat, Bounded))
+const tke_column_dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
+
+@testset "Closure scalar sources survive the post-loop build [$timestepper]" for
+        (timestepper, coefficients) in ((:AcousticRungeKutta3, nothing), (:MultirateInfinitesimalStep, :SSPMIS43))
     # A neutral sheared column: TKE grows by shear production, a closure source evaluated at the
-    # stage-entry state before the loop. The post-loop build must add to it, not overwrite it, so
-    # the two modes agree to round-off in a column, where the scalars have no advective tendency.
-    grid = RectilinearGrid(default_arch; size = 16, z = (0, 1000), topology = (Flat, Flat, Bounded))
-    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
+    # stage-entry state before the loop. Without a flux BC on `ρe`, the TKE kernel overwrites `Gⁿ.ρe`
+    # directly before the loop and the post-loop build adds to it, agreeing with pre-loop to round-off.
     closure = TKEBasedTurbulenceClosure()
     mean_tke = Dict{Bool, Float64}()
+    post_model = nothing
     for post_loop_scalar_tendencies in (false, true)
-        model = AtmosphereModel(grid; dynamics, closure, timestepper = :AcousticRungeKutta3,
-                                timestepper_kwargs = (; post_loop_scalar_tendencies))
+        timestepper_kwargs = isnothing(coefficients) ? (; post_loop_scalar_tendencies) :
+                             (; coefficients, post_loop_scalar_tendencies)
+        model = AtmosphereModel(tke_column_grid; dynamics = tke_column_dynamics, closure,
+                                timestepper, timestepper_kwargs)
         set!(model; ρ = model.dynamics.reference_state.density, θ = 300, u = z -> 0.02z, ρe = 1e-3)
         for _ in 1:20
             time_step!(model, 2)
         end
         mean_tke[post_loop_scalar_tendencies] = mean(interior(model.tracers.ρe))
+        post_loop_scalar_tendencies && (post_model = model)
     end
     @test mean_tke[false] > 2e-3 # production is active
     @test isapprox(mean_tke[true], mean_tke[false]; rtol = 1e-10)
+
+    # Standalone additive contracts: direct `compute_closure_tendencies!`, `add_scalar_tendency!`,
+    # and `SplitScalarTendencies` must preserve pre-populated values in `Gⁿ`.
+    Gρe = post_model.timestepper.Gⁿ.ρe
+    Gρq = post_model.timestepper.Gⁿ.ρqᵛ
+    fill!(parent(Gρe), 0)
+    compute_closure_tendencies!(post_model)
+    tke_only = Array(interior(Gρe))
+    @test maximum(abs, tke_only) > 0
+    sentinel = 7.5
+    fill!(parent(Gρe), sentinel)
+    compute_closure_tendencies!(post_model)
+    @test maximum(abs, Array(interior(Gρe)) .- (sentinel .+ tke_only)) ≤ 1e-12 * maximum(abs, tke_only .+ sentinel)
+
+    tracer_density_to_specific!(post_model)
+    velocities = transport_velocities(post_model)
+    compute_scalar_tendencies!(post_model, fields(post_model), velocities, compute_scalar_tendency!)
+    full_q = Array(interior(Gρq))
+    fill!(parent(Gρq), sentinel)
+    compute_scalar_tendencies!(post_model, fields(post_model), velocities, add_scalar_tendency!)
+    @test maximum(abs, Array(interior(Gρq)) .- (sentinel .+ full_q)) ≤ 1e-12 * maximum(abs, full_q .+ sentinel)
+
+    fill!(parent(Gρq), 0)
+    split = SplitScalarTendencies((; ρqᵛ = CenterField(tke_column_grid)))
+    compute_scalar_tendencies!(post_model, fields(post_model), velocities, split)
+    nonadv_q = Array(interior(Gρq))
+    fill!(parent(Gρq), sentinel)
+    compute_scalar_tendencies!(post_model, fields(post_model), velocities, split)
+    @test maximum(abs, Array(interior(Gρq)) .- (sentinel .+ nonadv_q)) ≤ 1e-12 * maximum(abs, nonadv_q .+ sentinel)
+    tracer_specific_to_density!(post_model)
+end
+
+@testset "Post-loop flux BCs, closure sources, and overwritten scalars agree with pre-loop [$timestepper]" for
+        (timestepper, coefficients) in ((:AcousticRungeKutta3, nothing), (:MultirateInfinitesimalStep, :SSPMIS43))
+    # Dry neutral sheared column (qᵛ = 0, w = 0, so pre-loop and post-loop integrate the same ODE):
+    # `ρe` has both a TKE closure source and a bottom flux BC, `ρc` has a bottom flux BC alone,
+    # and `ρb` has neither (overwritten directly without pre-loop zeroing) plus a constant forcing.
+    closure = TKEBasedTurbulenceClosure()
+    boundary_conditions = (ρe = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1e-3)),
+                           ρc = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1e-4)))
+    forcing = (; ρb = Forcing((z, t) -> oftype(z, 1e-5)))
+
+    results = Dict{Bool, NamedTuple}()
+    for post_loop_scalar_tendencies in (false, true)
+        timestepper_kwargs = isnothing(coefficients) ? (; post_loop_scalar_tendencies) :
+                             (; coefficients, post_loop_scalar_tendencies)
+        model = AtmosphereModel(tke_column_grid; dynamics = tke_column_dynamics, closure, tracers = (:ρc, :ρb),
+                                boundary_conditions, forcing, timestepper, timestepper_kwargs)
+        set!(model; ρ = model.dynamics.reference_state.density, θ = 300, u = z -> 0.02z,
+                    ρe = 1e-3, ρc = 1e-3, ρb = 1e-3)
+        for _ in 1:10
+            time_step!(model, 2)
+        end
+        results[post_loop_scalar_tendencies] = (ρe = Array(interior(model.tracers.ρe)),
+                                                ρc = Array(interior(model.tracers.ρc)),
+                                                ρb = Array(interior(model.tracers.ρb)))
+    end
+
+    @test mean(results[true].ρe) > 2e-3
+    @test isapprox(mean(results[true].ρc) - 1e-3, 1e-4 * 20 / 1000; rtol = 1e-6)
+    @test isapprox(mean(results[true].ρb), 1.2e-3; rtol = 1e-6)
+    @test maximum(abs, results[true].ρe .- results[false].ρe) ≤ 1e-10 * maximum(abs, results[false].ρe)
+    @test maximum(abs, results[true].ρc .- results[false].ρc) ≤ 1e-10 * maximum(abs, results[false].ρc)
+    @test maximum(abs, results[true].ρb .- results[false].ρb) ≤ 1e-10 * maximum(abs, results[false].ρb)
+end
+
+@testset "Post-loop closure tuples preserve every closure source" for
+        closure in ((TKEBasedTurbulenceClosure(), ScalarDiffusivity(ν = 1, κ = 1)),
+                    (TKEBasedTurbulenceClosure(), TKEBasedTurbulenceClosure()))
+    results = Dict{Bool, Array}()
+    for post_loop_scalar_tendencies in (false, true)
+        model = AtmosphereModel(tke_column_grid; dynamics = tke_column_dynamics, closure,
+                                timestepper = :AcousticRungeKutta3,
+                                timestepper_kwargs = (; post_loop_scalar_tendencies))
+        set!(model; ρ = model.dynamics.reference_state.density, θ = 300, u = z -> 0.02z, ρe = 1e-3)
+        for _ in 1:10
+            time_step!(model, 2)
+        end
+        results[post_loop_scalar_tendencies] = Array(interior(model.tracers.ρe))
+    end
+    @test mean(results[true]) > 2e-3
+    @test maximum(abs, results[true] .- results[false]) ≤ 1e-10 * maximum(abs, results[false])
+end
+
+@testset "Terrain-following post-loop MIS keeps scalar tendency halos zero and finite" begin
+    z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, 6e3, length = 7)); formulation = LinearDecay())
+    grid = RectilinearGrid(default_arch; size = (4, 6), halo = (3, 3), x = (0, 8e3), z = z_faces,
+                           topology = (Periodic, Flat, Bounded))
+    materialize_terrain!(grid, x -> 200 * exp(-((x - 4e3) / 1.5e3)^2))
+    model = AtmosphereModel(grid; dynamics = tke_column_dynamics, advection = Centered(order = 2),
+                            tracers = :ρc, closure = TKEBasedTurbulenceClosure(),
+                            timestepper = :MultirateInfinitesimalStep,
+                            timestepper_kwargs = (; coefficients = :SSPMIS43))
+    set!(model; ρ = HydrostaticallyBalancedDensity(),
+         θ = (x, z) -> 300 + 1.5 * exp(-((x - 4e3) / 1.5e3)^2 - ((z - 2e3) / 1e3)^2),
+         u = 5, qᵛ = 0.01, ρe = 0.1, ρc = 1e-3)
+    for _ in 1:10
+        time_step!(model, 2)
+    end
+    ts = model.timestepper
+    function halo_is_zero_and_finite(field)
+        a = copy(Array(parent(field)))
+        @test all(isfinite, a)
+        Nx, Ny, Nz = size(field)
+        Hx, Hy, Hz = field.grid.Hx, field.grid.Hy, field.grid.Hz
+        a[Hx+1:Hx+Nx, Hy+1:Hy+Ny, Hz+1:Hz+Nz] .= 0
+        return all(iszero, a)
+    end
+    for name in scalar_prognostic_names(model)
+        @test halo_is_zero_and_finite(ts.Gⁿ[name])
+    end
+    @test halo_is_zero_and_finite(ts.fast_tendency.ρqᵛ)
 end
 
 # A sheared bubble with a diffused, forced, non-uniform tracer with a flux through the bottom, so that every part of

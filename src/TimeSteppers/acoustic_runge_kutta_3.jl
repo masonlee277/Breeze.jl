@@ -234,7 +234,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
-    @noinline compute_closure_tendencies!(model)
+    @noinline compute_closure_tendencies!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
 
     # Base-state part of the IMEX vertical-advection split's implicit half (a no-op unless
     # the thermodynamic scheme is adaptive-implicit); the perturbation part is solved per

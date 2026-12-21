@@ -478,7 +478,9 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 
 # Build the moisture, microphysical and tracer tendencies into `Gⁿ` with `kernel`, then add the
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
-function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
+# With `overwrite_empty = Val(true)`, additive post-loop kernels overwrite scalars that have no
+# pre-loop source; by default (`Val(false)`) additive kernels strictly accumulate onto `Gⁿ`.
+function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel; overwrite_empty = Val(false))
     grid = model.grid
     arch = grid.architecture
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
@@ -497,7 +499,8 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
         common_args...)
 
     Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
-    launch_scalar_tendency!(kernel, arch, grid, Val(moist_name), Gρqᵛᵉ, ρq_args)
+    accumulate = scalar_accumulate(overwrite_empty, model, Val(moist_name))
+    launch_scalar_tendency!(kernel, arch, grid, Val(moist_name), Gρqᵛᵉ, ρq_args, accumulate)
 
     #####
     ##### Tracer density tendencies
@@ -518,7 +521,8 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
             common_args...)
 
         Gρc = getproperty(model.timestepper.Gⁿ, name)
-        launch_scalar_tendency!(kernel, arch, grid, name_val, Gρc, scalar_args)
+        accumulate = scalar_accumulate(overwrite_empty, model, name_val)
+        launch_scalar_tendency!(kernel, arch, grid, name_val, Gρc, scalar_args, accumulate)
     end
 
     #####
@@ -553,12 +557,47 @@ function specific_scalar_fields(model)
     return merge(microphysical_scalars, model.tracers)
 end
 
-# Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
-# `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
-launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+@inline write_tendency!(G, i, j, k, value, ::Val{false}) = (@inbounds G[i, j, k] = value; nothing)
+@inline write_tendency!(G, i, j, k, value, ::Val{true})  = (@inbounds G[i, j, k] += value; nothing)
 
-# Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
-# `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the
+@inline has_flux_bc(::Nothing) = false
+
+@inline function has_flux_bc(bcs::FieldBoundaryConditions)
+    return !(bcs.west isa NotFluxBC && bcs.east isa NotFluxBC &&
+             bcs.south isa NotFluxBC && bcs.north isa NotFluxBC &&
+             bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC)
+end
+
+# Scalar names written by `compute_closure_tendencies!`; closures extending this must honor `overwrite`.
+@inline closure_tendency_names(closure) = ()
+@inline closure_tendency_count(closure, name) = Int(name ∈ closure_tendency_names(closure))
+@inline closure_tendency_count(::Tuple{}, name) = 0
+
+@inline function closure_tendency_count(closures::Tuple, name)
+    return closure_tendency_count(first(closures), name) + closure_tendency_count(Base.tail(closures), name)
+end
+
+@inline function preloop_scalar_sources(model, ::Val{name}) where name
+    flux = has_flux_bc(prognostic_fields(model)[name].boundary_conditions)
+    closures = closure_tendency_count(model.closure, name)
+    return (; has_source = flux || closures > 0, needs_zeroing = flux || closures > 1, closure_overwrites = !flux && closures == 1)
+end
+
+@inline scalar_accumulate(::Val{false}, model, name) = Val(true)
+@inline scalar_accumulate(::Val{true}, model, name) = Val(preloop_scalar_sources(model, name).has_source)
+
+# Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
+# `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`, and `accumulate` is
+# `Val(true)` to add to `Gc` or `Val(false)` to overwrite it.
+launch_scalar_tendency!(kernel, arch, grid, name, Gc, args, accumulate = Val(true)) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+
+function launch_scalar_tendency!(::typeof(add_scalar_tendency!), arch, grid, name, Gc, args, accumulate::Val{A} = Val(true)) where A
+    kernel = A ? add_scalar_tendency! : compute_scalar_tendency!
+    return launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+end
+
+# Adds or assigns the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective
+# part to `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the
 # non-advective part alone: whoever builds with the split evaluates its advective part later.
 struct SplitScalarTendencies{C}
     advective_tendencies :: C
@@ -566,26 +605,27 @@ end
 
 advective_tendency_storage(split::SplitScalarTendencies, ::Val{name}) where name = get(split.advective_tendencies, name, nothing)
 
-launch_scalar_tendency!(split::SplitScalarTendencies, arch, grid, name, Gc, args) =
-    launch_split_scalar_tendency!(advective_tendency_storage(split, name), arch, grid, Gc, args)
-
-launch_split_scalar_tendency!(C, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, add_split_scalar_tendency!, Gc, C, grid, args)
-
-launch_split_scalar_tendency!(::Nothing, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, add_nonadvective_scalar_tendency!, Gc, grid, args)
-
-@kernel function add_split_scalar_tendency!(Gc, C, grid, args)
-    i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        C[i, j, k] = scalar_advective_tendency(i, j, k, grid, args...)
-        Gc[i, j, k] += nonadvective_scalar_tendency(i, j, k, grid, args...)
-    end
+function launch_scalar_tendency!(split::SplitScalarTendencies, arch, grid, name, Gc, args, accumulate = Val(true))
+    return launch_split_scalar_tendency!(advective_tendency_storage(split, name), arch, grid, Gc, args, accumulate)
 end
 
-@kernel function add_nonadvective_scalar_tendency!(Gc, grid, args)
+function launch_split_scalar_tendency!(C, arch, grid, Gc, args, accumulate = Val(true))
+    return launch!(arch, grid, :xyz, compute_split_scalar_tendency!, Gc, C, grid, args, accumulate)
+end
+
+function launch_split_scalar_tendency!(::Nothing, arch, grid, Gc, args, accumulate = Val(true))
+    return launch!(arch, grid, :xyz, compute_nonadvective_scalar_tendency!, Gc, grid, args, accumulate)
+end
+
+@kernel function compute_split_scalar_tendency!(Gc, C, grid, args, accumulate)
     i, j, k = @index(Global, NTuple)
-    @inbounds Gc[i, j, k] += nonadvective_scalar_tendency(i, j, k, grid, args...)
+    @inbounds C[i, j, k] = scalar_advective_tendency(i, j, k, grid, args...)
+    write_tendency!(Gc, i, j, k, nonadvective_scalar_tendency(i, j, k, grid, args...), accumulate)
+end
+
+@kernel function compute_nonadvective_scalar_tendency!(Gc, grid, args, accumulate)
+    i, j, k = @index(Global, NTuple)
+    write_tendency!(Gc, i, j, k, nonadvective_scalar_tendency(i, j, k, grid, args...), accumulate)
 end
 
 # Note: compute_static_energy_tendency! and compute_potential_temperature_tendency!
@@ -667,19 +707,21 @@ such as the shear and buoyancy production of turbulent kinetic energy — to the
 `Gⁿ`. The time steppers call this at the start of every stage, after `compute_flux_bc_tendencies!`.
 A no-op for closures that carry no prognostic.
 """
-compute_closure_tendencies!(model) =
-    compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model)
+function compute_closure_tendencies!(model; overwrite = Val(false))
+    return compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model, overwrite)
+end
 
+compute_closure_tendencies!(Gⁿ, closure_fields, closure, model, overwrite) = compute_closure_tendencies!(Gⁿ, closure_fields, closure, model)
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model) = nothing
 
-compute_closure_tendencies!(Gⁿ, ::Tuple{}, ::Tuple{}, model) = nothing
+compute_closure_tendencies!(Gⁿ, ::Tuple{}, ::Tuple{}, model, overwrite = Val(false)) = nothing
 
-function compute_closure_tendencies!(Gⁿ, closure_fields::Tuple{F, Vararg},
-                                     closures::Tuple{C, Vararg}, model) where {F, C}
-    compute_closure_tendencies!(Gⁿ, first(closure_fields), first(closures), model)
-    compute_closure_tendencies!(Gⁿ, Base.tail(closure_fields), Base.tail(closures), model)
+function compute_closure_tendencies!(Gⁿ, closure_fields::Tuple{F, Vararg}, closures::Tuple{C, Vararg}, model, overwrite = Val(false)) where {F, C}
+    compute_closure_tendencies!(Gⁿ, first(closure_fields), first(closures), model, overwrite)
+    compute_closure_tendencies!(Gⁿ, Base.tail(closure_fields), Base.tail(closures), model, overwrite)
     return nothing
 end
 
-compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model) =
+function compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model, overwrite = Val(false))
     throw(ArgumentError("The numbers of closures and closure fields must match."))
+end

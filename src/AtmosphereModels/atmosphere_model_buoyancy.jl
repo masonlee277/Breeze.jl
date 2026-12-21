@@ -90,6 +90,13 @@ moisture mass fractions come from the microphysics through `grid_moisture_fracti
 with the prognostic specific moisture `qᵛᵉ` (vapor or equilibrium moisture, depending on the
 scheme), and the pressure is the dynamics pressure.
 """
+@inline function density_potential_temperature(T, p, q, pˢᵗ, constants)
+    Rᵐ = mixture_gas_constant(q, constants)
+    Rᵈ = dry_air_gas_constant(constants)
+    cᵖᵈ = constants.dry_air.heat_capacity
+    return Rᵐ / Rᵈ * T * (pˢᵗ / p)^(Rᵈ / cᵖᵈ)
+end
+
 @inline function density_potential_temperature(i, j, k, grid, b::AtmosphereModelBuoyancy, T, qᵛᵉ)
     constants = b.thermodynamic_constants
     dynamics = b.dynamics
@@ -105,9 +112,6 @@ scheme), and the pressure is the dynamics pressure.
 
     pˢᵗ = standard_pressure(dynamics)
     q = grid_moisture_fractions(i, j, k, grid, b.microphysics, ρ, qᵛᵉᵢ, b.microphysical_fields)
-    Rᵐ = mixture_gas_constant(q, constants)
-    Rᵈ = dry_air_gas_constant(constants)
-    cᵖᵈ = constants.dry_air.heat_capacity
 
-    return Rᵐ / Rᵈ * Tᵢ * (pˢᵗ / p)^(Rᵈ / cᵖᵈ)
+    return density_potential_temperature(Tᵢ, p, q, pˢᵗ, constants)
 end

@@ -414,18 +414,26 @@ end
 
 @inline function AM.grid_microphysical_state(i, j, k, grid, p3::P3, μ, ρ, 𝒰, velocities)
     nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
+    FT = typeof(ρ)
     @inbounds begin
         qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
         qʳ  = μ.ρqʳ[i, j, k] / ρ
         nʳ  = μ.ρnʳ[i, j, k] / ρ
-        qⁱ  = μ.ρqⁱ[i, j, k] / ρ
         nⁱ  = μ.ρnⁱ[i, j, k] / ρ
-        qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
     end
-    FT = typeof(ρ)
-    rime_state = consistent_rime_state(p3, qⁱ, @inbounds(μ.ρqᶠ[i, j, k]) / ρ, @inbounds(μ.ρbᶠ[i, j, k]) / ρ)
-    qᶠ  = rime_state.qᶠ
-    bᶠ  = rime_state.bᶠ
+    if p3 isa WarmOnlyP3
+        qⁱ = qʷⁱ = qᶠ = bᶠ = zero(FT)
+    else
+        @inbounds begin
+            qⁱ  = μ.ρqⁱ[i, j, k] / ρ
+            qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
+            ρqᶠ = μ.ρqᶠ[i, j, k]
+            ρbᶠ = μ.ρbᶠ[i, j, k]
+        end
+        rime_state = consistent_rime_state(p3, qⁱ, ρqᶠ / ρ, ρbᶠ / ρ)
+        qᶠ = rime_state.qᶠ
+        bᶠ = rime_state.bᶠ
+    end
     δqᵛ⁺ˡ = grid_vapor_excess(p3.process_rates, μ, i, j, k, ρ)
     nᵃ   = grid_aerosol_number(p3.aerosol, μ, i, j, k, ρ)
     w = interpolate_w_to_center(grid, i, j, k, velocities.w, FT)
@@ -815,6 +823,25 @@ end
     return nothing
 end
 
+@inline function add_p3_tendencies!(G, i, j, k, grid, p3::WarmOnlyP3, result::P3TendencyResult, relaxations, rime)
+    @inbounds begin
+        Gρqᶜˡ = G.ρqᶜˡ[i, j, k] + result.tendency_ρqᶜˡ
+        Gρqʳ  = G.ρqʳ[i, j, k]  + result.tendency_ρqʳ
+        Gρnʳ  = G.ρnʳ[i, j, k]  + result.tendency_ρnʳ + relaxations.rain
+        Gρnⁱ  = G.ρnⁱ[i, j, k]  + result.tendency_ρnⁱ + relaxations.ice
+        Gρqᵛ  = G.ρqᵛ[i, j, k]  + result.tendency_ρqᵛ
+
+        G.ρqᶜˡ[i, j, k] = Gρqᶜˡ
+        G.ρqʳ[i, j, k]  = Gρqʳ
+        G.ρnʳ[i, j, k]  = Gρnʳ
+        G.ρnⁱ[i, j, k]  = Gρnⁱ
+        G.ρqᵛ[i, j, k]  = Gρqᵛ
+    end
+    add_cloud_number_tendency!(G, i, j, k, grid, p3.aerosol, result, relaxations)
+    add_aerosol_tendency!(G, i, j, k, grid, p3.aerosol, result)
+    return nothing
+end
+
 # Match tendency writes to the allocated prognostic fields.
 @inline add_cloud_number_tendency!(G, i, j, k, grid, ::Nothing, result, relaxations) = nothing
 
@@ -969,11 +996,22 @@ end
                                 cloud.μᶜˡ, cloud.λᶜˡ, ν)
 end
 
+@inline function p3_process_properties(p3::WarmOnlyP3, ρ, ℳ::P3MicrophysicalState)
+    FT = typeof(ρ)
+    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    λʳ = (!allow_sparse_branches(ρ) || (ℳ.qʳ > 0) | (ℳ.nʳ > 0)) ?
+        rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates) : p3.process_rates.minimum_rain_slope
+    return P3ProcessProps{FT}(zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
+                              zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
+                              zero(FT), cloud.Nᶜˡ, λʳ)
+end
+
 @inline function p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState)
     FT = typeof(ρ)
     ice = p3_core_ice_properties(p3, ρ, ℳ)
     cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
-    λʳ = rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates)
+    λʳ = (!allow_sparse_branches(ρ) || (ℳ.qʳ > 0) | (ℳ.nʳ > 0)) ?
+        rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates) : p3.process_rates.minimum_rain_slope
     return P3ProcessProps{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,
                               ice.qⁱ_total, ice.nⁱ, ice.nⁱ_diagnostic,
                               ice.nⁱ_minimum_per_mass, ice.nⁱ_maximum_per_mass,

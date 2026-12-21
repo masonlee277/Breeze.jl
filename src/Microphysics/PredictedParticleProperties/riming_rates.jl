@@ -58,16 +58,19 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
 
     qᶜˡ₊ = max(0, qᶜˡ)
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
-    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
 
     active = temperature_active &
              (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
              (qⁱ_total >= p3.minimum_mass_mixing_ratio)
+    if allow_sparse_branches(qᶜˡ) && !active
+        return zero(FT)
+    end
+    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
 
     # Collection rate = E × qc × ni × ρ × rhofaci × ⟨A×𝕎⟩
     rate = ℂʳⁱᵐᵉ₁ * qᶜˡ₊ * nⁱ₊ * ρ * lookups.ρ_correction * collection_kernel
 
-    return ifelse(active, rate, zero(FT))
+    return allow_sparse_branches(qᶜˡ) ? rate : ifelse(active, rate, zero(FT))
 end
 
 """
@@ -199,14 +202,17 @@ PSD-integrated number-weighted kernel.
     ℂʳⁱᵐᵉ₂ = parameters.rain_ice_collection_efficiency
 
     qʳ₊ = max(0, qʳ)
-    nʳ₊ = max(nʳ, p3.minimum_number_mixing_ratio)
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
-    Fˡ = lookups.Fˡ
-    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
 
     active = temperature_active &
              (qʳ₊ >= p3.minimum_mass_mixing_ratio) &
              (qⁱ_total >= p3.minimum_mass_mixing_ratio)
+    if allow_sparse_branches(qʳ) && !active
+        return (zero(FT), zero(FT))
+    end
+    nʳ₊ = max(nʳ, p3.minimum_number_mixing_ratio)
+    Fˡ = lookups.Fˡ
+    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
 
     m_mean = lookups.m_mean
     density_correction = lookups.ρ_correction
@@ -224,7 +230,9 @@ PSD-integrated number-weighted kernel.
     Nʳ₀ = nʳ_bounded * λʳ
     prefactor = ℂʳⁱᵐᵉ₂ * Nʳ₀ * nⁱ₊ * ρ * density_correction
 
-    return (ifelse(active, prefactor * mass_kernel, zero(FT)),
+    return allow_sparse_branches(qʳ) ?
+           (prefactor * mass_kernel, prefactor * number_kernel) :
+           (ifelse(active, prefactor * mass_kernel, zero(FT)),
             ifelse(active, prefactor * number_kernel, zero(FT)))
 end
 

@@ -66,9 +66,15 @@ const Float32FastMathKernels = Union{
     typeof(AtmosphereModels._add_sedimentation_tendency!),
     typeof(AtmosphereModels._implicit_sedimentation_step!),
     typeof(CompressibleEquations._solve_tridiagonal_columns_in_place_z!),
+    typeof(Microphysics.PredictedParticleProperties._p3_warm_tendencies_kernel!),
 }
 
-@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!))
+const P3HeavyKernels = Union{
+    typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!),
+    typeof(Microphysics.PredictedParticleProperties._p3_ice_tendencies_kernel!),
+}
+
+@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::P3HeavyKernels)
     backend = Oceananigans.Architectures.device(arch)
     override_inline = kernel_compile_hints.override_p3_always_inline
     maxregs = kernel_compile_hints.p3_maxregs

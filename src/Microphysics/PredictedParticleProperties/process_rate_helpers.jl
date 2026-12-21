@@ -413,9 +413,9 @@ end
 @inline active_liquid_on_ice(p3, qʷⁱ) = ifelse(tracks_liquid_on_ice(p3.process_rates), qʷⁱ, zero(qʷⁱ))
 
 @inline function mean_total_ice_mass(qⁱ, qʷⁱ, nⁱ, floors)
-    FT = typeof(qⁱ)
-    return safe_divide(max(total_ice_mass(qⁱ, qʷⁱ), FT(floors.mass_scale)),
-                       max(nⁱ, FT(floors.number_scale)),
+    FT = promote_type(typeof(qⁱ), typeof(qʷⁱ), typeof(nⁱ))
+    return safe_divide(max(FT(total_ice_mass(qⁱ, qʷⁱ)), FT(floors.mass_scale)),
+                       max(FT(nⁱ), FT(floors.number_scale)),
                        FT(floors.mass_scale))
 end
 

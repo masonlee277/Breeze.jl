@@ -48,6 +48,9 @@ than a grid-mean vapor state.
     # Conditions for nucleation
     # The supersaturation threshold is inclusive
     nucleation_active = (T < ℂⁿᵘᶜˡ₁) & (Sⁱ >= ℂⁿᵘᶜˡ₂)
+    if allow_sparse_branches(T) && !nucleation_active
+        return zero(FT), zero(FT)
+    end
 
     # Number density of ice-nucleating particles, Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) [1/m³]
     # (Cooper 1986, ℂⁿᵘᶜˡ₅ = 5 m⁻³), capped at ℂⁿᵘᶜˡ₃, and per unit mass nⁱⁿᵖ = Nⁱⁿᵖ / ρ [1/kg]
@@ -123,13 +126,17 @@ gamma PSD the mass (6th moment) rate carries the correction
     parameters = p3.process_rates
 
     q₊ = max(0, q)
-    psd_correction = psd_correction_spherical_volume(μ)
     ℂⁱᵐᵐᶠ₁ = parameters.maximum_immersion_freezing_temperature
     ℂⁱᵐᵐᶠ₂ = parameters.immersion_freezing_coefficient
     ℂⁱᵐᵐᶠ₃ = parameters.immersion_freezing_nucleation_coefficient
 
     freezing_active = (T <= ℂⁱᵐᵐᶠ₁) &
                       (q₊ >= p3.minimum_mass_mixing_ratio)
+    if allow_sparse_branches(q) && !freezing_active
+        return zero(FT), zero(FT)
+    end
+
+    psd_correction = psd_correction_spherical_volume(μ)
 
     supercooling = max(parameters.freezing_temperature - T, zero(FT))
 
@@ -146,7 +153,9 @@ gamma PSD the mass (6th moment) rate carries the correction
         ℂⁱᵐᵐᶠ₃, droplet_volume, ℂⁱᵐᵐᶠ₂, supercooling,
         maximum_multiplier, parameters.floors.divisor)
 
-    return (ifelse(freezing_active, q₊ * psd_correction * freezing_rate, zero(FT)),
+    return allow_sparse_branches(q) ?
+           (q₊ * psd_correction * freezing_rate, n_for_rate * freezing_rate) :
+           (ifelse(freezing_active, q₊ * psd_correction * freezing_rate, zero(FT)),
             ifelse(freezing_active, n_for_rate * freezing_rate, zero(FT)))
 end
 

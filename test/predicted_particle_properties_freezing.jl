@@ -51,9 +51,43 @@ using Breeze.Thermodynamics:
     MoistureMassFractions,
     LiquidIcePotentialTemperatureState
 
-using Oceananigans: CPU, RectilinearGrid
+using KernelAbstractions: @kernel, @index
+using Oceananigans: CPU, RectilinearGrid, CenterField, set!, time_step!, Periodic, Flat, Bounded, UpwindBiased
 using Oceananigans.Fields: interior
-using Oceananigans.Utils: prepare_interpolation
+using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.Utils: launch!, prepare_interpolation
+using Breeze: AtmosphereModel, ReferenceState, AnelasticDynamics, CompressibleDynamics,
+              SplitExplicitTimeDiscretization, WENO, adiabatic_hydrostatic_density
+using Breeze.AtmosphereModels: AtmosphereModels as AM
+using Breeze.Thermodynamics: saturation_specific_humidity, PlanarLiquidSurface,
+                             PlanarIceSurface, with_temperature, density, temperature
+
+@kernel function _check_cached_temperature_parity!(max_T_err, max_rate_err, grid, p3, μ,
+                                                   formulation, dynamics, constants, ρ_field, T_field, velocities)
+    i, j, k = @index(Global, NTuple)
+    inputs = PredictedParticleProperties.p3_grid_process_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
+                                                                constants, ρ_field, velocities)
+    @inbounds T = T_field[i, j, k]
+    T_fresh = temperature(inputs.𝒰, constants)
+    @inbounds max_T_err[i, j, k] = abs(T - T_fresh) / max(abs(T_fresh), one(T))
+
+    rates_cached = compute_p3_process_rates(p3, inputs.ρ, inputs.ℳ, inputs.𝒰, constants,
+                                            inputs.properties, inputs.surface_temperature,
+                                            inputs.temperature_tendency, inputs.pressure_tendency,
+                                            nothing, nothing, T)
+    rates_fresh  = compute_p3_process_rates(p3, inputs.ρ, inputs.ℳ, inputs.𝒰, constants,
+                                            inputs.properties, inputs.surface_temperature,
+                                            inputs.temperature_tendency, inputs.pressure_tendency,
+                                            nothing, nothing, nothing)
+    err = zero(T)
+    err = max(err, abs(rates_cached.condensation - rates_fresh.condensation) / max(abs(rates_fresh.condensation), oftype(T, 1e-20)))
+    err = max(err, abs(rates_cached.deposition - rates_fresh.deposition) / max(abs(rates_fresh.deposition), oftype(T, 1e-20)))
+    err = max(err, abs(rates_cached.autoconversion - rates_fresh.autoconversion) / max(abs(rates_fresh.autoconversion), oftype(T, 1e-20)))
+    err = max(err, abs(rates_cached.cloud_riming - rates_fresh.cloud_riming) / max(abs(rates_fresh.cloud_riming), oftype(T, 1e-20)))
+    err = max(err, abs(rates_cached.rain_evaporation - rates_fresh.rain_evaporation) / max(abs(rates_fresh.rain_evaporation), oftype(T, 1e-20)))
+    err = max(err, abs(rates_cached.complete_melting - rates_fresh.complete_melting) / max(abs(rates_fresh.complete_melting), oftype(T, 1e-20)))
+    @inbounds max_rate_err[i, j, k] = err
+end
 
 @testset "P3 Tabulated and Freezing" begin
 
@@ -719,6 +753,265 @@ using Oceananigans.Utils: prepare_interpolation
 
         total_water_tendency = dqv + dqc + dqr + dqi + dqwi
         @test abs(total_water_tendency) < 1e-15 * ρ
+    end
+
+    @testset "Split warm/ice P3 kernels match monolithic kernel across all regimes [$FT]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        PPP = PredictedParticleProperties
+        constants = ThermodynamicConstants(FT)
+        Nz = 12
+        grid = RectilinearGrid(default_arch, FT; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, 12000))
+        reference = ReferenceState(grid, constants; base_pressure=1e5, potential_temperature=290)
+        dynamics = AnelasticDynamics(reference)
+
+        # Build a 12-level column covering every warm/clear/ice regime:
+        #  1: warm clear air with orphan rain/ice/(cloud) number
+        #  2: warm cloud + rain (warm kernel active)
+        #  3: warm air with zero initial ice but incoming G.ρqⁱ > 0
+        #  4: cold clear air subsaturated over liquid & ice with orphan numbers
+        #  5: cold clear air with Δρqᵛ > 0 (stage start > current)
+        #  6: Channel 1 — deposition nucleation (T = 250 K, qᵛ < qᵛ⁺ˡ, Sⁱ > 0.05)
+        #  7: Channel 2 — cloud immersion freezing (T = 255 K, qᶜˡ > 0, zero ice)
+        #  8: Channel 3 — rain immersion freezing (T = 255 K, qʳ > 0, zero ice)
+        #  9: Channel 4 — clear activation + homogeneous freezing (T = 220 K, qᵛ > qᵛ⁺ˡ, zero ice)
+        # 10: Channel 5 — cloud homogeneous freezing (T = 220 K, qᶜˡ > 0, subsaturated, zero ice)
+        # 11: existing melting wet ice (T = 276 K)
+        # 12: existing supercooled mixed-phase ice (T = 260 K)
+        T_levels = FT.((295, 285, 290, 250, 260, 250, 255, 255, 220, 220, 276, 260))
+
+        for use_aerosol in (false, true)
+            p3 = use_aerosol ?
+                PredictedParticlePropertiesMicrophysics(FT; aerosol=AerosolActivation(AerosolMode(FT); prognostic=true)) :
+                PredictedParticlePropertiesMicrophysics(FT)
+            model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics=p3)
+
+            ρ_ref = vec(Array(interior(AM.total_density(model.dynamics))))
+            T_arr = collect(T_levels)
+            qᵛ_arr = zeros(FT, Nz)
+            qᶜˡ_arr = zeros(FT, Nz)
+            nᶜˡ_arr = zeros(FT, Nz)
+            qʳ_arr = zeros(FT, Nz)
+            nʳ_arr = zeros(FT, Nz)
+            qⁱ_arr = zeros(FT, Nz)
+            nⁱ_arr = zeros(FT, Nz)
+            qᶠ_arr = zeros(FT, Nz)
+            bᶠ_arr = zeros(FT, Nz)
+            qʷⁱ_arr = zeros(FT, Nz)
+
+            for k in 1:Nz
+                pᵣ = Array(interior(reference.pressure))[1, 1, k]
+                Tₖ = T_arr[k]
+                ρₖ = pᵣ / (dry_air_gas_constant(constants) * Tₖ)
+                qᵛ⁺ˡ = saturation_specific_humidity(Tₖ, ρₖ, constants, PlanarLiquidSurface())
+                qᵛ⁺ⁱ = saturation_specific_humidity(Tₖ, ρₖ, constants, PlanarIceSurface())
+                if k == 1
+                    qᵛ_arr[k] = FT(0.5) * qᵛ⁺ˡ
+                    nʳ_arr[k] = FT(1e3)
+                    nⁱ_arr[k] = FT(5e2)
+                    nᶜˡ_arr[k] = FT(1e5)
+                elseif k == 2
+                    qᵛ_arr[k] = FT(1.02) * qᵛ⁺ˡ
+                    qᶜˡ_arr[k] = FT(1e-3)
+                    nᶜˡ_arr[k] = FT(1e8)
+                    qʳ_arr[k] = FT(5e-4)
+                    nʳ_arr[k] = FT(1e4)
+                elseif k == 3
+                    qᵛ_arr[k] = FT(0.5) * qᵛ⁺ˡ
+                elseif k == 4
+                    qᵛ_arr[k] = FT(0.5) * qᵛ⁺ⁱ
+                    nʳ_arr[k] = FT(2e3)
+                    nⁱ_arr[k] = FT(8e2)
+                    nᶜˡ_arr[k] = FT(2e5)
+                elseif k == 5
+                    qᵛ_arr[k] = FT(0.8) * qᵛ⁺ⁱ
+                elseif k == 6
+                    # Deposition nucleation: subsaturated over liquid, supersaturated over ice (> 5%)
+                    qᵛ_arr[k] = FT(0.5) * (FT(1.1) * qᵛ⁺ⁱ + qᵛ⁺ˡ)
+                elseif k == 7
+                    qᵛ_arr[k] = FT(0.95) * qᵛ⁺ˡ
+                    qᶜˡ_arr[k] = FT(1e-3)
+                    nᶜˡ_arr[k] = FT(1e8)
+                elseif k == 8
+                    qᵛ_arr[k] = FT(0.95) * qᵛ⁺ˡ
+                    qʳ_arr[k] = FT(5e-4)
+                    nʳ_arr[k] = FT(1e4)
+                elseif k == 9
+                    qᵛ_arr[k] = FT(1.05) * qᵛ⁺ˡ
+                elseif k == 10
+                    qᵛ_arr[k] = FT(0.9) * qᵛ⁺ˡ
+                    qᶜˡ_arr[k] = FT(5e-4)
+                    nᶜˡ_arr[k] = FT(1e8)
+                elseif k == 11
+                    qᵛ_arr[k] = FT(0.9) * qᵛ⁺ˡ
+                    qⁱ_arr[k] = FT(2e-4)
+                    qʷⁱ_arr[k] = FT(5e-5)
+                    qᶠ_arr[k] = FT(1e-4)
+                    bᶠ_arr[k] = qᶠ_arr[k] / FT(400)
+                    nⁱ_arr[k] = FT(1e4)
+                elseif k == 12
+                    qᵛ_arr[k] = FT(1.01) * qᵛ⁺ˡ
+                    qᶜˡ_arr[k] = FT(5e-4)
+                    nᶜˡ_arr[k] = FT(1e8)
+                    qʳ_arr[k] = FT(2e-4)
+                    nʳ_arr[k] = FT(5e3)
+                    qⁱ_arr[k] = FT(2e-4)
+                    qᶠ_arr[k] = FT(5e-5)
+                    bᶠ_arr[k] = qᶠ_arr[k] / FT(400)
+                    nⁱ_arr[k] = FT(1e4)
+                end
+            end
+
+            to3d(v) = reshape(v, 1, 1, Nz)
+            set!(model; T=to3d(T_arr), qᵛ=to3d(qᵛ_arr), qᶜˡ=to3d(qᶜˡ_arr),
+                        qʳ=to3d(qʳ_arr), nʳ=to3d(nʳ_arr),
+                        qⁱ=to3d(qⁱ_arr), nⁱ=to3d(nⁱ_arr),
+                        qᶠ=to3d(qᶠ_arr), bᶠ=to3d(bᶠ_arr), qʷⁱ=to3d(qʷⁱ_arr))
+            if use_aerosol
+                set!(model; nᶜˡ=to3d(nᶜˡ_arr), nᵃ=FT(5e8))
+            end
+            update_state!(model)
+
+            p3_dev = model.microphysics
+            ρ_field = AM.total_density(model.dynamics)
+            μ_fields = PPP.p3_process_rate_fields(p3_dev, model.microphysical_fields)
+            vertical_velocity = (; w = model.velocities.w)
+            condensation_fields = PPP.subgrid_supersaturation_fields(p3_dev.condensation, model)
+
+            tendency_names = keys(PPP.p3_tendency_fields(model.timestepper.Gⁿ, p3_dev))
+
+            for known_stage in (false, true)
+                G_split = NamedTuple{tendency_names}(ntuple(_ -> CenterField(grid), length(tendency_names)))
+                G_mono = NamedTuple{tendency_names}(ntuple(_ -> CenterField(grid), length(tendency_names)))
+
+                if known_stage
+                    # Seed incoming G.ρqⁱ > 0 at warm level k = 3
+                    g_qi_init = zeros(FT, 1, 1, Nz)
+                    g_qi_init[1, 1, 3] = FT(1e-5)
+                    copyto!(interior(G_split.ρqⁱ), g_qi_init)
+                    copyto!(interior(G_mono.ρqⁱ), g_qi_init)
+
+                    # Build known stage with Δρqᵛ > 0 at cold clear level k = 5
+                    stage_start_fields = NamedTuple{tendency_names}(ntuple(length(tendency_names)) do idx
+                        name = tendency_names[idx]
+                        f = CenterField(grid)
+                        src = name === :ρqᵛ ? model.moisture_density : getproperty(model.microphysical_fields, name)
+                        copyto!(interior(f), interior(src))
+                        f
+                    end)
+                    qv_start = Array(interior(stage_start_fields.ρqᵛ))
+                    qv_start[1, 1, 5] += FT(5e-4) * ρ_ref[5]
+                    copyto!(interior(stage_start_fields.ρqᵛ), qv_start)
+
+                    stage_current = merge((; ρqᵛ = model.moisture_density),
+                                          NamedTuple{filter(!=(:ρqᵛ), tendency_names)}(
+                                              Tuple(getproperty(model.microphysical_fields, n) for n in tendency_names if n !== :ρqᵛ)))
+                    stage = AM.StageStart(stage_start_fields, stage_current, true, FT(10))
+                else
+                    stage = AM.StageStart(model, fields -> PPP.p3_tendency_fields(fields, p3_dev))
+                end
+
+                PPP.compute_p3_surface_temperature!(model.microphysical_fields.surface_temperature, model.temperature, grid)
+
+                # Launch split kernels (warm + ice)
+                warm_G = PPP.p3_warm_tendency_fields(G_split, p3_dev)
+                warm_stage = known_stage ?
+                    AM.StageStart(PPP.p3_warm_tendency_fields(stage.initial, p3_dev),
+                                  PPP.p3_warm_tendency_fields(stage.current, p3_dev), true, stage.Δt) :
+                    AM.StageStart(model, fields -> PPP.p3_warm_tendency_fields(fields, p3_dev))
+                warm_μ = PPP.p3_warm_microphysical_fields(p3_dev, model.microphysical_fields)
+
+                launch!(default_arch, grid, :xyz, PPP._p3_warm_tendencies_kernel!,
+                        warm_G, warm_stage, warm_μ, model.formulation, model.dynamics, grid,
+                        model.thermodynamic_constants, PPP.warm_only_p3(p3_dev), ρ_field,
+                        model.temperature, vertical_velocity, condensation_fields)
+                launch!(default_arch, grid, :xyz, PPP._p3_ice_tendencies_kernel!,
+                        G_split, stage, μ_fields, model.formulation, model.dynamics, grid,
+                        model.thermodynamic_constants, p3_dev, ρ_field,
+                        model.temperature, vertical_velocity, condensation_fields)
+
+                # Launch monolithic reference kernel
+                launch!(default_arch, grid, :xyz, PPP._p3_add_tendencies_kernel!,
+                        G_mono, stage, μ_fields, model.formulation, model.dynamics, grid,
+                        model.thermodynamic_constants, p3_dev, ρ_field,
+                        model.temperature, vertical_velocity, condensation_fields)
+
+                for name in tendency_names
+                    a = vec(Array(interior(getproperty(G_split, name))))
+                    b = vec(Array(interior(getproperty(G_mono, name))))
+                    # Clear-air unknown-stage relaxation computes -ρn/τ vs -ρ*((ρn/ρ)/τ) (1 ULP in Float32);
+                    # every non-clear level is bit-exact.
+                    @test isapprox(a, b; atol=zero(FT), rtol=4eps(FT))
+                    for k in (2, 3, 5, 6, 7, 8, 9, 10, 11, 12)
+                        @test a[k] == b[k]
+                    end
+                end
+
+                # Confirm non-vacuity: every one of the 5 zero-initial-ice creation channels creates ice,
+                # clear air relaxes orphan numbers, and warm cloud+rain is active.
+                g_qi = vec(Array(interior(G_split.ρqⁱ)))
+                g_ni = vec(Array(interior(G_split.ρnⁱ)))
+                g_nr = vec(Array(interior(G_split.ρnʳ)))
+                for k in (6, 7, 8, 9, 10)
+                    @test g_qi[k] > 0
+                    @test g_ni[k] > 0
+                end
+                @test g_nr[1] < 0
+                @test g_ni[1] < 0
+                @test g_nr[4] < 0
+                @test g_ni[4] < 0
+                if use_aerosol && known_stage
+                    g_ncl = vec(Array(interior(G_split.ρnᶜˡ)))
+                    @test g_ncl[1] < 0
+                    @test g_ncl[4] < 0
+                end
+                @test vec(Array(interior(G_split.ρqʳ)))[2] != 0
+            end
+        end
+    end
+
+    @testset "Cached-temperature P3 tendencies match re-inverted temperature on CompressibleDynamics [$FT]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        PPP = PredictedParticleProperties
+        constants = ThermodynamicConstants(FT)
+        grid = RectilinearGrid(default_arch, FT; size=(4, 8), halo=(3, 3), x=(0, 4000), z=(0, 8000),
+                               topology=(Periodic, Flat, Bounded))
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+
+        stepper_configs = (
+            (:AcousticRungeKutta3, NamedTuple()),
+            (:MultirateInfinitesimalStep, (; coefficients = :SSPMIS43)),
+        )
+
+        for (timestepper, timestepper_kwargs) in stepper_configs
+            dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=FT(295))
+            model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics=p3,
+                                    timestepper, timestepper_kwargs,
+                                    scalar_advection = UpwindBiased(FT; order=1))
+            set!(model; ρ = (x, z) -> adiabatic_hydrostatic_density(z, FT(1e5), FT(295), FT(1e5), constants),
+                        θ = (x, z) -> FT(295) + FT(3) * exp(-((x - FT(2000))^2 + (z - FT(2000))^2) / FT(1500)^2),
+                        qᵛ = (x, z) -> FT(0.012) * exp(-z / FT(3500)),
+                        qᶜˡ = (x, z) -> z > FT(1500) && z < FT(6000) ? FT(5e-4) : zero(FT),
+                        qⁱ = (x, z) -> z > FT(4500) ? FT(1e-4) : zero(FT),
+                        nⁱ = (x, z) -> z > FT(4500) ? FT(1e4) : zero(FT))
+
+            for _ in 1:2
+                time_step!(model, FT(5))
+            end
+
+            p3_dev = model.microphysics
+            μ_fields = PPP.p3_process_rate_fields(p3_dev, model.microphysical_fields)
+            PPP.compute_p3_surface_temperature!(model.microphysical_fields.surface_temperature, model.temperature, grid)
+            max_T_err = CenterField(grid)
+            max_rate_err = CenterField(grid)
+            launch!(default_arch, grid, :xyz, _check_cached_temperature_parity!,
+                    max_T_err, max_rate_err, grid, p3_dev, μ_fields,
+                    model.formulation, model.dynamics, model.thermodynamic_constants,
+                    AM.total_density(model.dynamics), model.temperature, (; w = model.velocities.w))
+
+            @test maximum(Array(interior(max_T_err))) <= 10eps(FT)
+            rate_tolerance = FT === Float32 ? FT(1e-4) : 100eps(FT)
+            @test maximum(Array(interior(max_rate_err))) <= rate_tolerance
+        end
     end
 
 end

@@ -2820,4 +2820,94 @@ end
         @test rates_tab.rain_evaporation > 0
         @test isfinite(rates_tab.rain_evaporation)
     end
+
+    @testset "Sub-qmin shedding at freezing temperature uses real ice lookups [$FT]" for FT in test_float_types()
+        # Finding #1 regression: at T == T₀ with 0 < qⁱ + qʷⁱ < minimum_mass_mixing_ratio,
+        # qʷⁱ > 0, nⁱ > 0, and qᶠ >= minimum_mass_mixing_ratio (clipped to qⁱ so Fᶠ == 1),
+        # shedding is active and must read the real Table-1 bracket rather than empty_ice_lookups.
+        PPP = PredictedParticleProperties
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        constants = ThermodynamicConstants(FT)
+        parameters = p3.process_rates
+
+        ρ = one(FT)
+        T = parameters.freezing_temperature
+        P = FT(100000)
+        qⁱ = FT(4e-15)
+        qʷⁱ = FT(4e-15)
+        nⁱ = FT(1e-9)
+        qᶠ = FT(1e-13)
+        bᶠ = qᶠ / FT(400)
+        qᵛ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
+        q = MoistureMassFractions(qᵛ, qʷⁱ, qⁱ)
+        𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, P, P), T, constants)
+        ℳ = P3MicrophysicalState(zero(FT), FT(p3.cloud.number_concentration), zero(FT), zero(FT),
+                                 qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, zero(FT), zero(FT), zero(FT))
+
+        properties = PPP.p3_process_properties(p3, ρ, ℳ)
+        @test properties.Fᶠ > 0
+        @test properties.nⁱ > 0
+        @test qⁱ + qʷⁱ < p3.minimum_mass_mixing_ratio
+
+        real_lookups = PPP.p3_ice_lookups(p3, qⁱ, qʷⁱ, properties.nⁱ, properties.Fᶠ, properties.Fˡ, properties.ρᶠ, ρ)
+        expected_shedding = PPP.shedding_rate(p3, qʷⁱ, properties.nⁱ, properties.Fᶠ, properties.Fˡ, real_lookups)
+        @test expected_shedding > 0
+
+        rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, properties, T, zero(FT), zero(FT))
+        @test rates.shedding == expected_shedding
+    end
+
+    @testset "Mixed-precision compute_p3_process_rates infers concrete lookup types" begin
+        PPP = PredictedParticleProperties
+        p3 = PredictedParticlePropertiesMicrophysics(Float64)
+        constants = ThermodynamicConstants(Float32)
+        ρ = Float32(1)
+        T = Float32(280)
+        P = Float32(95000)
+        qᵛ = Float32(0.004)
+        z = zero(Float32)
+
+        for qⁱ in (z, Float32(1e-4))
+            q = MoistureMassFractions(qᵛ, z, qⁱ)
+            𝒰 = with_temperature(LiquidIcePotentialTemperatureState(z, q, Float32(1e5), P), T, constants)
+            ℳ = P3MicrophysicalState(z, Float32(p3.cloud.number_concentration), z, z,
+                                     qⁱ, qⁱ > 0 ? Float32(1e4) : z, z, z, z, z, z, z)
+            rates_no_props = @inferred compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
+            @test rates_no_props isa P3ProcessRates{Float32}
+            properties = PPP.p3_process_properties(p3, ρ, ℳ)
+            rates_with_props = @inferred compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, properties)
+            @test rates_with_props isa P3ProcessRates{Float32}
+        end
+    end
+
+    @testset "p3_process_properties rain slope matches rain_slope_parameter [$FT]" for FT in test_float_types()
+        PPP = PredictedParticleProperties
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        warm_p3 = PPP.warm_only_p3(p3)
+        parameters = p3.process_rates
+        ρ = one(FT)
+        z = zero(FT)
+
+        cases = ((z, z, parameters.minimum_rain_slope),
+                 (z, FT(1e4), parameters.maximum_rain_slope),
+                 (FT(1e-15), FT(1e-10), nothing),
+                 (FT(1e-15), FT(1e3), parameters.maximum_rain_slope),
+                 (FT(1e-3), FT(1e4), nothing))
+
+        for (qʳ, nʳ, expected_bound) in cases
+            ℳ = P3MicrophysicalState(z, FT(p3.cloud.number_concentration), qʳ, nʳ,
+                                     z, z, z, z, z, z, z, z)
+            λ_expected = clamp(PPP.unbounded_rain_slope_parameter(qʳ, nʳ, parameters),
+                               parameters.minimum_rain_slope, parameters.maximum_rain_slope)
+            λ_direct = PPP.rain_slope_parameter(qʳ, nʳ, parameters)
+            @test λ_direct == λ_expected
+            if !isnothing(expected_bound)
+                @test λ_direct == expected_bound
+            end
+            for scheme in (p3, warm_p3)
+                props = PPP.p3_process_properties(scheme, ρ, ℳ)
+                @test props.λʳ == λ_direct
+            end
+        end
+    end
 end

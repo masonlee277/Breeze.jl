@@ -95,7 +95,7 @@ end
     @inbounds begin
         ρ = ρ_field[i, j, k]
         qᵛᵉ = μ.qᵛ[i, j, k]
-        surface_temperature = μ.surface_temperature[i, j, 1]
+        surface_temperature = p3 isa WarmOnlyP3 ? zero(ρ) : μ.surface_temperature[i, j, 1]
 
         ℳ = AM.grid_microphysical_state(i, j, k, grid, p3, μ, ρ, nothing, velocities)
         q = AM.moisture_fractions(p3, ℳ, qᵛᵉ)
@@ -114,20 +114,19 @@ end
     return (; ρ, ℳ, 𝒰, properties, surface_temperature, temperature_tendency, pressure_tendency)
 end
 
-@kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field, velocities,
-                                            condensation_fields)
-    i, j, k = @index(Global, NTuple)
-
+@inline function add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                         ρ_field, temperature_field, velocities, condensation_fields)
     inputs = p3_grid_process_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
                                     constants, ρ_field, velocities)
 
     # Statistics of the `condensation` option; `nothing` for `GridMeanCondensation`
     statistics = subgrid_supersaturation_statistics(i, j, k, grid, p3.condensation, condensation_fields)
 
+    T = @inbounds temperature_field[i, j, k]
     rates = compute_p3_process_rates(p3, inputs.ρ, inputs.ℳ, inputs.𝒰, constants, inputs.properties,
                                      inputs.surface_temperature, inputs.temperature_tendency,
                                      inputs.pressure_tendency, statistics,
-                                     GridLiquidRelaxationStage(i, j, k, G, stage))
+                                     GridLiquidRelaxationStage(i, j, k, G, stage), T)
 
     # Scale every transfer to what the coming stage leaves of the species it draws on.
     φ = p3_sink_fractions(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ, inputs.properties, rates)
@@ -142,9 +141,154 @@ end
     relaxations = p3_number_relaxations(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ,
                                         inputs.properties, rates, result)
 
-    rime = p3_rime_limits(i, j, k, G, stage, result)
+    rime = p3 isa WarmOnlyP3 ? P3RimeLimits(zero(inputs.ρ), zero(inputs.ρ)) : p3_rime_limits(i, j, k, G, stage, result)
 
     add_p3_tendencies!(G, i, j, k, grid, p3, result, relaxations, rime)
+    return nothing
+end
+
+@kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
+                                            temperature_field, velocities, condensation_fields)
+    i, j, k = @index(Global, NTuple)
+    add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                            ρ_field, temperature_field, velocities, condensation_fields)
+end
+
+@inline function p3_ice_temperature_gate(parameters)
+    return max(parameters.freezing_temperature,
+               parameters.ice_nucleation_temperature_threshold,
+               parameters.maximum_immersion_freezing_temperature,
+               parameters.homogeneous_freezing_temperature)
+end
+
+@inline p3_activation_supersaturation_threshold(::Nothing, parameters) = parameters.activation_supersaturation_threshold
+@inline p3_activation_supersaturation_threshold(aerosol::AerosolActivation, parameters) = aerosol.activation_supersaturation_threshold
+
+# True when a condensate-free cell is subsaturated over liquid with no liquid stage remainder
+# or activation trigger; also returns `(ρᵗʰ, qᵛ⁺ˡ)` so cold cells can check ice nucleation.
+@inline function p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+    FT = typeof(ρ)
+    parameters = p3.process_rates
+    stage_known = AM.stage_interval_is_known(stage)
+    if !(p3.condensation isa GridMeanCondensation) || (!stage_known && !isnothing(p3.aerosol))
+        return false, zero(FT), zero(FT)
+    end
+    @inbounds begin
+        ρqᶜˡ = μ.ρqᶜˡ[i, j, k]
+        ρqʳ = μ.ρqʳ[i, j, k]
+    end
+    if (ρqᶜˡ != 0) | (ρqʳ != 0)
+        return false, zero(FT), zero(FT)
+    end
+    if stage_known
+        ρq̃ᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ))
+        ρq̃ʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))
+        Δρqᵛ = AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - @inbounds(stage.current.ρqᵛ[i, j, k])
+        if (ρq̃ᶜˡ != 0) | (ρq̃ʳ > 0) | (Δρqᵛ > 0)
+            return false, zero(FT), zero(FT)
+        end
+    end
+    q = MoistureMassFractions(qᵛ, zero(FT), zero(FT))
+    𝒰 = AM.diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, q)
+    ρᵗʰ = density(𝒰, constants, T)
+    qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
+    clear = (qᵛ <= qᵛ⁺ˡ) & (p3_activation_supersaturation_threshold(p3.aerosol, parameters) >= 0)
+    return clear, ρᵗʰ, qᵛ⁺ˡ
+end
+
+# True when any ice-phase process rate, ice-table lookup, or rime limit can be nonzero.
+@inline function p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+    FT = typeof(ρ)
+    parameters = p3.process_rates
+    @inbounds begin
+        ρqⁱ = μ.ρqⁱ[i, j, k]
+        ρqʷⁱ = μ.ρqʷⁱ[i, j, k]
+    end
+    if (ρqⁱ != 0) | (ρqʷⁱ != 0)
+        return true
+    end
+
+    if AM.stage_interval_is_known(stage)
+        ρq̃ⁱ = max(0, AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ))) +
+               ifelse(tracks_liquid_on_ice(parameters),
+                      max(0, AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ))),
+                      zero(FT))
+        if ρq̃ⁱ > 0
+            return true
+        end
+    end
+
+    if T > p3_ice_temperature_gate(parameters)
+        return false
+    end
+
+    clear, ρᵗʰ, qᵛ⁺ˡ = p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+    clear || return true
+
+    if T < parameters.ice_nucleation_temperature_threshold
+        qᵛ⁺ⁱ = p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, parameters.freezing_temperature, qᵛ⁺ˡ)
+        Sⁱ = (qᵛ - qᵛ⁺ⁱ) / max(qᵛ⁺ⁱ, parameters.floors.saturation_mass_fraction)
+        if Sⁱ >= parameters.ice_nucleation_supersaturation_threshold
+            return true
+        end
+    end
+
+    return false
+end
+
+@inline function relax_zero_mass_number!(i, j, k, tendency, stage, name, τ, current_density, clamp_nonnegative)
+    if AM.stage_interval_is_known(stage)
+        ρñ = AM.stage_remainder(i, j, k, tendency, stage, name)
+        ρñ != 0 && (@inbounds tendency[i, j, k] -= ρñ / (τ + stage.Δt))
+    else
+        value = clamp_nonnegative ? max(0, current_density) : current_density
+        value != 0 && (@inbounds tendency[i, j, k] -= value / τ)
+    end
+    return nothing
+end
+
+@kernel function _p3_warm_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
+                                             temperature_field, velocities, condensation_fields)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = ρ_field[i, j, k]
+        T = temperature_field[i, j, k]
+        qᵛ = μ.qᵛ[i, j, k]
+    end
+    if !p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+        parameters = p3.process_rates
+        is_clear = T <= p3_ice_temperature_gate(parameters) ||
+                   first(p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G))
+        if is_clear
+            τ = parameters.sink_limiting_timescale
+            @inbounds begin
+                ρnʳ = μ.ρnʳ[i, j, k]
+                ρnⁱ = μ.ρnⁱ[i, j, k]
+            end
+            relax_zero_mass_number!(i, j, k, G.ρnʳ, stage, Val(:ρnʳ), τ, ρnʳ, false)
+            relax_zero_mass_number!(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ), τ, ρnⁱ, true)
+            if p3.aerosol isa AerosolActivation && AM.stage_interval_is_known(stage)
+                relax_zero_mass_number!(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), τ, zero(ρ), false)
+            end
+        else
+            add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                    ρ_field, temperature_field, velocities, condensation_fields)
+        end
+    end
+end
+
+@kernel function _p3_ice_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
+                                            temperature_field, velocities, condensation_fields)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = ρ_field[i, j, k]
+        T = temperature_field[i, j, k]
+        qᵛ = μ.qᵛ[i, j, k]
+    end
+    if p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+        add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                ρ_field, temperature_field, velocities, condensation_fields)
+    end
 end
 
 @inline stage_vapor_excess_tendency(::ProcessRate{FT, DiagnosticVaporExcess}, inputs, stage, constants,
@@ -359,9 +503,6 @@ end
                                          ρ * rates.rain_evaporation_number, ρ * rain_number_loss)
 
     φⁿᶜˡ = cloud_number_sink_fraction(i, j, k, G, stage, p3.aerosol, p3, ρ, ℳ, properties, rates)
-    φⁱ = patankar_sink_fraction(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ), ρ * ice_loss)
-    φⁿⁱ = patankar_sink_fraction(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ), ρ * ice_number_loss)
-    φʷⁱ = patankar_sink_fraction(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), ρ * coating_loss)
 
     # The number-only sinks, floored at the fewest particles that can carry the mass the stage
     # and the mass sinks leave. A loss `L` that is weighted by `φ` leaves `c̃ - φ Δt L` of the
@@ -377,6 +518,16 @@ end
                Δt * ρ * (min(κʳ, κⁿʳ) * rates.rain_evaporation_number +
                          min(φʳ, φⁿʳ) * rain_number_loss_with_mass)
     φˢᶜ = floored_sink_fraction(φⁿʳ, ρnʳ_left, ρnʳ_min, Δt, ρ * rates.rain_self_collection, known)
+    φᵃ = aerosol_sink_fraction(i, j, k, G, stage, p3.aerosol, ρ * rates.ccn_activation_number)
+
+    if p3 isa WarmOnlyP3
+        return P3SinkFractions(φᵛ, φᶜˡ, φʳ, φⁿᶜˡ, one(ρ), zero(ρ), φⁿʳ, one(ρ), one(ρ), one(ρ),
+                               φᵃ, κᵛ, κᶜˡ, κʳ, κⁿʳ, φˢᶜ, one(ρ))
+    end
+
+    φⁱ = patankar_sink_fraction(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ), ρ * ice_loss)
+    φⁿⁱ = patankar_sink_fraction(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ), ρ * ice_number_loss)
+    φʷⁱ = patankar_sink_fraction(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), ρ * coating_loss)
 
     # The ice mass that sets the size bound includes the liquid coating where it is tracked.
     ρqʷⁱ_left = max(0, AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ))) -
@@ -407,8 +558,7 @@ end
 
     return P3SinkFractions(
         φᵛ, φᶜˡ, φʳ, φⁿᶜˡ, φˢᵖˡ, excess, φⁿʳ, φⁱ, φⁿⁱ, φʷⁱ,
-        aerosol_sink_fraction(i, j, k, G, stage, p3.aerosol, ρ * rates.ccn_activation_number),
-        κᵛ, κᶜˡ, κʳ, κⁿʳ, φˢᶜ, φᵃᵍᵍ)
+        φᵃ, κᵛ, κᶜˡ, κʳ, κⁿʳ, φˢᶜ, φᵃᵍᵍ)
 end
 
 @inline cloud_number_sink_fraction(i, j, k, G, stage, ::Nothing, p3, ρ, ℳ, properties, rates) = one(ρ)
@@ -645,13 +795,17 @@ end
     # Ice: the λ limiter bounds the number per unit of total ice mass (with the liquid coating
     # where it is tracked), and the number density is capped.
     ice_explicit = ρ * (rates.ice_number_correction - rates.ni_limit)
-    ρq̃ⁱ = max(0, stage_remainder_with(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ), result.tendency_ρqⁱ))
-    ρq̃ʷⁱ = max(0, stage_remainder_with(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), result.tendency_ρqʷⁱ))
-    ρq̃ⁱ = ρq̃ⁱ + ifelse(liquid_fraction_routing_active(parameters), ρq̃ʷⁱ, zero(ρ))
     ρñⁱ = stage_remainder_with(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ), result.tendency_ρnⁱ - ice_explicit)
-    ice_upper = min(maximum_ice_number(properties.nⁱ_maximum_per_mass, ρq̃ⁱ),
-                    FT(parameters.maximum_ice_number_density))
-    ice_lower = min(properties.nⁱ_minimum_per_mass * ρq̃ⁱ, ice_upper)
+    if p3 isa WarmOnlyP3
+        ice_lower = ice_upper = zero(ρ)
+    else
+        ρq̃ⁱ = max(0, stage_remainder_with(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ), result.tendency_ρqⁱ))
+        ρq̃ʷⁱ = max(0, stage_remainder_with(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), result.tendency_ρqʷⁱ))
+        ρq̃ⁱ = ρq̃ⁱ + ifelse(liquid_fraction_routing_active(parameters), ρq̃ʷⁱ, zero(ρ))
+        ice_upper = min(maximum_ice_number(properties.nⁱ_maximum_per_mass, ρq̃ⁱ),
+                        FT(parameters.maximum_ice_number_density))
+        ice_lower = min(properties.nⁱ_minimum_per_mass * ρq̃ⁱ, ice_upper)
+    end
     ice = bounded_number_relaxation(ρñⁱ, ice_lower, ice_upper, ice_explicit, τ, stage)
 
     cloud = p3_cloud_number_relaxation(i, j, k, G, stage, p3, p3.aerosol, ρ, ℳ, properties, rates, result, τ)
@@ -732,23 +886,60 @@ function p3_kernel_microphysics(p3::P3)
         p3.aerosol, p3.warm_rain_scheme, p3.condensation)
 end
 
+@inline function p3_warm_tendency_fields(G, p3::P3)
+    return merge((; G.ρqᵛ, G.ρqᶜˡ, G.ρqʳ, G.ρnʳ, G.ρqⁱ, G.ρnⁱ, G.ρqʷⁱ),
+                 p3_aerosol_tendency_fields(G, p3.aerosol))
+end
+
+@inline function p3_warm_microphysical_fields(p3::P3, μ)
+    return merge((; μ.ρqᶜˡ, μ.ρqʳ, μ.ρnʳ, μ.ρqⁱ, μ.ρnⁱ, μ.ρqʷⁱ, μ.qᵛ),
+                 p3_aerosol_tendency_fields(μ, p3.aerosol))
+end
+
+@inline function warm_only_p3(p3::P3)
+    return PredictedParticlePropertiesMicrophysics(
+        p3.minimum_mass_mixing_ratio, p3.minimum_number_mixing_ratio, nothing, p3.rain, p3.cloud,
+        p3.process_rates, p3.precipitation_boundary_condition, p3.negative_moisture_correction,
+        p3.aerosol, p3.warm_rain_scheme, p3.condensation)
+end
+
 function AM.compute_microphysical_tendencies!(p3::P3, model)
     grid = model.grid
     arch = grid.architecture
     μ = model.microphysical_fields
-
     ρ_field = AM.total_density(model.dynamics)
+    temperature_field = model.temperature
+    condensation_fields = subgrid_supersaturation_fields(p3.condensation, model)
 
-    compute_p3_surface_temperature!(μ.surface_temperature, model.temperature, grid)
+    compute_p3_surface_temperature!(μ.surface_temperature, temperature_field, grid)
 
+    tendency_fields = p3_tendency_fields(model.timestepper.Gⁿ, p3)
     stage = AM.StageStart(model, fields -> p3_tendency_fields(fields, p3))
+    microphysical_fields = p3_process_rate_fields(p3, μ)
+    vertical_velocity = (; w = model.velocities.w)
 
-    launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
-            p3_tendency_fields(model.timestepper.Gⁿ, p3), stage,
-            μ, model.formulation, model.dynamics, grid,
-            model.thermodynamic_constants, p3_kernel_microphysics(p3), ρ_field,
-            model.velocities,
-            subgrid_supersaturation_fields(p3.condensation, model))
+    kernel_p3 = p3_kernel_microphysics(p3)
+
+    if !(child_architecture(arch) isa ReactantState) && p3.process_rates isa ProcessRate{<:Any, DiagnosticVaporExcess}
+        warm_tendencies = p3_warm_tendency_fields(model.timestepper.Gⁿ, p3)
+        warm_stage = AM.StageStart(model, fields -> p3_warm_tendency_fields(fields, p3))
+        warm_fields = p3_warm_microphysical_fields(p3, μ)
+
+        launch!(arch, grid, :xyz, _p3_warm_tendencies_kernel!,
+                warm_tendencies, warm_stage, warm_fields, model.formulation, model.dynamics, grid,
+                model.thermodynamic_constants, warm_only_p3(p3), ρ_field,
+                temperature_field, vertical_velocity, condensation_fields)
+
+        launch!(arch, grid, :xyz, _p3_ice_tendencies_kernel!,
+                tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
+                model.thermodynamic_constants, kernel_p3, ρ_field,
+                temperature_field, vertical_velocity, condensation_fields)
+    else
+        launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
+                tendency_fields, stage, microphysical_fields, model.formulation, model.dynamics, grid,
+                model.thermodynamic_constants, kernel_p3, ρ_field,
+                temperature_field, vertical_velocity, condensation_fields)
+    end
 
     return nothing
 end

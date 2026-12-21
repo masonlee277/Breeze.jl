@@ -39,6 +39,77 @@ const LOG_MASS_MAX = 60 * 0.1 * log10(800) - 18
 const LOG_LAMBDA_R_MIN = -log10(1.24^30 * 10e-6)
 const LOG_LAMBDA_R_MAX = -log10(1.24^1 * 10e-6)
 
+# Column order of the 21 ice integrals in Table 1 and the 2 rain-ice integrals in Table 2.
+# Column 4 (`cloud_collection`) is the ice-cloud-water sweep-out integral ∫ 𝕎(D) A(D) N'(D) dD;
+# ice-rain collection requires `λʳ` and lives in Table 2.
+const TABLE_1_COLUMN_NAMES = (
+    :number_weighted, :mass_weighted, :aggregation, :cloud_collection,
+    :ventilation, :effective_radius, :small_q, :large_q,
+    :reflectivity, :enhanced_ventilation, :mean_diameter, :mean_density,
+    :slope_parameter, :shape_parameter,
+    :small_ice_ventilation_constant, :small_ice_ventilation_reynolds,
+    :large_ice_ventilation_constant, :large_ice_ventilation_reynolds,
+    :shedding,
+    :cloud_aerosol_collection, :ice_aerosol_collection,
+)
+
+const TABLE_2_COLUMN_NAMES = (:rain_number, :rain_mass)
+
+const TABLE_1_COLUMN = NamedTuple{TABLE_1_COLUMN_NAMES}(1:length(TABLE_1_COLUMN_NAMES))
+const TABLE_2_COLUMN = NamedTuple{TABLE_2_COLUMN_NAMES}(1:length(TABLE_2_COLUMN_NAMES))
+
+# Virtual concept views over `table_1` and `table_2`: preserve the six-container `p3.ice` API
+# with zero runtime allocation while keeping GPU kernel parameter payloads compact (~3.2 KB smaller in Float64).
+function Base.propertynames(::IceParticles, private::Bool = false)
+    private && return fieldnames(IceParticles)
+    return (:minimum_rime_density, :maximum_rime_density, :maximum_shape_parameter,
+            :fall_speed, :deposition, :bulk, :collection, :lambda_limiter, :ice_rain)
+end
+
+Base.@constprop :aggressive @inline function Base.getproperty(ice::IceParticles, name::Symbol)
+    if name === :fall_speed
+        t1 = getfield(ice, :table_1)
+        return IceFallSpeed(getfield(ice, :reference_air_density),
+                            table_entry(t1, TABLE_1_COLUMN.number_weighted),
+                            table_entry(t1, TABLE_1_COLUMN.mass_weighted))
+    elseif name === :deposition
+        t1 = getfield(ice, :table_1)
+        return IceDeposition(table_entry(t1, TABLE_1_COLUMN.ventilation),
+                             table_entry(t1, TABLE_1_COLUMN.enhanced_ventilation),
+                             table_entry(t1, TABLE_1_COLUMN.small_ice_ventilation_constant),
+                             table_entry(t1, TABLE_1_COLUMN.small_ice_ventilation_reynolds),
+                             table_entry(t1, TABLE_1_COLUMN.large_ice_ventilation_constant),
+                             table_entry(t1, TABLE_1_COLUMN.large_ice_ventilation_reynolds))
+    elseif name === :bulk
+        t1 = getfield(ice, :table_1)
+        return IceBulk(getfield(ice, :maximum_mean_diameter),
+                       getfield(ice, :minimum_mean_diameter),
+                       table_entry(t1, TABLE_1_COLUMN.effective_radius),
+                       table_entry(t1, TABLE_1_COLUMN.mean_diameter),
+                       table_entry(t1, TABLE_1_COLUMN.mean_density),
+                       table_entry(t1, TABLE_1_COLUMN.reflectivity),
+                       table_entry(t1, TABLE_1_COLUMN.slope_parameter),
+                       table_entry(t1, TABLE_1_COLUMN.shape_parameter),
+                       table_entry(t1, TABLE_1_COLUMN.shedding))
+    elseif name === :collection
+        t1 = getfield(ice, :table_1)
+        return IceCollection(table_entry(t1, TABLE_1_COLUMN.aggregation),
+                             table_entry(t1, TABLE_1_COLUMN.cloud_collection),
+                             table_entry(t1, TABLE_1_COLUMN.cloud_aerosol_collection),
+                             table_entry(t1, TABLE_1_COLUMN.ice_aerosol_collection))
+    elseif name === :lambda_limiter
+        t1 = getfield(ice, :table_1)
+        return IceLambdaLimiter(table_entry(t1, TABLE_1_COLUMN.small_q),
+                                table_entry(t1, TABLE_1_COLUMN.large_q))
+    elseif name === :ice_rain
+        t2 = getfield(ice, :table_2)
+        return IceRainCollection(table_entry(t2, TABLE_2_COLUMN.rain_mass),
+                                 table_entry(t2, TABLE_2_COLUMN.rain_number))
+    else
+        return getfield(ice, name)
+    end
+end
+
 #####
 ##### Line parsing
 #####
@@ -64,11 +135,11 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Parse the P3 ice ASCII table file, which carries both table blocks.
 
-Returns two dictionaries:
-- `table1_fields`: Dict of Symbol => Array{FT,4} for ice integrals, with axes
-  (normalized mass, Fᶠ, Fˡ, rime-density index)
-- `table2_fields`: Dict of Symbol => Array{FT,5} for rain-ice collection, with axes
-  (normalized mass, λʳ reversed into ascending order, Fᶠ, Fˡ, rime-density index)
+Returns two packed arrays with column index along the leading dimension:
+- `table1_data`: `Array{FT, 5}` of size `(21, 50, 4, 4, 5)` for ice integrals, with axes
+  `(column, normalized mass, Fᶠ, Fˡ, rime-density index)`
+- `table2_data`: `Array{FT, 6}` of size `(2, 50, 30, 4, 4, 5)` for rain-ice collection, with axes
+  `(column, normalized mass, λʳ reversed into ascending order, Fᶠ, Fˡ, rime-density index)`
 """
 function parse_lookup_table_file(filepath::AbstractString, FT::Type)
     lines = readlines(filepath)
@@ -79,36 +150,11 @@ function parse_lookup_table_file(filepath::AbstractString, FT::Type)
     Nρᶠ = N_RIME_DENSITY
     Nλʳ = N_RAIN_SLOPE
 
-    # Column names for ice data.
-    # Column 4 (`cloud_collection`) is the ice-cloud-water sweep-out integral
-    # ∫ 𝕎(D) A(D) N'(D) dD. Ice-*rain* collection is not in the 4D ice block: it
-    # needs the rain slope parameter as an extra coordinate and lives in the 5D
-    # rain-ice block embedded later in the same Table 1 file
-    # (`rain_number` / `rain_mass`).
-    col_names = [
-        :number_weighted, :mass_weighted, :aggregation, :cloud_collection,
-        :ventilation, :effective_radius, :small_q, :large_q,
-        :reflectivity, :enhanced_ventilation, :mean_diameter, :mean_density,
-        :slope_parameter, :shape_parameter,
-        :small_ice_ventilation_constant, :small_ice_ventilation_reynolds,
-        :large_ice_ventilation_constant, :large_ice_ventilation_reynolds,
-        :shedding,
-        :cloud_aerosol_collection, :ice_aerosol_collection
-    ]
+    n_ice_columns = length(TABLE_1_COLUMN_NAMES)
+    n_rain_columns = length(TABLE_2_COLUMN_NAMES)
 
-    # Allocate arrays for ice integrals: (Qnorm, Fr, Fl, rhor)
-    table1_fields = Dict{Symbol, Array{FT, 4}}()
-    for name in col_names
-        table1_fields[name] = zeros(FT, Nq, NFᶠ, NFˡ, Nρᶠ)
-    end
-
-    # Allocate arrays for rain-ice collection: (Qnorm, Drscale, Fr, Fl, rhor)
-    rain_names = [:rain_number, :rain_mass]
-
-    table2_fields = Dict{Symbol, Array{FT, 5}}()
-    for name in rain_names
-        table2_fields[name] = zeros(FT, Nq, Nλʳ, NFᶠ, NFˡ, Nρᶠ)
-    end
+    table1_data = zeros(FT, n_ice_columns, Nq, NFᶠ, NFˡ, Nρᶠ)
+    table2_data = zeros(FT, n_rain_columns, Nq, Nλʳ, NFᶠ, NFˡ, Nρᶠ)
 
     # Parse data lines (skip header line 1 and blank line 2)
     line_idx = 3  # 1-indexed; line 3 is first data line
@@ -130,9 +176,8 @@ function parse_lookup_table_file(filepath::AbstractString, FT::Type)
                 for i_q in 1:Nq
                     vals = parse_table_line(lines[line_idx])
                     line_idx += 1
-                    for (col_idx, name) in enumerate(col_names)
-                        v = vals[ice_index_columns + col_idx]
-                        table1_fields[name][i_q, i_Fᶠ, i_Fˡ, i_ρᶠ] = FT(v)
+                    for column_index in 1:n_ice_columns
+                        table1_data[column_index, i_q, i_Fᶠ, i_Fˡ, i_ρᶠ] = FT(vals[ice_index_columns + column_index])
                     end
                 end
 
@@ -143,10 +188,9 @@ function parse_lookup_table_file(filepath::AbstractString, FT::Type)
                         # CRITICAL: reverse the λʳ axis. File order runs from largest λʳ
                         # to smallest, so it is reversed into ascending λʳ order here.
                         j_λʳ = Nλʳ - i_λʳ + 1
-                        for (col_idx, name) in enumerate(rain_names)
-                            v = vals[rain_index_columns + col_idx]
+                        for column_index in 1:n_rain_columns
                             # Rain number and mass are stored as log10 in the file
-                            table2_fields[name][i_q, j_λʳ, i_Fᶠ, i_Fˡ, i_ρᶠ] = FT(v)
+                            table2_data[column_index, i_q, j_λʳ, i_Fᶠ, i_Fˡ, i_ρᶠ] = FT(vals[rain_index_columns + column_index])
                         end
                     end
                 end
@@ -154,12 +198,18 @@ function parse_lookup_table_file(filepath::AbstractString, FT::Type)
         end
     end
 
-    return table1_fields, table2_fields
+    return table1_data, table2_data
 end
 
 #####
 ##### TabulatedFunction construction from raw arrays
 #####
+
+function inverse_grid_spacing(ranges, points, FT)
+    return map(ranges, points) do (lo, hi), n
+        ifelse(n == 1, zero(FT), FT(1) / ((FT(hi) - FT(lo)) / (n - 1)))
+    end
+end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -171,13 +221,21 @@ function make_lookup_table(data::Array{FT, N}, ranges, arch) where {FT, N}
     # Oceananigans owns the call methods for one- through five-dimensional
     # `TabulatedFunction` objects; nothing evaluates a table beyond that.
     1 ≤ N ≤ 5 || throw(ArgumentError("lookup tables support 1 to 5 dimensions, received $N"))
-    points = size(data)
-    inv_delta = map(ranges, points) do (lo, hi), n
-        ifelse(n == 1, zero(FT), FT(1) / ((FT(hi) - FT(lo)) / (n - 1)))
-    end
+    inv_delta = inverse_grid_spacing(ranges, size(data), FT)
     gpu_data = on_architecture(arch, data)
     return TabulatedFunction{N, Nothing, typeof(gpu_data), typeof(ranges), typeof(inv_delta)}(
         nothing, gpu_data, ranges, inv_delta)
+end
+
+function make_table_pack(data::Array{FT}, ranges::NTuple{N, Tuple{FT, FT}}, arch) where {FT, N}
+    N in (4, 5) || throw(ArgumentError("packed ice lookup tables support 4 or 5 dimensions, received $N"))
+    ndims(data) == N + 1 || throw(ArgumentError("expected $(N + 1)-dimensional packed array for $N-dimensional ranges, received $(ndims(data))D"))
+    n_columns = size(data, 1)
+    points = ntuple(d -> size(data, d + 1), Val(N))
+    inv_delta = inverse_grid_spacing(ranges, points, FT)
+    flat_data = on_architecture(arch, vec(data))
+    return RimeDensityTablePack{N, points, n_columns, typeof(flat_data), typeof(ranges), typeof(inv_delta)}(
+        flat_data, ranges, inv_delta)
 end
 
 function ice_integrals_axes(FT)

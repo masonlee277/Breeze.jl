@@ -66,16 +66,20 @@ function read_lookup_tables(directory::AbstractString;
     table1_file = joinpath(directory, "p3_lookupTable_1.dat-v6.9-2momI")
     isfile(table1_file) || error("2momI table not found: $table1_file")
 
-    # Parse Table 1 (ice integrals + embedded rain-ice collection)
-    table1_fields, table2_fields = parse_lookup_table_file(table1_file, FT)
+    # Parse Table 1 (ice integrals) and Table 2 (embedded rain-ice collection) into packed arrays
+    table1_data, table2_data = parse_lookup_table_file(table1_file, FT)
+    table_1 = make_table_pack(table1_data, ice_integrals_axes(FT), arch)
+    table_2 = make_table_pack(table2_data, rain_ice_collection_axes(FT), arch)
 
-    # Build TabulatedFunction objects
-    ice_tables_4d = build_table_1_functions(table1_fields, FT, arch)
-    rain_ice_tables = build_table_2_functions(table2_fields, FT, arch)
-
-    # Build Ice with tabulated fields
-    ice = build_ice_properties_from_tables(ice_tables_4d, rain_ice_tables, FT;
-                                           thermodynamic_constants)
+    ice_base = IceParticles(FT; thermodynamic_constants)
+    ice = IceParticles(ice_base.minimum_rime_density,
+                       ice_base.maximum_rime_density,
+                       ice_base.maximum_shape_parameter,
+                       ice_base.reference_air_density,
+                       ice_base.maximum_mean_diameter,
+                       ice_base.minimum_mean_diameter,
+                       table_1,
+                       table_2)
 
     # Resolved before the rain tabulation below, which needs its floors.
     cloud = isnothing(cloud) ? CloudDroplets(FT) : cloud
@@ -105,102 +109,6 @@ function read_lookup_tables(directory::AbstractString;
         warm_rain_scheme,
         condensation
     )
-end
-
-#####
-##### Build Table 1 (4D) TabulatedFunction objects
-#####
-
-function build_table_1_functions(table1_fields::Dict, FT::Type, arch)
-    ranges = ice_integrals_axes(FT)
-
-    result = Dict{Symbol, RimeDensityIndexedTable4D}()
-    for (name, data) in table1_fields
-        table = make_lookup_table(data, ranges, arch)
-        result[name] = RimeDensityIndexedTable4D(table)
-    end
-    return result
-end
-
-#####
-##### Build Table 2 (5D) TabulatedFunction objects
-#####
-
-function build_table_2_functions(table2_fields::Dict, FT::Type, arch)
-    ranges = rain_ice_collection_axes(FT)
-
-    result = Dict{Symbol, RimeDensityIndexedTable5D}()
-    for (name, data) in table2_fields
-        table = make_lookup_table(data, ranges, arch)
-        result[name] = RimeDensityIndexedTable5D(table)
-    end
-    return result
-end
-
-#####
-##### Build Ice from the tabulated ice integrals
-#####
-
-function build_ice_properties_from_tables(ice_4d, rain_ice, FT;
-                                          thermodynamic_constants = ThermodynamicConstants(FT))
-    # Start from default Ice for physical constants
-    ice_base = IceParticles(FT; thermodynamic_constants)
-
-    # Build sub-structs with tabulated fields replacing integral placeholders
-    fall_speed = IceFallSpeed(
-        ice_base.fall_speed.reference_air_density,
-        ice_4d[:number_weighted],
-        ice_4d[:mass_weighted],
-    )
-
-    deposition = IceDeposition(
-        ice_4d[:ventilation],
-        ice_4d[:enhanced_ventilation],
-        ice_4d[:small_ice_ventilation_constant],
-        ice_4d[:small_ice_ventilation_reynolds],
-        ice_4d[:large_ice_ventilation_constant],
-        ice_4d[:large_ice_ventilation_reynolds]
-    )
-
-    bulk = IceBulk(
-        ice_base.bulk.maximum_mean_diameter,
-        ice_base.bulk.minimum_mean_diameter,
-        ice_4d[:effective_radius],
-        ice_4d[:mean_diameter],
-        ice_4d[:mean_density],
-        ice_4d[:reflectivity],
-        ice_4d[:slope_parameter],
-        ice_4d[:shape_parameter],
-        ice_4d[:shedding]
-    )
-
-    collection = IceCollection(
-        ice_4d[:aggregation],
-        ice_4d[:cloud_collection],
-        ice_4d[:cloud_aerosol_collection],
-        ice_4d[:ice_aerosol_collection]
-    )
-
-    lambda_limiter = IceLambdaLimiter(
-        ice_4d[:small_q],
-        ice_4d[:large_q]
-    )
-
-    ice_rain_coll = IceRainCollection(
-        rain_ice[:rain_mass],
-        rain_ice[:rain_number],
-    )
-
-    return IceParticles(
-        ice_base.minimum_rime_density,
-        ice_base.maximum_rime_density,
-        ice_base.maximum_shape_parameter,
-        fall_speed,
-        deposition,
-        bulk,
-        collection,
-        lambda_limiter,
-        ice_rain_coll)
 end
 
 #####

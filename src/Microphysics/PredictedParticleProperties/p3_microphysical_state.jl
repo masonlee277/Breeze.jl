@@ -855,6 +855,17 @@ with vapor, liquid (cloud + rain + liquid on ice), and ice components.
     return MoistureMassFractions(qᵛ, qˡ, qⁱ)
 end
 
+@inline function AM.grid_moisture_fractions(i, j, k, grid, ::P3, ρ, qᵛ, μ)
+    @inbounds begin
+        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
+        qʳ  = μ.ρqʳ[i, j, k] / ρ
+        qⁱ  = μ.ρqⁱ[i, j, k] / ρ
+        qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
+    end
+    qˡ = qᶜˡ + qʳ + qʷⁱ
+    return MoistureMassFractions(qᵛ, qˡ, qⁱ)
+end
+
 #####
 ##### Sedimentation velocities
 #####

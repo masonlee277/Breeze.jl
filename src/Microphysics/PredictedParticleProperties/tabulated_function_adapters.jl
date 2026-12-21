@@ -38,6 +38,77 @@ end
 @inline (f::RimeDensityIndexedTable5D)(log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ) =
     f.table(log_m, log_λʳ, Fᶠ, Fˡ, rime_density_index(ρᶠ))
 
+# Packed lookup tables sharing one `N`-dimensional coordinate axis across `C` columns.
+# Data is stored in a single contiguous vector indexed with compile-time axis sizes `Dims`,
+# interleaved by column (`column + C * linear_axis_index`) so co-located lookups at a grid
+# point share cache lines and fold column offsets into compile-time immediates.
+struct RimeDensityTablePack{N, Dims, C, A, R, D}
+    data :: A
+    range :: R
+    inverse_Δ :: D
+end
+
+function Adapt.adapt_structure(to, pack::RimeDensityTablePack{N, Dims, C}) where {N, Dims, C}
+    data = Adapt.adapt(to, pack.data)
+    return RimeDensityTablePack{N, Dims, C, typeof(data), typeof(pack.range), typeof(pack.inverse_Δ)}(
+        data, pack.range, pack.inverse_Δ)
+end
+
+function Architectures.on_architecture(arch, pack::RimeDensityTablePack{N, Dims, C}) where {N, Dims, C}
+    data = on_architecture(arch, pack.data)
+    return RimeDensityTablePack{N, Dims, C, typeof(data), typeof(pack.range), typeof(pack.inverse_Δ)}(
+        data, pack.range, pack.inverse_Δ)
+end
+
+struct TableColumnSlice{T, N, Dims, C, A} <: AbstractArray{T, N}
+    data :: A
+    column :: Int
+end
+
+function Adapt.adapt_structure(to, s::TableColumnSlice{<:Any, N, Dims, C}) where {N, Dims, C}
+    data = Adapt.adapt(to, s.data)
+    return TableColumnSlice{eltype(data), N, Dims, C, typeof(data)}(data, s.column)
+end
+
+function Architectures.on_architecture(arch, s::TableColumnSlice{<:Any, N, Dims, C}) where {N, Dims, C}
+    data = on_architecture(arch, s.data)
+    return TableColumnSlice{eltype(data), N, Dims, C, typeof(data)}(data, s.column)
+end
+
+Base.size(::TableColumnSlice{<:Any, <:Any, Dims}) where Dims = Dims
+
+@inline function Base.getindex(s::TableColumnSlice{<:Any, 4, Dims, C},
+                               i::Integer, j::Integer, k::Integer, l::Integer) where {Dims, C}
+    @boundscheck checkbounds(s, i, j, k, l)
+    n₁, n₂, n₃, _ = Dims
+    idx = s.column + C * ((i - 1) + n₁ * ((j - 1) + n₂ * ((k - 1) + n₃ * (l - 1))))
+    return @inbounds s.data[idx]
+end
+
+@inline function Base.getindex(s::TableColumnSlice{<:Any, 5, Dims, C},
+                               i::Integer, j::Integer, k::Integer, l::Integer, m::Integer) where {Dims, C}
+    @boundscheck checkbounds(s, i, j, k, l, m)
+    n₁, n₂, n₃, n₄, _ = Dims
+    idx = s.column + C * ((i - 1) + n₁ * ((j - 1) + n₂ * ((k - 1) + n₃ * ((l - 1) + n₄ * (m - 1)))))
+    return @inbounds s.data[idx]
+end
+
+@inline table_entry(::Nothing, column::Integer) = nothing
+
+@inline function table_entry(pack::RimeDensityTablePack{4, Dims, C, A}, column::Integer) where {Dims, C, A}
+    slice = TableColumnSlice{eltype(A), 4, Dims, C, A}(pack.data, Int(column))
+    return RimeDensityIndexedTable4D(
+        TabulatedFunction{4, Nothing, typeof(slice), typeof(pack.range), typeof(pack.inverse_Δ)}(
+            nothing, slice, pack.range, pack.inverse_Δ))
+end
+
+@inline function table_entry(pack::RimeDensityTablePack{5, Dims, C, A}, column::Integer) where {Dims, C, A}
+    slice = TableColumnSlice{eltype(A), 5, Dims, C, A}(pack.data, Int(column))
+    return RimeDensityIndexedTable5D(
+        TabulatedFunction{5, Nothing, typeof(slice), typeof(pack.range), typeof(pack.inverse_Δ)}(
+            nothing, slice, pack.range, pack.inverse_Δ))
+end
+
 # Union alias for dispatch: accept either bare or rime-density-indexed ice tables.
 const P3Table4D = Union{TabulatedFunction4D, RimeDensityIndexedTable4D}
 

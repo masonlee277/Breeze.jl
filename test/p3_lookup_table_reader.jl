@@ -3,12 +3,21 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Test
 using Pkg.Artifacts: ensure_artifact_installed
 using Oceananigans
-using Oceananigans.Utils: TabulatedFunction, TabulatedFunction1D
+using Oceananigans.Architectures: on_architecture
+using Oceananigans.Utils: TabulatedFunction, TabulatedFunction1D, launch!
+using Oceananigans.Utils.KernelAbstractions: @kernel, @index
+using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.Microphysics.PredictedParticleProperties
 using Breeze.Microphysics.PredictedParticleProperties:
+    TABLE_1_COLUMN_NAMES,
+    TABLE_2_COLUMN_NAMES,
     evaluate_at,
+    ice_integrals_axes,
     ice_terminal_velocities,
+    make_lookup_table,
+    parse_lookup_table_file,
     prepare_interpolation,
+    rain_ice_collection_axes,
     rain_terminal_velocities
 
 @testset "Rime-density-indexed table transforms" begin
@@ -143,4 +152,122 @@ end
     vʳ = rain_terminal_velocities(p3, qʳ, nʳ, ρ)
     @test 0 < vʳ.mass_weighted < 20
     @test 0 < vʳ.number_weighted < 20
+end
+
+@kernel function _evaluate_packed_ice_tables!(out, p3, log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ)
+    i = @index(Global)
+    prep1 = prepare_interpolation(p3.ice.fall_speed.mass_weighted, log_m, Fᶠ, Fˡ, ρᶠ)
+    prep2 = prepare_interpolation(p3.ice.ice_rain.mass, log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ)
+    @inbounds begin
+        out[i, 1] = evaluate_at(p3.ice.fall_speed.mass_weighted, prep1)
+        out[i, 2] = evaluate_at(p3.ice.deposition.ventilation, prep1)
+        out[i, 3] = evaluate_at(p3.ice.bulk.mean_density, prep1)
+        out[i, 4] = evaluate_at(p3.ice.collection.aggregation, prep1)
+        out[i, 5] = evaluate_at(p3.ice.lambda_limiter.small_q, prep1)
+        out[i, 6] = evaluate_at(p3.ice.ice_rain.mass, prep2)
+        out[i, 7] = evaluate_at(p3.ice.ice_rain.number, prep2)
+    end
+end
+
+@testset "Packed ice table views match standalone lookups across all columns [$FT]" for FT in test_float_types()
+    table1_file = joinpath(_lookup_table_dir, "p3_lookupTable_1.dat-v6.9-2momI")
+    raw1, raw2 = parse_lookup_table_file(table1_file, FT)
+    p3 = read_lookup_tables(_lookup_table_dir; FT)
+
+    table1_views = (
+        number_weighted                = p3.ice.fall_speed.number_weighted,
+        mass_weighted                  = p3.ice.fall_speed.mass_weighted,
+        aggregation                    = p3.ice.collection.aggregation,
+        cloud_collection               = p3.ice.collection.cloud_collection,
+        ventilation                    = p3.ice.deposition.ventilation,
+        effective_radius               = p3.ice.bulk.effective_radius,
+        small_q                        = p3.ice.lambda_limiter.small_q,
+        large_q                        = p3.ice.lambda_limiter.large_q,
+        reflectivity                   = p3.ice.bulk.reflectivity,
+        enhanced_ventilation           = p3.ice.deposition.enhanced_ventilation,
+        mean_diameter                  = p3.ice.bulk.mean_diameter,
+        mean_density                   = p3.ice.bulk.mean_density,
+        slope_parameter                = p3.ice.bulk.slope,
+        shape_parameter                = p3.ice.bulk.shape,
+        small_ice_ventilation_constant = p3.ice.deposition.small_ice_ventilation_constant,
+        small_ice_ventilation_reynolds = p3.ice.deposition.small_ice_ventilation_reynolds,
+        large_ice_ventilation_constant = p3.ice.deposition.large_ice_ventilation_constant,
+        large_ice_ventilation_reynolds = p3.ice.deposition.large_ice_ventilation_reynolds,
+        shedding                       = p3.ice.bulk.shedding,
+        cloud_aerosol_collection       = p3.ice.collection.cloud_aerosol_collection,
+        ice_aerosol_collection         = p3.ice.collection.ice_aerosol_collection,
+    )
+
+    axes1 = ice_integrals_axes(FT)
+    axes2 = rain_ice_collection_axes(FT)
+    log_m, Fᶠ, Fˡ, ρᶠ = FT(-9.3), FT(0.35), FT(0.25), FT(475)
+    log_λʳ = FT(3.4)
+
+    for (column_index, name) in enumerate(TABLE_1_COLUMN_NAMES)
+        standalone = RimeDensityIndexedTable4D(make_lookup_table(Array(raw1[column_index, :, :, :, :]), axes1, CPU()))
+        packed = table1_views[name]
+        @test packed(log_m, Fᶠ, Fˡ, ρᶠ) === standalone(log_m, Fᶠ, Fˡ, ρᶠ)
+        @test evaluate_at(packed, prepare_interpolation(packed, log_m, Fᶠ, Fˡ, ρᶠ)) ===
+              standalone(log_m, Fᶠ, Fˡ, ρᶠ)
+    end
+
+    table2_views = (rain_number = p3.ice.ice_rain.number, rain_mass = p3.ice.ice_rain.mass)
+    for (column_index, name) in enumerate(TABLE_2_COLUMN_NAMES)
+        standalone = RimeDensityIndexedTable5D(make_lookup_table(Array(raw2[column_index, :, :, :, :, :]), axes2, CPU()))
+        packed = table2_views[name]
+        @test packed(log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ) === standalone(log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ)
+        @test evaluate_at(packed, prepare_interpolation(packed, log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ)) ===
+              standalone(log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ)
+    end
+
+    # Non-Int Integer indexing (e.g., Int32 / traced integers) and bounds checking.
+    @test p3.ice.fall_speed.mass_weighted.table.table[Int32(1), Int32(1), Int32(1), Int32(1)] ===
+          p3.ice.fall_speed.mass_weighted.table.table[1, 1, 1, 1]
+    @test p3.ice.ice_rain.mass.table.table[Int32(1), Int32(1), Int32(1), Int32(1), Int32(1)] ===
+          p3.ice.ice_rain.mass.table.table[1, 1, 1, 1, 1]
+    @test_throws BoundsError p3.ice.fall_speed.mass_weighted.table.table[51, 1, 1, 1]
+    @test_throws BoundsError p3.ice.ice_rain.mass.table.table[51, 1, 1, 1, 1]
+
+    # Device execution via `on_architecture(default_arch, p3)` matches host lookups.
+    p3_dev = on_architecture(default_arch, p3)
+    grid = RectilinearGrid(default_arch, FT; size = (2, 1, 1), extent = (1, 1, 1))
+    out_dev = on_architecture(default_arch, zeros(FT, 2, 7))
+    launch!(default_arch, grid, (2,), _evaluate_packed_ice_tables!, out_dev, p3_dev, log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ)
+    out = Array(out_dev)
+    expected = FT[
+        p3.ice.fall_speed.mass_weighted(log_m, Fᶠ, Fˡ, ρᶠ),
+        p3.ice.deposition.ventilation(log_m, Fᶠ, Fˡ, ρᶠ),
+        p3.ice.bulk.mean_density(log_m, Fᶠ, Fˡ, ρᶠ),
+        p3.ice.collection.aggregation(log_m, Fᶠ, Fˡ, ρᶠ),
+        p3.ice.lambda_limiter.small_q(log_m, Fᶠ, Fˡ, ρᶠ),
+        p3.ice.ice_rain.mass(log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ),
+        p3.ice.ice_rain.number(log_m, log_λʳ, Fᶠ, Fˡ, ρᶠ),
+    ]
+    for j in 1:7
+        if default_arch isa CPU
+            @test out[1, j] === expected[j]
+            @test out[2, j] === expected[j]
+        else
+            @test isapprox(out[1, j], expected[j]; rtol = 8 * eps(FT))
+            @test out[2, j] === out[1, j]
+        end
+    end
+
+    # Direct `grid_moisture_fractions` matches the full microphysical state path to 0 ULP.
+    cpu_grid = RectilinearGrid(CPU(), FT; size = (1, 1, 1), extent = (1, 1, 1))
+    μ = AtmosphereModels.materialize_microphysical_fields(p3, cpu_grid, NamedTuple())
+    ρ = FT(1.05)
+    qᵛ = FT(0.012)
+    set!(μ.ρqᶜˡ, FT(0.0012))
+    set!(μ.ρqʳ, FT(0.0023))
+    set!(μ.ρqⁱ, FT(0.0034))
+    set!(μ.ρqʷⁱ, FT(0.0005))
+    set!(μ.ρnʳ, FT(5e4))
+    set!(μ.ρnⁱ, FT(1e5))
+    set!(μ.ρqᶠ, FT(0.001))
+    set!(μ.ρbᶠ, FT(0.001) / FT(400))
+    prognostics = AtmosphereModels.extract_microphysical_prognostics(1, 1, 1, p3, μ)
+    ℳ = AtmosphereModels.microphysical_state(p3, ρ, prognostics, nothing, (; u = zero(FT), v = zero(FT), w = zero(FT)))
+    @test AtmosphereModels.grid_moisture_fractions(1, 1, 1, cpu_grid, p3, ρ, qᵛ, μ) ===
+          AtmosphereModels.moisture_fractions(p3, ℳ, qᵛ)
 end

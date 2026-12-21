@@ -32,8 +32,8 @@ using Breeze.AtmosphereModels: AtmosphereModels, diagnose_thermodynamic_state,
     radiation_flux_divergence, materialize_formulation,
     DefaultTemperatureSolver, default_temperature_solver
 using Breeze.Solvers: materialize_solver
-using Breeze.Thermodynamics: LiquidIcePotentialTemperatureState, StaticEnergyState, with_temperature,
-    mixture_heat_capacity, mixture_gas_constant, dry_air_gas_constant, vapor_gas_constant,
+using Breeze.Thermodynamics: LiquidIcePotentialTemperatureState, StaticEnergyState, absolute_zero_latent_heat,
+    with_temperature, mixture_heat_capacity, mixture_gas_constant, dry_air_gas_constant, vapor_gas_constant,
     vapor_equivalent_heat_capacity, vapor_equivalent_gas_constant, condensate_latent_energy,
     exner_exponent, AbstractExnerExponent, VaporEquivalentExponent, DryExponent
 

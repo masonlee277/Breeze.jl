@@ -311,6 +311,18 @@ implicit_closure_operator_key(closure, closure_fields, tracer_index) = tracer_in
 
 @inline function implicit_sedimentation_mass_fluxes(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq, ρ)
     w = SumOfArrays{2}(wᵗ, wˢ)
+    zero_pair = (zero(grid), zero(grid))
+    if allow_sparse_branches(eltype(wˢ))
+        @inbounds wˢ⁻ = wˢ[i, j, k]
+        @inbounds wˢ⁺ = wˢ[i, j, k + 1]
+        F⁻ = wˢ⁻ == 0 ? zero_pair :
+             (implicit_sedimentation_mass_flux(i, j, k,   grid, advection, w,  ρq, ρ),
+              implicit_sedimentation_mass_flux(i, j, k,   grid, advection, wᵗ, ρq, ρ))
+        F⁺ = wˢ⁺ == 0 ? zero_pair :
+             (implicit_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  ρq, ρ),
+              implicit_sedimentation_mass_flux(i, j, k+1, grid, advection, wᵗ, ρq, ρ))
+        return F⁻, F⁺
+    end
     F⁻ = (implicit_sedimentation_mass_flux(i, j, k,   grid, advection, w,  ρq, ρ),
           implicit_sedimentation_mass_flux(i, j, k,   grid, advection, wᵗ, ρq, ρ))
     F⁺ = (implicit_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  ρq, ρ),
@@ -338,6 +350,40 @@ end
 
 # Whether the implicit solve advances any condensate's mass at all.
 implicit_sedimentation(condensates) = any(c -> c.advection isa AIVA, condensates)
+
+@inline has_sedimentation_velocity(i, j, k, ::Tuple{}) = false
+
+@inline function has_sedimentation_velocity(i, j, k, condensates::Tuple)
+    w = first(condensates).velocity
+    @inbounds active = (w[i, j, k] != 0) | (w[i, j, k + 1] != 0)
+    return active || has_sedimentation_velocity(i, j, k, Base.tail(condensates))
+end
+
+@inline has_implicit_sedimentation(i, j, k, grid, ::Tuple{}, wᵗ) = false
+
+@inline function has_implicit_sedimentation(i, j, k, grid, condensates::Tuple, wᵗ)
+    condensate = first(condensates)
+    if condensate_has_implicit_sedimentation(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity)
+        return true
+    end
+    return has_implicit_sedimentation(i, j, k, grid, Base.tail(condensates), wᵗ)
+end
+
+@inline condensate_has_implicit_sedimentation(i, j, k, grid, advection, wᵗ, wˢ) = false
+
+@inline function condensate_has_implicit_sedimentation(i, j, k, grid, advection::AIVA, wᵗ, wˢ)
+    @inbounds wˢ⁻ = wˢ[i, j, k]
+    @inbounds wˢ⁺ = wˢ[i, j, k + 1]
+    (wˢ⁻ == 0) & (wˢ⁺ == 0) && return false
+    scheme = vertical_scheme(advection)
+    td = time_discretization(scheme)
+    w = SumOfArrays{2}(wᵗ, wˢ)
+    lower_active = (wˢ⁻ != 0) && ((implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, w) != 0) |
+                                  (implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, wᵗ) != 0))
+    upper_active = (wˢ⁺ != 0) && ((implicit_vertical_velocityᶜᶜᶠ(i, j, k + 1, grid, scheme, td, w) != 0) |
+                                  (implicit_vertical_velocityᶜᶜᶠ(i, j, k + 1, grid, scheme, td, wᵗ) != 0))
+    return lower_active | upper_active
+end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -367,10 +413,12 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     grid = model.grid
     arch = grid.architecture
     φ = thermodynamic_density(model.formulation)
+    microphysics = sedimentation_microphysics(model.microphysics)
+    microphysical_fields = sedimentation_microphysical_fields(model.microphysics, model.microphysical_fields)
     launch!(arch, grid, :xyz, _implicit_sedimentation_step!,
             φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w, ρ,
-            formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
-            model.microphysical_fields, specific_prognostic_moisture(model),
+            formulation, model.dynamics, model.thermodynamic_constants, microphysics,
+            microphysical_fields, specific_prognostic_moisture(model),
             content_temperature(formulation, model.temperature))
     return nothing
 end
@@ -389,9 +437,11 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     condensates = values(model.sedimentation)
     isempty(condensates) && return nothing
     grid = model.grid
+    microphysics = sedimentation_microphysics(model.microphysics)
+    microphysical_fields = sedimentation_microphysical_fields(model.microphysics, model.microphysical_fields)
     launch!(grid.architecture, grid, :xyz, _add_sedimentation_tendency!,
             G, grid, condensates, tracer_transport_velocity, model.formulation, model.dynamics,
-            model.thermodynamic_constants, model.microphysics, model.microphysical_fields,
+            model.thermodynamic_constants, microphysics, microphysical_fields,
             specific_prognostic_moisture(model), model.temperature)
     return nothing
 end
@@ -399,9 +449,11 @@ end
 @kernel function _add_sedimentation_tendency!(G, grid, condensates, wᵗ, formulation, dynamics, constants,
                                               microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
     i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] += sedimentation_tendency(i, j, k, grid, condensates, wᵗ, formulation, dynamics, constants,
-                                                   microphysics, microphysical_fields, specific_prognostic_moisture,
-                                                   temperature)
+    if !allow_sparse_branches(eltype(G)) || has_sedimentation_velocity(i, j, k, condensates)
+        @inbounds G[i, j, k] += sedimentation_tendency(i, j, k, grid, condensates, wᵗ, formulation, dynamics, constants,
+                                                       microphysics, microphysical_fields, specific_prognostic_moisture,
+                                                       temperature)
+    end
 end
 
 """
@@ -417,8 +469,10 @@ content_temperature(formulation, temperature_field) = temperature_field
 @kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
                                                microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
     i, j, k = @index(Global, NTuple)
-    tendency = sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, implicit_condensate_mass_fluxes,
-                                              ρ, formulation, dynamics, constants, microphysics, microphysical_fields,
-                                              specific_prognostic_moisture, temperature)
-    @inbounds φ[i, j, k] += Δt * tendency
+    if !allow_sparse_branches(eltype(φ)) || has_implicit_sedimentation(i, j, k, grid, condensates, wᵗ)
+        tendency = sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, implicit_condensate_mass_fluxes,
+                                                  ρ, formulation, dynamics, constants, microphysics, microphysical_fields,
+                                                  specific_prognostic_moisture, temperature)
+        @inbounds φ[i, j, k] += Δt * tendency
+    end
 end

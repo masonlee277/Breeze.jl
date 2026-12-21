@@ -496,17 +496,22 @@ end
 # ρ cᵛᵐ dT/dt = Q_h - Σ hˣ rˣ. With ĉᵖ Π θ = cᵖᵐ T − Hᶜ and Π = (p / pˢᵗ)^κ,
 # dθ/dT = cᵖᵐ [1 - κ(1 - Hᶜ / (cᵖᵐ T))] / (ĉᵖ Π).
 # Only phase enthalpy crosses a face; mixture subtraction belongs in the local χ.
-@inline function PotentialTemperatureFormulations.sedimentation_thermal_response(::CompressibleDynamics, κ̂,
+@inline function PotentialTemperatureFormulations.transported_condensate_enthalpy(::CompressibleDynamics, constants, T)
+    hˡ = constants.liquid.heat_capacity * T - absolute_zero_latent_heat(constants, constants.liquid)
+    hⁱ = constants.ice.heat_capacity * T - absolute_zero_latent_heat(constants, constants.ice)
+    return (hˡ, hⁱ)
+end
+
+@inline function PotentialTemperatureFormulations.sedimentation_thermal_response(dynamics::CompressibleDynamics, κ̂,
                                                                                 q, constants, T, Π)
     cᵖᵐ = mixture_heat_capacity(q, constants)
     Rᵐ = mixture_gas_constant(q, constants)
     ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
     κ = exner_exponent(κ̂, q, constants)
     Hᶜ = condensate_latent_energy(q, constants)
-    hˡ = constants.liquid.heat_capacity * T - absolute_zero_latent_heat(constants, constants.liquid)
-    hⁱ = constants.ice.heat_capacity * T - absolute_zero_latent_heat(constants, constants.ice)
+    h = PotentialTemperatureFormulations.transported_condensate_enthalpy(dynamics, constants, T)
     β = cᵖᵐ * (1 - κ * (1 - Hᶜ / (cᵖᵐ * T))) / (ĉᵖ * (cᵖᵐ - Rᵐ) * Π)
-    return (hˡ, hⁱ), β
+    return h, β
 end
 
 #####

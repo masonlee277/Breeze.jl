@@ -34,6 +34,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using ..AtmosphereModels:
     AtmosphereModels,
+    allow_sparse_branches,
     div_ρUc,
     total_density,
     transport_velocities
@@ -142,12 +143,35 @@ end
 # would move heat the tracer tendency does not move.
 @inline function AtmosphereModels.sedimentation_mass_fluxes(i, j, k, grid, advection::BoundsPreservingWENO, wᵗ, wˢ, q)
     w = SumOfArrays{2}(wᵗ, wˢ)
+    if allow_sparse_branches(eltype(wˢ))
+        @inbounds wˢ⁻ = wˢ[i, j, k]
+        @inbounds wˢ⁺ = wˢ[i, j, k + 1]
+        zero_pair = (zero(grid), zero(grid))
+        F⁻ = wˢ⁻ == 0 ? zero_pair : bounded_sedimentation_face_fluxes(i, j, k,     grid, advection, w, wᵗ, q)
+        F⁺ = wˢ⁺ == 0 ? zero_pair : bounded_sedimentation_face_fluxes(i, j, k + 1, grid, advection, w, wᵗ, q)
+        return F⁻, F⁺
+    end
     c₋ᴸ, c₋ᴿ, c₊ᴸ, c₊ᴿ = bounded_face_reconstructions(i, j, k, grid, advection, q)
     F⁻ = (bounded_sedimentation_mass_flux(i, j, k,   grid, advection, w,  q, c₋ᴸ, c₋ᴿ),
           bounded_sedimentation_mass_flux(i, j, k,   grid, advection, wᵗ, q, c₋ᴸ, c₋ᴿ))
     F⁺ = (bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  q, c₊ᴸ, c₊ᴿ),
           bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, wᵗ, q, c₊ᴸ, c₊ᴿ))
     return F⁻, F⁺
+end
+
+@inline function bounded_sedimentation_face_fluxes(i, j, k, grid, advection::BoundsPreservingWENO, w, wᵗ, q)
+    explicit_combined_velocity = explicit_vertical_velocity(advection, grid, w)
+    explicit_transport_velocity = explicit_vertical_velocity(advection, grid, wᵗ)
+    @inbounds wᵉ = explicit_combined_velocity[i, j, k]
+    @inbounds wᵗᵉ = explicit_transport_velocity[i, j, k]
+    (wᵉ == 0) & (wᵗᵉ == 0) && return (zero(grid), zero(grid))
+    θ = advection.bounds.limiter
+    need_left = (wᵉ > 0) | (wᵗᵉ > 0)
+    need_right = (wᵉ < 0) | (wᵗᵉ < 0)
+    cᴸ = need_left  ? rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias,  q), i, j, k - 1, grid, θ, q) : zero(grid)
+    cᴿ = need_right ? rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, q), i, j, k,     grid, θ, q) : zero(grid)
+    Az = Azᶜᶜᶠ(i, j, k, grid)
+    return (Az * upwind_biased_product(wᵉ, cᴸ, cᴿ), Az * upwind_biased_product(wᵗᵉ, cᴸ, cᴿ))
 end
 
 # Face flux from the limited reconstructions `cᴸ`, `cᴿ`, with the explicit CFL scaling that

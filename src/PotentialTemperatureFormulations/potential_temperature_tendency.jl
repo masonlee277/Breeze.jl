@@ -215,6 +215,30 @@ end
                                                     𝒰.moisture_mass_fractions, 𝒰.potential_temperature, T)
 end
 
+@inline function AtmosphereModels.condensate_enthalpy(i, j, k, grid, ::LiquidIcePotentialTemperatureFormulation,
+                                                      dynamics, constants, microphysics, microphysical_fields,
+                                                      specific_prognostic_moisture, temperature_field)
+    @inbounds T = temperature_field[i, j, k]
+    return transported_condensate_enthalpy(dynamics, constants, T)
+end
+
+@inline function AtmosphereModels.condensate_enthalpy(i, j, k, grid, formulation::LiquidIcePotentialTemperatureFormulation,
+                                                      dynamics, constants, microphysics, microphysical_fields,
+                                                      specific_prognostic_moisture, ::Nothing)
+    𝒰 = grid_thermodynamic_state(i, j, k, grid, formulation, dynamics,
+                                 microphysics, microphysical_fields, specific_prognostic_moisture)
+    T = temperature(𝒰, constants)
+    return transported_condensate_enthalpy(dynamics, constants, T)
+end
+
+# Fixed-density default (hˣ - hᵈ); variable-density dynamics override `transported_condensate_enthalpy`.
+@inline function transported_condensate_enthalpy(dynamics, constants, T)
+    cᵖᵈ = constants.dry_air.heat_capacity
+    hˡ = (constants.liquid.heat_capacity - cᵖᵈ) * T - absolute_zero_latent_heat(constants, constants.liquid)
+    hⁱ = (constants.ice.heat_capacity - cᵖᵈ) * T - absolute_zero_latent_heat(constants, constants.ice)
+    return (hˡ, hⁱ)
+end
+
 # The content, transported enthalpies and thermal response of a cell with mass fractions `q`,
 # potential temperature `θ` and temperature `T`, with ĉᵖ Π = H / θ
 @inline function potential_temperature_condensate_content(dynamics, κ̂, constants, q, θ, T)
@@ -268,9 +292,7 @@ This callback serves the liquid-ice potential-temperature formulation. The compr
 this sedimentation correction does not add a compressible static-energy diagnosis.
 """
 @inline function sedimentation_thermal_response(dynamics, κ̂, q, constants, T, Π)
-    hˡ = enthalpy_increment(sedimentation_composition_increment(dynamics, q, Val(:liquid)), constants, T)
-    hⁱ = enthalpy_increment(sedimentation_composition_increment(dynamics, q, Val(:ice)), constants, T)
-    return (hˡ, hⁱ), 1 / (vapor_equivalent_heat_capacity(q, constants) * Π)
+    return transported_condensate_enthalpy(dynamics, constants, T), 1 / (vapor_equivalent_heat_capacity(q, constants) * Π)
 end
 
 #####

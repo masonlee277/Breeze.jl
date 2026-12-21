@@ -874,6 +874,22 @@ with vapor, liquid (cloud + rain + liquid on ice), and ice components.
     return MoistureMassFractions(qᵛ, qˡ, qⁱ)
 end
 
+# Lightweight marker carrying no lookup tables so moisture fractions read only the four condensate densities.
+struct P3MoistureReference end
+
+@inline AM.sedimentation_microphysics(::P3) = P3MoistureReference()
+@inline AM.sedimentation_microphysical_fields(::P3, μ) = (; μ.ρqᶜˡ, μ.ρqʳ, μ.ρqⁱ, μ.ρqʷⁱ)
+
+@inline function AM.grid_moisture_fractions(i, j, k, grid, ::Union{P3, P3MoistureReference}, ρ, qᵛ, μ)
+    @inbounds begin
+        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
+        qʳ  = μ.ρqʳ[i, j, k] / ρ
+        qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
+        qⁱ  = μ.ρqⁱ[i, j, k] / ρ
+    end
+    return MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ)
+end
+
 #####
 ##### Sedimentation velocities
 #####

@@ -25,6 +25,12 @@ Base.show(io::IO, ss::DryStaticStability) = print(io, summary(ss))
 @inline static_stabilityᶜᶜᶠ(i, j, k, grid, ::DryStaticStability, buoyancy, tracers) =
     ∂z_b(i, j, k, grid, buoyancy, tracers)
 
+@inline function static_stabilityᶜᶜᶠ(i, j, k, grid, ss::DryStaticStability, buoyancy::AtmosphereModelBuoyancy, tracers)
+    s⁻ = cell_stability_state(i, j, k-1, grid, ss, buoyancy, tracers.T, tracers.qᵛᵉ)
+    s⁺ = cell_stability_state(i, j, k,   grid, ss, buoyancy, tracers.T, tracers.qᵛᵉ)
+    return face_static_stability(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), ss, buoyancy)
+end
+
 """
 $(TYPEDEF)
 
@@ -38,6 +44,12 @@ struct MoistStaticStability end
 
 Base.summary(::MoistStaticStability) = "MoistStaticStability"
 Base.show(io::IO, ss::MoistStaticStability) = print(io, summary(ss))
+
+@inline function static_stabilityᶜᶜᶠ(i, j, k, grid, ss::MoistStaticStability, buoyancy::AtmosphereModelBuoyancy, tracers)
+    s⁻ = cell_stability_state(i, j, k-1, grid, ss, buoyancy, tracers.T, tracers.qᵛᵉ)
+    s⁺ = cell_stability_state(i, j, k,   grid, ss, buoyancy, tracers.T, tracers.qᵛᵉ)
+    return face_static_stability(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), ss, buoyancy)
+end
 
 @inline function static_stabilityᶜᶜᶠ(i, j, k, grid, ::MoistStaticStability, buoyancy, tracers)
     N²ᵈ = ∂z_b(i, j, k, grid, buoyancy, tracers)
@@ -93,27 +105,70 @@ end
     return q.vapor + q.liquid + q.ice - qʳ
 end
 
-# Mixing ratios, per unit mass of dry air: qᵈ excludes all water, including rain.
-@inline function saturation_mixing_ratioᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
-    Tᵢ, p, ρ, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
-    qˢ = local_saturation_specific_humidity(i, j, k, buoyancy, Tᵢ, q)
-    return qˢ / (1 - q.vapor - q.liquid - q.ice)
+# Single-load cell thermodynamics for `DryStaticStability` and `MoistStaticStability`:
+# loads each cell once and computes dry `ln θᵈ` only when the saturated branch is taken.
+@inline function cell_stability_state(i, j, k, grid, ::DryStaticStability, buoyancy, T, qᵛᵉ)
+    Tᵢ, p, _, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
+    pˢᵗ = standard_pressure(buoyancy.dynamics)
+    return log(density_potential_temperature(Tᵢ, p, q, pˢᵗ, buoyancy.thermodynamic_constants))
 end
 
-@inline function total_water_mixing_ratioᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
-    Tᵢ, p, ρ, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
+@inline function cell_stability_state(i, j, k, grid, ::MoistStaticStability, buoyancy, T, qᵛᵉ)
+    Tᵢ, p, _, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
+    pˢᵗ = standard_pressure(buoyancy.dynamics)
+    lnθᵨ = log(density_potential_temperature(Tᵢ, p, q, pˢᵗ, buoyancy.thermodynamic_constants))
     qᵗ = q.vapor + q.liquid + q.ice
-    return qᵗ / (1 - qᵗ)
+    qʳ = precipitating_mass_fraction(i, j, k, buoyancy.microphysics, buoyancy.microphysical_fields)
+    qʷ = qᵗ - qʳ
+    qˢ = local_saturation_specific_humidity(i, j, k, buoyancy, Tᵢ, q)
+    return (; T = Tᵢ, p, lnθᵨ, qᵗ, qʷ, qˢ)
 end
 
-# ln θ of the dry potential temperature θ = T (pˢᵗ / p)^{Rᵈ / cᵖᵈ}
-@inline function log_dry_potential_temperatureᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
-    Tᵢ, p, ρ, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
+@inline function face_static_stability(s⁻, s⁺, Δz⁻¹ᶠ, ::DryStaticStability, buoyancy)
+    g = buoyancy.thermodynamic_constants.gravitational_acceleration
+    return g * ((s⁺ - s⁻) * Δz⁻¹ᶠ)
+end
+
+@inline function saturated_static_stability_from_states(s⁻, s⁺, Δz⁻¹ᶠ, buoyancy)
     constants = buoyancy.thermodynamic_constants
+    g = constants.gravitational_acceleration
     Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = vapor_gas_constant(constants)
     cᵖᵈ = constants.dry_air.heat_capacity
     pˢᵗ = standard_pressure(buoyancy.dynamics)
-    return log(Tᵢ) + Rᵈ / cᵖᵈ * log(pˢᵗ / p)
+    ϵ = Rᵈ / Rᵛ
+
+    Tᶠ = (s⁻.T + s⁺.T) / 2
+    rˢ⁻ = s⁻.qˢ / (1 - s⁻.qᵗ)
+    rˢ⁺ = s⁺.qˢ / (1 - s⁺.qᵗ)
+    rᵗ⁻ = s⁻.qᵗ / (1 - s⁻.qᵗ)
+    rᵗ⁺ = s⁺.qᵗ / (1 - s⁺.qᵗ)
+
+    rˢ = (rˢ⁻ + rˢ⁺) / 2
+    equilibrium = microphysics_phase_equilibrium(buoyancy.microphysics)
+    ℒ = latent_heat(Tᶠ, constants, equilibrated_surface(equilibrium, Tᶠ))
+
+    lnθᵈ⁻ = log(s⁻.T) + Rᵈ / cᵖᵈ * log(pˢᵗ / s⁻.p)
+    lnθᵈ⁺ = log(s⁺.T) + Rᵈ / cᵖᵈ * log(pˢᵗ / s⁺.p)
+    ∂z_lnθ = (lnθᵈ⁺ - lnθᵈ⁻) * Δz⁻¹ᶠ
+    ∂z_rˢ = (rˢ⁺ - rˢ⁻) * Δz⁻¹ᶠ
+    ∂z_rᵗ = (rᵗ⁺ - rᵗ⁻) * Δz⁻¹ᶠ
+
+    # The ratio of the saturated to the dry adiabatic lapse rate, Γₛ / Γ_d
+    A = (1 + ℒ * rˢ / (Rᵈ * Tᶠ)) / (1 + ϵ * ℒ^2 * rˢ / (cᵖᵈ * Rᵈ * Tᶠ^2))
+
+    return g * (A * (∂z_lnθ + ℒ / (cᵖᵈ * Tᶠ) * ∂z_rˢ) - ∂z_rᵗ)
+end
+
+@inline function face_static_stability(s⁻, s⁺, Δz⁻¹ᶠ, ::MoistStaticStability, buoyancy)
+    g = buoyancy.thermodynamic_constants.gravitational_acceleration
+    N²ᵈ = g * ((s⁺.lnθᵨ - s⁻.lnθᵨ) * Δz⁻¹ᶠ)
+    saturated = (s⁻.qʷ + s⁺.qʷ) / 2 ≥ (s⁻.qˢ + s⁺.qˢ) / 2
+    if !(saturated isa Bool)
+        N²ˢ = saturated_static_stability_from_states(s⁻, s⁺, Δz⁻¹ᶠ, buoyancy)
+        return ifelse(saturated, N²ˢ, N²ᵈ)
+    end
+    return saturated ? saturated_static_stability_from_states(s⁻, s⁺, Δz⁻¹ᶠ, buoyancy) : N²ᵈ
 end
 
 #####
@@ -121,32 +176,19 @@ end
 #####
 
 @inline function saturatedᶜᶜᶠ(i, j, k, grid, buoyancy, T, qᵛᵉ)
-    qʷ = ℑzᵃᵃᶠ(i, j, k, grid, nonprecipitating_waterᶜᶜᶜ, buoyancy, T, qᵛᵉ)
-    qˢ = ℑzᵃᵃᶠ(i, j, k, grid, saturation_specific_humidityᶜᶜᶜ, buoyancy, T, qᵛᵉ)
-    return qʷ ≥ qˢ
+    T⁻, _, _, q⁻ = moist_stateᶜᶜᶜ(i, j, k-1, grid, buoyancy, T, qᵛᵉ)
+    T⁺, _, _, q⁺ = moist_stateᶜᶜᶜ(i, j, k,   grid, buoyancy, T, qᵛᵉ)
+    qʳ⁻ = precipitating_mass_fraction(i, j, k-1, buoyancy.microphysics, buoyancy.microphysical_fields)
+    qʳ⁺ = precipitating_mass_fraction(i, j, k,   buoyancy.microphysics, buoyancy.microphysical_fields)
+    qʷ⁻ = q⁻.vapor + q⁻.liquid + q⁻.ice - qʳ⁻
+    qʷ⁺ = q⁺.vapor + q⁺.liquid + q⁺.ice - qʳ⁺
+    qˢ⁻ = local_saturation_specific_humidity(i, j, k-1, buoyancy, T⁻, q⁻)
+    qˢ⁺ = local_saturation_specific_humidity(i, j, k,   buoyancy, T⁺, q⁺)
+    return (qʷ⁻ + qʷ⁺) / 2 ≥ (qˢ⁻ + qˢ⁺) / 2
 end
 
 @inline function saturated_static_stabilityᶜᶜᶠ(i, j, k, grid, buoyancy, T, qᵛᵉ)
-    constants = buoyancy.thermodynamic_constants
-    g = constants.gravitational_acceleration
-    Rᵈ = dry_air_gas_constant(constants)
-    Rᵛ = vapor_gas_constant(constants)
-    cᵖᵈ = constants.dry_air.heat_capacity
-    ϵ = Rᵈ / Rᵛ
-
-    Tᶠ = ℑzᵃᵃᶠ(i, j, k, grid, T)
-    rˢ = ℑzᵃᵃᶠ(i, j, k, grid, saturation_mixing_ratioᶜᶜᶜ, buoyancy, T, qᵛᵉ)
-    equilibrium = microphysics_phase_equilibrium(buoyancy.microphysics)
-    ℒ = latent_heat(Tᶠ, constants, equilibrated_surface(equilibrium, Tᶠ))
-
-    ∂z_lnθ = ∂zᶜᶜᶠ(i, j, k, grid, log_dry_potential_temperatureᶜᶜᶜ, buoyancy, T, qᵛᵉ)
-    ∂z_rˢ = ∂zᶜᶜᶠ(i, j, k, grid, saturation_mixing_ratioᶜᶜᶜ, buoyancy, T, qᵛᵉ)
-    # All water contributes to density loading, even precipitation that does not
-    # equilibrate with vapor during the parcel displacement.
-    ∂z_rᵗ = ∂zᶜᶜᶠ(i, j, k, grid, total_water_mixing_ratioᶜᶜᶜ, buoyancy, T, qᵛᵉ)
-
-    # The ratio of the saturated to the dry adiabatic lapse rate, Γₛ / Γ_d
-    A = (1 + ℒ * rˢ / (Rᵈ * Tᶠ)) / (1 + ϵ * ℒ^2 * rˢ / (cᵖᵈ * Rᵈ * Tᶠ^2))
-
-    return g * (A * (∂z_lnθ + ℒ / (cᵖᵈ * Tᶠ) * ∂z_rˢ) - ∂z_rᵗ)
+    s⁻ = cell_stability_state(i, j, k-1, grid, MoistStaticStability(), buoyancy, T, qᵛᵉ)
+    s⁺ = cell_stability_state(i, j, k,   grid, MoistStaticStability(), buoyancy, T, qᵛᵉ)
+    return saturated_static_stability_from_states(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), buoyancy)
 end

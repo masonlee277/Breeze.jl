@@ -18,7 +18,7 @@ using Oceananigans: Oceananigans
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: CenterField, ZFaceField, ZeroField
-using Oceananigans.Grids: Center, Face, inactive_cell
+using Oceananigans.Grids: Center, Face, inactive_cell, peripheral_node
 
 using Oceananigans.Operators:
     # Face-centered difference operators with area metrics
@@ -33,10 +33,8 @@ using Oceananigans.Operators:
     # Interpolator functions used for ρᵣ at faces
     ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
     ℑxyᶠᶠᵃ, ℑxzᶠᵃᶠ, ℑyzᵃᶠᶠ, ℑxzᶠᵃᶠ,
-    # Vertical derivative at faces, for the static stability
-    ∂zᶜᶜᶠ,
-    # Cell height, for the mixing-length sweeps
-    Δzᶜᶜᶜ
+    # Vertical spacings, for static stability and mixing length
+    Δzᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ
 
 using Oceananigans.TurbulenceClosures:
     AbstractTurbulenceClosure,
@@ -57,11 +55,14 @@ using Breeze.Utils: @regional
 using ..AtmosphereModels: AtmosphereModels
 using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, DefaultGustiness, TKEGustiness
 
-using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractions, dynamics_pressure, standard_pressure, total_density, thermodynamic_state_density,
-                              precipitating_mass_fraction
+using Breeze.AtmosphereModels: AtmosphereModelBuoyancy, density_potential_temperature,
+                               fill_bounded_halo_regions!, grid_moisture_fractions,
+                               dynamics_pressure, standard_pressure, total_density, thermodynamic_state_density,
+                               precipitating_mass_fraction
 using Breeze.AtmosphereModels.Diagnostics: microphysics_phase_equilibrium
-using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant, saturation_specific_humidity,
-                             equilibrated_surface, absolute_zero_latent_heat, specific_heat_difference
+using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant,
+                             saturation_specific_humidity, equilibrated_surface,
+                             absolute_zero_latent_heat, specific_heat_difference
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 #####

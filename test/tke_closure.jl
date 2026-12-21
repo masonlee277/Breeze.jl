@@ -4,7 +4,10 @@ using Breeze
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,
                                  tke_sink_rate
 using Oceananigans
+using Oceananigans.Architectures: on_architecture
+using Oceananigans.Grids: ColumnEnsembleSize
 using Oceananigans.TimeSteppers: update_state!, time_discretization
+using GPUArraysCore: @allowscalar
 using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, ExplicitTimeDiscretization,
                                        buoyancy_tracers, buoyancy_force
 using Oceananigans.BuoyancyFormulations: ∂z_b
@@ -1076,5 +1079,130 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
         end
         @test all(isfinite, column(model.tracers.ρe))
         @test all(isfinite, column(model.closure_fields.Kᶜ))
+    end
+end
+
+@testset "Fused TKE kernels match pointwise reference operators [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    z_faces = [FT(2000) * (FT(0.2) * (FT(k) / 12) + FT(0.8) * (FT(k) / 12)^2) for k in 0:12]
+    rectilinear_grid = RectilinearGrid(default_arch, FT; size = (4, 5, 12), x = (0, 4000), y = (0, 5000), z = z_faces,
+                                       topology = (Periodic, Periodic, Bounded))
+    xflat_grid = RectilinearGrid(default_arch, FT; size = (5, 12), y = (0, 5000), z = z_faces,
+                                 topology = (Flat, Periodic, Bounded))
+
+    θ_profile(x, y, z) = FT(288) + FT(0.004) * z + FT(0.5) * sin(FT(2π) * x / FT(4000))
+    θ_profile(y, z)    = θ_profile(zero(y), y, z)
+    θ_profile(z)       = θ_profile(zero(z), zero(z), z)
+    q_profile(x, y, z) = ifelse(z < FT(800), FT(0.004), FT(0.015))
+    q_profile(y, z)    = q_profile(zero(y), y, z)
+    q_profile(z)       = q_profile(zero(z), zero(z), z)
+    u_profile(x, y, z) = FT(0.006) * z + cos(FT(2π) * y / FT(5000))
+    u_profile(y, z)    = u_profile(zero(y), y, z)
+    u_profile(z)       = u_profile(zero(z), zero(z), z)
+    v_profile(x, y, z) = FT(0.004) * z - sin(FT(2π) * x / FT(4000))
+    v_profile(y, z)    = v_profile(zero(y), y, z)
+    v_profile(z)       = v_profile(zero(z), zero(z), z)
+
+    function verify_fused_matches_pointwise(grid, closure; microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()))
+        model = AtmosphereModel(grid; closure, microphysics, advection = nothing)
+        set!(model; θ = θ_profile, qᵗ = q_profile, u = u_profile, v = v_profile)
+        set_tke!(model, FT(0.25))
+
+        K = model.closure_fields
+        tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
+        buoyancy = Oceananigans.TurbulenceClosures.buoyancy_force(model)
+        e_field = CenterField(grid)
+        parent(e_field) .= parent(model.tracers.ρe) ./ parent(total_density(model.dynamics))
+
+        # 1. Compare fused `N²` against pointwise `static_stabilityᶜᶜᶠ` (and `∂z_b` for dry).
+        N²_ref = ZFaceField(grid)
+        N²_arr = Array(interior(K.N²))
+        for j in 1:size(grid, 2), i in 1:size(grid, 1)
+            cl = closure isa AbstractArray ? (@allowscalar closure[i, j]) : closure
+            for k in 1:size(grid, 3)
+                @allowscalar N²_ref[i, j, k] = Breeze.TurbulenceClosures.static_stabilityᶜᶜᶠ(i, j, k, grid, cl.static_stability, buoyancy, tracers)
+            end
+        end
+        matches_reference(a, b) = default_arch isa CPU ? (a == b) : isapprox(a, b; rtol = 16 * eps(FT))
+        @test matches_reference(N²_arr[:, :, 1:size(grid, 3)], Array(interior(N²_ref))[:, :, 1:size(grid, 3)])
+
+        # 2. Compare fused `ℓᵐ` and `ℓˢ` against direct `fill_mixing_length!` sweeps.
+        ℓ_ref = ZFaceField(grid)
+        ℓˢ_ref = ZFaceField(grid)
+        for j in 1:size(grid, 2), i in 1:size(grid, 1)
+            cl = closure isa AbstractArray ? (@allowscalar closure[i, j]) : closure
+            @allowscalar Breeze.TurbulenceClosures.fill_mixing_length!(ℓ_ref, ℓˢ_ref, i, j, grid, cl.mixing_length, cl, e_field, K.N²)
+        end
+        @test Array(interior(K.ℓᵐ)) == Array(interior(ℓ_ref))
+        @test Array(interior(K.ℓˢ)) == Array(interior(ℓˢ_ref))
+
+        # 3. Compare fused `Kᵘ, Kᶜ, Kᵉ` and `Lᵉ` against pointwise `tke_sink_rate` and stability functions.
+        B_center = Field(KernelFunctionOperation{Center, Center, Center}(
+            Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities.ℑbzᵃᵃᶜ, grid,
+            Breeze.TurbulenceClosures.buoyancy_productionᶜᶜᶠ, K.Kᶜ, K.N²))
+        compute!(B_center)
+
+        Kᵘ_arr, Kᶜ_arr, Kᵉ_arr, Lᵉ_arr = map(f -> Array(interior(f)), (K.Kᵘ, K.Kᶜ, K.Kᵉ, K.Lᵉ))
+        B_arr = Array(interior(B_center))
+        for j in 1:size(grid, 2), i in 1:size(grid, 1)
+            cl = closure isa AbstractArray ? (@allowscalar closure[i, j]) : closure
+            for k in 1:size(grid, 3)
+                @allowscalar begin
+                    w★ = Oceananigans.Operators.ℑzᵃᵃᶠ(i, j, k, grid,
+                        Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities.turbulent_velocityᶜᶜᶜ, cl, e_field)
+                    S² = cl.stability_functions isa ConstantStabilityFunctions ? zero(FT) :
+                         Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities.shearᶜᶜᶠ(i, j, k, grid, model.velocities.u, model.velocities.v)
+                    Sᵘ, Sᶜ, Sᵉ = Breeze.TurbulenceClosures.face_stability_functions(cl, K.N²[i, j, k], S²)
+                    K_base = K.ℓᵐ[i, j, k] * w★
+                    @test matches_reference(Kᵘ_arr[i, j, k], Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities.mask_diffusivity(i, j, k, grid, FT(min(Sᵘ * K_base, cl.maximum_viscosity))))
+                    @test matches_reference(Kᶜ_arr[i, j, k], Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities.mask_diffusivity(i, j, k, grid, FT(min(Sᶜ * K_base, cl.maximum_tracer_diffusivity))))
+                    @test matches_reference(Kᵉ_arr[i, j, k], Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities.mask_diffusivity(i, j, k, grid, FT(min(Sᵉ * K_base, cl.maximum_tke_diffusivity))))
+
+                    ω_ref = Breeze.TurbulenceClosures.tke_sink_rate(i, j, k, grid, cl, e_field, B_arr[i, j, k], model.velocities, K)
+                    @test Lᵉ_arr[i, j, k] ≈ -ω_ref rtol = 4 * eps(FT)
+                end
+            end
+        end
+
+        # 4. Compare `_add_tke_tendencies!` (`compute_closure_tendencies!`) against 7-arg `shear_production(..., u, u, v, v)`.
+        Gρe = CenterField(grid)
+        Breeze.AtmosphereModels.compute_closure_tendencies!((; ρe = Gρe), K, closure, model)
+        P_pair = Field(KernelFunctionOperation{Center, Center, Center}(
+            Oceananigans.TurbulenceClosures.shear_production, grid, K.Kᵘ,
+            model.velocities.u, model.velocities.u, model.velocities.v, model.velocities.v))
+        compute!(P_pair)
+        ρ_arr = Array(interior(total_density(model.dynamics)))
+        expected_Gρe = ρ_arr .* (Array(interior(P_pair)) .+ max.(zero(FT), B_arr))
+        @test Array(interior(Gρe)) == expected_Gρe
+    end
+
+    # Dry + Moist static stability, all 3 mixing lengths, Constant + Rational stability, 3D + XFlat.
+    verify_fused_matches_pointwise(rectilinear_grid,
+        TKEBasedTurbulenceClosure(mixing_length = GradientLimitedMixingLength(),
+                                  stability_functions = RationalStabilityFunction(),
+                                  static_stability = MoistStaticStability()))
+    verify_fused_matches_pointwise(rectilinear_grid,
+        TKEBasedTurbulenceClosure(mixing_length = LocalMinimumMixingLength(),
+                                  stability_functions = ConstantStabilityFunctions(),
+                                  static_stability = DryStaticStability()))
+    verify_fused_matches_pointwise(xflat_grid,
+        TKEBasedTurbulenceClosure(mixing_length = IntegralMixingLength(),
+                                  stability_functions = RationalStabilityFunction(),
+                                  static_stability = MoistStaticStability()))
+
+    # Column-ensemble `TKEClosureArray`: verify per-column closures (including mixed
+    # `GradientLimitedMixingLength` + `LocalMinimumMixingLength` on CPU, ensuring `ℓˢ` is populated
+    # in `LocalMinimumMixingLength` columns and never left at zero).
+    ensemble_grid = RectilinearGrid(default_arch, FT; size = ColumnEnsembleSize(Nz = 12, ensemble = (2, 2), Hz = 3),
+                                    z = z_faces, topology = (Flat, Flat, Bounded))
+    ensemble_closures = [TKEBasedTurbulenceClosure(mixing_length = GradientLimitedMixingLength(ℂˢ = FT(0.4 + 0.1 * i)))
+                         for i in 1:2, j in 1:2]
+    verify_fused_matches_pointwise(ensemble_grid, ensemble_closures)
+
+    if default_arch isa CPU
+        mixed_closures = [isodd(i) ? TKEBasedTurbulenceClosure(mixing_length = GradientLimitedMixingLength()) :
+                                     TKEBasedTurbulenceClosure(mixing_length = LocalMinimumMixingLength())
+                          for i in 1:2, j in 1:2]
+        verify_fused_matches_pointwise(ensemble_grid, mixed_closures)
     end
 end

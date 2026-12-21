@@ -477,6 +477,9 @@ function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...
     return nothing
 end
 
+needs_separate_stratification_envelope(closure::TKEBasedTurbulenceClosure) = closure.mixing_length isa GradientLimitedMixingLength
+needs_separate_stratification_envelope(closures::TKEClosureArray) = any(needs_separate_stratification_envelope, closures)
+
 function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure)
     face_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()))
     default_bcs = (Kᵘ = face_bcs, Kᶜ = face_bcs, Kᵉ = face_bcs)
@@ -487,7 +490,7 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
     Kᵉ = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
     N² = ZFaceField(grid)
     ℓ = ZFaceField(grid)
-    ℓˢ = ZFaceField(grid)
+    ℓˢ = needs_separate_stratification_envelope(closure) ? ZFaceField(grid) : ℓ
     Lᵉ = CenterField(grid)
 
     # Indexed by the `Val(id)` the model hands to `diffusivity` and `implicit_linear_coefficient`:
@@ -524,10 +527,14 @@ end
 
 const ConstantStabilityClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:ConstantStabilityFunctions}
 
-@inline momentum_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᵘ
-@inline tracer_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᶜ
-@inline tke_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᵉ
 @inline dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᴰ
+
+@inline function face_stability_functions(closure::ConstantStabilityClosure, N², S²)
+    sf = closure.stability_functions
+    return sf.ℂᵘ, sf.ℂᶜ, sf.ℂᵉ
+end
+
+@inline dissipation_stability_function_from_state(closure::ConstantStabilityClosure, N², S²) = closure.stability_functions.ℂᴰ
 
 #####
 ##### Computing the mixing length, column by column, into `closure_fields.ℓᵐ`
@@ -551,30 +558,68 @@ buoyancy. Infinite where ``N² ≤ 0``, so that neutral and unstable air is no o
     return ifelse(N²⁺ == 0, FT(Inf), ℓᵇ)
 end
 
-# The local minimum at a face: the ground — or an immersed bottom — through the wall length, and
-# the stratification there through the penetration depth
-@inline function local_mixing_lengthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
-    d = closure.mixing_length.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, k, grid)
-    ℓᵇ = buoyancy_penetration_depthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
+@inline function local_mixing_length_value(d, w★, N²)
+    FT = typeof(d)
+    N²⁺ = clip(N²)
+    ℓᵇ = ifelse(N²⁺ == 0, FT(Inf), w★ / sqrt(N²⁺))
     ℓ = min(d, ℓᵇ)
     return ifelse(isnan(ℓ), d, ℓ)
 end
 
+@inline function local_mixing_length_from_state(i, j, k, grid, ml, w★ᶜ, N²ᶜ)
+    d = ml.ℂˢ * height_above_bottomᶜᶜᶜ(i, j, k, grid)
+    return local_mixing_length_value(d, w★ᶜ, N²ᶜ)
+end
+
+# The local minimum at a face: the ground — or an immersed bottom — through the wall length, and
+# the stratification there through the penetration depth
+@inline function local_mixing_lengthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
+    d = closure.mixing_length.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, k, grid)
+    w★ = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
+    return local_mixing_length_value(d, w★, @inbounds N²[i, j, k])
+end
+
 # The local minimum at a cell center, with N² reconstructed from the two adjacent faces
 @inline function local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, N²)
-    FT = eltype(grid)
-    d = closure.mixing_length.ℂˢ * height_above_bottomᶜᶜᶜ(i, j, k, grid)
-    N²⁺ = clip(ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, N²))
-    ℓᵇ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e) / sqrt(N²⁺)
-    ℓ = min(d, ifelse(N²⁺ == 0, FT(Inf), ℓᵇ))
-    return ifelse(isnan(ℓ), d, ℓ)
+    w★ᶜ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
+    N²ᶜ = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, N²)
+    return local_mixing_length_from_state(i, j, k, grid, closure.mixing_length, w★ᶜ, N²ᶜ)
 end
 
 # `LocalMinimumMixingLength`: the local minimum at every face
 @inline function fill_mixing_length!(ℓ, ℓˢ, i, j, grid, ::LocalMinimumMixingLength, closure, e, N²)
-    for k in 1:grid.Nz+1
-        @inbounds ℓ[i, j, k] = local_mixing_lengthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
-        @inbounds ℓˢ[i, j, k] = ℓ[i, j, k]
+    separate_envelope = ℓˢ !== ℓ
+    @inbounds for k in 1:grid.Nz+1
+        ℓₖ = local_mixing_lengthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
+        ℓ[i, j, k] = ℓₖ
+        separate_envelope && (ℓˢ[i, j, k] = ℓₖ)
+    end
+    return nothing
+end
+
+@inline function gradient_limited_upward_step(w★ᶠ, N²ₖ, ℓˢ⁻, Δz⁻, ℂⁱ)
+    FT = typeof(ℓˢ⁻)
+    N²⁺ = clip(N²ₖ)
+    ℓᵇ = ifelse(N²⁺ == 0, FT(Inf), w★ᶠ / sqrt(N²⁺))
+    ℓᵇ = ifelse(isnan(ℓᵇ), FT(Inf), ℓᵇ)
+    return min(ℓᵇ, ℓˢ⁻ + ℂⁱ * Δz⁻)
+end
+
+@inline function finish_gradient_limited_envelope!(ℓ, ℓˢ, i, j, grid, ml::GradientLimitedMixingLength, closure, e, N², ℓˢ⁻)
+    FT = eltype(grid)
+    Nz = grid.Nz
+    @inbounds begin
+        ℓᵇ = buoyancy_penetration_depthᶜᶜᶠ(i, j, Nz + 1, grid, closure, e, N²)
+        ℓˢ⁺ = min(ifelse(isnan(ℓᵇ), FT(Inf), ℓᵇ), ℓˢ⁻ + ml.ℂⁱ * Δzᶜᶜᶜ(i, j, Nz, grid))
+        ℓˢ[i, j, Nz + 1] = ℓˢ⁺
+        ℓ[i, j, Nz + 1] = min(ℓˢ⁺, ml.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, Nz + 1, grid))
+
+        for k in Nz:-1:1
+            ℓˢₖ = min(ℓˢ[i, j, k], ℓˢ⁺ + ml.ℂⁱ * Δzᶜᶜᶜ(i, j, k, grid))
+            ℓˢ[i, j, k] = ℓˢₖ
+            ℓ[i, j, k] = ifelse(k == 1, zero(FT), min(ℓˢₖ, ml.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, k, grid)))
+            ℓˢ⁺ = ℓˢₖ
+        end
     end
     return nothing
 end
@@ -585,22 +630,16 @@ end
     FT = eltype(grid)
     Nz = grid.Nz
     @inbounds begin
-        ℓˢ[i, j, 1] = FT(Inf)
-        for k in 2:Nz+1
-            ℓᵇ = buoyancy_penetration_depthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
-            ℓˢ[i, j, k] = ifelse(isnan(ℓᵇ), FT(Inf), ℓᵇ)
-        end
-        for k in 2:Nz+1
-            ℓˢ[i, j, k] = min(ℓˢ[i, j, k], ℓˢ[i, j, k-1] + ml.ℂⁱ * Δzᶜᶜᶜ(i, j, k-1, grid))
-        end
-        for k in Nz:-1:1
-            ℓˢ[i, j, k] = min(ℓˢ[i, j, k], ℓˢ[i, j, k+1] + ml.ℂⁱ * Δzᶜᶜᶜ(i, j, k, grid))
-        end
-        ℓ[i, j, 1] = 0
-        for k in 2:Nz+1
-            ℓ[i, j, k] = min(ℓˢ[i, j, k], ml.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, k, grid))
+        ℓˢ⁻ = FT(Inf)
+        ℓˢ[i, j, 1] = ℓˢ⁻
+        for k in 2:Nz
+            w★ᶠ = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
+            ℓˢₖ = gradient_limited_upward_step(w★ᶠ, N²[i, j, k], ℓˢ⁻, Δzᶜᶜᶜ(i, j, k - 1, grid), ml.ℂⁱ)
+            ℓˢ[i, j, k] = ℓˢₖ
+            ℓˢ⁻ = ℓˢₖ
         end
     end
+    finish_gradient_limited_envelope!(ℓ, ℓˢ, i, j, grid, ml, closure, e, N², ℓˢ⁻)
     return nothing
 end
 
@@ -662,29 +701,18 @@ end
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute the primary mixing length at every face of every column, by the formulation of
-`closure.mixing_length` ([`LocalMinimumMixingLength`](@ref), [`IntegralMixingLength`](@ref) or
-[`GradientLimitedMixingLength`](@ref)), from the specific turbulent kinetic energy `e` at the cell
-centers and the stored static stability `N²` at the faces. One thread per column.
-"""
-@kernel function _compute_mixing_length!(ℓ, ℓˢ, grid, closure, e, N²)
-    i, j = @index(Global, NTuple)
-    closure_ij = getclosure(i, j, closure)
-    fill_mixing_length!(ℓ, ℓˢ, i, j, grid, closure_ij.mixing_length, closure_ij, e, N²)
-end
-
-# One thread per column. A backend that runs loops over k slowly inside a kernel (Reactant, where
-# they become one round of launches per level on GPU) may extend this for a whole-array form.
-compute_mixing_length!(ℓ, ℓˢ, grid, closure, e, N²; parameters = :xyz) =
-    launch!(grid.architecture, grid, column_kernel_parameters(parameters),
-            _compute_mixing_length!, ℓ, ℓˢ, grid, closure, e, N²)
-
 # The horizontal part of the volume kernel parameters, for kernels that run one thread per column.
 column_kernel_parameters(::Symbol) = :xy
 column_kernel_parameters(::KernelParameters{S, O}) where {S, O} = KernelParameters(S[1:2], O[1:2])
+
+@inline function cell_mixing_length(i, j, k, grid, ml::LocalMinimumMixingLength, w★ᶜ, N²ᶜ, ℓˢ⁻, ℓˢ⁺)
+    return local_mixing_length_from_state(i, j, k, grid, ml, w★ᶜ, N²ᶜ)
+end
+
+@inline function cell_mixing_length(i, j, k, grid, ml::AbstractMixingLength, w★ᶜ, N²ᶜ, ℓˢ⁻, ℓˢ⁺)
+    ℓᶠ = min(ℓˢ⁻, ℓˢ⁺) + interior_slope(ml) * Δzᶜᶜᶜ(i, j, k, grid) / 2
+    return min(ℓᶠ, local_mixing_length_from_state(i, j, k, grid, ml, w★ᶜ, N²ᶜ))
+end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -695,57 +723,229 @@ For the gradient-limited formulation, the uncapped stratification envelope is ca
 at slope ``ℂⁱ``, then bounded by the center's local penetration depth and wall length ``ℂˢ z``.
 The integral formulation carries its stored face length at slope ``ℂˢ``.
 """
-@inline mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields) =
-    mixing_lengthᶜᶜᶜ(i, j, k, grid, closure.mixing_length, closure, e, closure_fields)
-
-@inline mixing_lengthᶜᶜᶜ(i, j, k, grid, ::LocalMinimumMixingLength, closure, e, closure_fields) =
-    local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²)
-
-@inline function mixing_lengthᶜᶜᶜ(i, j, k, grid, ml::AbstractMixingLength, closure, e, closure_fields)
-    # Carry the uncapped stratification envelope at the interior slope. Carrying the wall-capped
-    # face value would incorrectly impose ℂⁱ on the surface layer when ℂⁱ < ℂˢ.
+@inline function mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields)
+    w★ᶜ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
+    N²ᶜ = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, closure_fields.N²)
     ℓˢ = closure_fields.ℓˢ
-    ℓᶠ = @inbounds min(ℓˢ[i, j, k], ℓˢ[i, j, k+1]) + interior_slope(ml) * Δzᶜᶜᶜ(i, j, k, grid) / 2
-    return min(ℓᶠ, local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²))
+    ℓˢ⁻, ℓˢ⁺ = @inbounds ℓˢ[i, j, k], ℓˢ[i, j, k + 1]
+    return cell_mixing_length(i, j, k, grid, closure.mixing_length, w★ᶜ, N²ᶜ, ℓˢ⁻, ℓˢ⁺)
 end
 
 #####
-##### Diffusivities
+##### Fused column stability, mixing length, diffusivities and implicit sink
 #####
 
-# The static stability at the faces, diagnosed once per stage and read by everything downstream
-@kernel function _compute_tke_static_stability!(N², grid, closure, tracers, buoyancy)
-    i, j, k = @index(Global, NTuple)
-    closure_ij = getclosure(i, j, closure)
-    @inbounds N²[i, j, k] = static_stabilityᶜᶜᶠ(i, j, k, grid, closure_ij.static_stability, buoyancy, tracers)
+@inline function boundary_aware_average(f⁻, f⁺, p⁻, p⁺)
+    f⁺′ = ifelse(p⁺, f⁻, f⁺)
+    f⁻′ = ifelse(p⁻, f⁺′, f⁻)
+    return (f⁺′ + f⁻′) / 2
 end
 
-@kernel function _compute_tke_closure_fields!(closure_fields, grid, closure, velocities, tracers)
-    i, j, k = @index(Global, NTuple)
+@inline function face_mixing_length(i, j, k, grid, ml::GradientLimitedMixingLength, ℓˢ)
+    return ifelse(k == 1, zero(eltype(grid)), min(ℓˢ, ml.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, k, grid)))
+end
 
+@inline face_mixing_length(i, j, k, grid, ::AbstractMixingLength, ℓˢ) = ℓˢ
+
+# Upward column sweep for `N²` (cells `0..Nz` loaded once each via a sliding register state).
+@inline function fill_column_static_stability!(N², i, j, grid, ss, buoyancy::AtmosphereModelBuoyancy, tracers)
+    T, qᵛᵉ = tracers.T, tracers.qᵛᵉ
+    s⁻ = cell_stability_state(i, j, 0, grid, ss, buoyancy, T, qᵛᵉ)
+    @inbounds for k in 1:grid.Nz
+        s⁺ = cell_stability_state(i, j, k, grid, ss, buoyancy, T, qᵛᵉ)
+        N²[i, j, k] = face_static_stability(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), ss, buoyancy)
+        s⁻ = s⁺
+    end
+    return nothing
+end
+
+@inline function fill_column_static_stability!(N², i, j, grid, ss, buoyancy, tracers)
+    @inbounds for k in 1:grid.Nz
+        N²[i, j, k] = static_stabilityᶜᶜᶠ(i, j, k, grid, ss, buoyancy, tracers)
+    end
+    return nothing
+end
+
+# Fused 2-sweep column `N²` + `GradientLimitedMixingLength`: upward sweep computes `N²` with
+# single-load cell sliding and the upward `ℓˢ` envelope; downward sweep finishes `ℓˢ` and `ℓᵐ`.
+@inline function fill_column_stability_and_mixing_length!(N², ℓ, ℓˢ, i, j, grid,
+                                                          ml::GradientLimitedMixingLength,
+                                                          closure, e, tracers, buoyancy::AtmosphereModelBuoyancy)
+    FT = eltype(grid)
+    Nz = grid.Nz
+    ss = closure.static_stability
+    T, qᵛᵉ = tracers.T, tracers.qᵛᵉ
+
+    @inbounds begin
+        s⁻ = cell_stability_state(i, j, 0, grid, ss, buoyancy, T, qᵛᵉ)
+        s⁺ = cell_stability_state(i, j, 1, grid, ss, buoyancy, T, qᵛᵉ)
+        N²[i, j, 1] = face_static_stability(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, 1, grid), ss, buoyancy)
+        s⁻ = s⁺
+
+        ℓˢ⁻ = FT(Inf)
+        ℓˢ[i, j, 1] = ℓˢ⁻
+        w★⁻ = turbulent_velocityᶜᶜᶜ(i, j, 1, grid, closure, e)
+
+        for k in 2:Nz
+            s⁺ = cell_stability_state(i, j, k, grid, ss, buoyancy, T, qᵛᵉ)
+            N²ₖ = face_static_stability(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), ss, buoyancy)
+            N²[i, j, k] = N²ₖ
+            s⁻ = s⁺
+
+            w★⁺ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
+            ℓˢₖ = gradient_limited_upward_step((w★⁻ + w★⁺) / 2, N²ₖ, ℓˢ⁻, Δzᶜᶜᶜ(i, j, k - 1, grid), ml.ℂⁱ)
+            ℓˢ[i, j, k] = ℓˢₖ
+            ℓˢ⁻ = ℓˢₖ
+            w★⁻ = w★⁺
+        end
+    end
+
+    finish_gradient_limited_envelope!(ℓ, ℓˢ, i, j, grid, ml, closure, e, N², ℓˢ⁻)
+    return nothing
+end
+
+@inline function fill_column_stability_and_mixing_length!(N², ℓ, ℓˢ, i, j, grid,
+                                                          ml::LocalMinimumMixingLength,
+                                                          closure, e, tracers, buoyancy::AtmosphereModelBuoyancy)
+    Nz = grid.Nz
+    ss = closure.static_stability
+    T, qᵛᵉ = tracers.T, tracers.qᵛᵉ
+    separate_envelope = ℓˢ !== ℓ
+
+    @inbounds begin
+        s⁻ = cell_stability_state(i, j, 0, grid, ss, buoyancy, T, qᵛᵉ)
+        w★⁻ = turbulent_velocityᶜᶜᶜ(i, j, 0, grid, closure, e)
+
+        for k in 1:Nz
+            s⁺ = cell_stability_state(i, j, k, grid, ss, buoyancy, T, qᵛᵉ)
+            N²ₖ = face_static_stability(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), ss, buoyancy)
+            N²[i, j, k] = N²ₖ
+            s⁻ = s⁺
+
+            w★⁺ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
+            d = ml.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, k, grid)
+            ℓₖ = local_mixing_length_value(d, (w★⁻ + w★⁺) / 2, N²ₖ)
+            ℓ[i, j, k] = ℓₖ
+            separate_envelope && (ℓˢ[i, j, k] = ℓₖ)
+            w★⁻ = w★⁺
+        end
+
+        ℓᴺ⁺¹ = local_mixing_lengthᶜᶜᶠ(i, j, Nz + 1, grid, closure, e, N²)
+        ℓ[i, j, Nz + 1] = ℓᴺ⁺¹
+        separate_envelope && (ℓˢ[i, j, Nz + 1] = ℓᴺ⁺¹)
+    end
+    return nothing
+end
+
+@inline function fill_column_stability_and_mixing_length!(N², ℓ, ℓˢ, i, j, grid, ml, closure, e, tracers, buoyancy)
+    fill_column_static_stability!(N², i, j, grid, closure.static_stability, buoyancy, tracers)
+    fill_mixing_length!(ℓ, ℓˢ, i, j, grid, ml, closure, e, N²)
+    return nothing
+end
+
+@kernel function _compute_tke_stability_and_mixing_length!(N², ℓ, ℓˢ, grid, closure, tracers, buoyancy)
+    i, j = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     e = tracers[TKE_NAME]
-    N² = closure_fields.N²
+    fill_column_stability_and_mixing_length!(N², ℓ, ℓˢ, i, j, grid, closure_ij.mixing_length, closure_ij, e, tracers, buoyancy)
+end
 
-    # The one diffusivity the closure forms, ℓ √e — with the stored mixing length and √e floored
-    # at the minimum TKE and reconstructed from the centers to the face — which the stability
-    # functions scale into Kᵘ, Kᶜ and Kᵉ.
-    ℓ = @inbounds closure_fields.ℓᵐ[i, j, k]
-    K = ℓ * ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure_ij, e)
+@inline face_shear_squared(i, j, k, grid, ::ConstantStabilityClosure, u, v) = zero(grid)
+@inline face_shear_squared(i, j, k, grid, closure, u, v) = shearᶜᶜᶠ(i, j, k, grid, u, v)
 
-    Sᵘ = momentum_stability_functionᶜᶜᶠ(i, j, k, grid, closure_ij, velocities, N²)
-    Sᶜ = tracer_stability_functionᶜᶜᶠ(i, j, k, grid, closure_ij, velocities, N²)
-    Sᵉ = tke_stability_functionᶜᶜᶠ(i, j, k, grid, closure_ij, velocities, N²)
-
-    Kᵘ = min(Sᵘ * K, closure_ij.maximum_viscosity)
-    Kᶜ = min(Sᶜ * K, closure_ij.maximum_tracer_diffusivity)
-    Kᵉ = min(Sᵉ * K, closure_ij.maximum_tke_diffusivity)
-
+@inline function store_face_diffusivities!(closure_fields, i, j, k, grid, closure_ij, ℓˢₖ, w★ᶠ, N²ₖ, S²ₖ)
     FT = eltype(grid)
+    ℓ = face_mixing_length(i, j, k, grid, closure_ij.mixing_length, ℓˢₖ)
+    K = ℓ * w★ᶠ
+    Sᵘ, Sᶜ, Sᵉ = face_stability_functions(closure_ij, N²ₖ, S²ₖ)
+
+    Kᵘ = mask_diffusivity(i, j, k, grid, FT(min(Sᵘ * K, closure_ij.maximum_viscosity)))
+    Kᶜ = mask_diffusivity(i, j, k, grid, FT(min(Sᶜ * K, closure_ij.maximum_tracer_diffusivity)))
+    Kᵉ = mask_diffusivity(i, j, k, grid, FT(min(Sᵉ * K, closure_ij.maximum_tke_diffusivity)))
+
     @inbounds begin
-        closure_fields.Kᵘ[i, j, k] = mask_diffusivity(i, j, k, grid, FT(Kᵘ))
-        closure_fields.Kᶜ[i, j, k] = mask_diffusivity(i, j, k, grid, FT(Kᶜ))
-        closure_fields.Kᵉ[i, j, k] = mask_diffusivity(i, j, k, grid, FT(Kᵉ))
+        closure_fields.Kᵘ[i, j, k] = Kᵘ
+        closure_fields.Kᶜ[i, j, k] = Kᶜ
+        closure_fields.Kᵉ[i, j, k] = Kᵉ
+    end
+    return Kᶜ
+end
+
+@inline function tke_sink_rate_from_state(eᵢ, eᵐⁱⁿ, τ, Sᴰ, ℓ, B)
+    # `minimum_tke` floors only the turbulent velocity of the mixing length; the dissipation
+    # rate follows √e all the way down, so that ε ∝ e^{3/2} below the floor too (as in CATKE).
+    # The `abs` keeps the unselected branch of the `ifelse` from taking √ of a negative number.
+    ω = ifelse(eᵢ < 0, 1 / τ, Sᴰ * sqrt(abs(eᵢ)) / ℓ)
+    # The buoyancy sink rate: -B⁻ / e above the floor and -B⁻ / eᵐⁱⁿ below it, so that the
+    # implicit sink ωᴮ e is continuous at e = eᵐⁱⁿ and vanishes linearly with e.
+    B⁻ = min(0, B)
+    ωᴮ = -B⁻ / max(eᵢ, eᵐⁱⁿ)
+    return ω + ωᴮ
+end
+
+# Fused 1-pass column kernel for `(Kᵘ, Kᶜ, Kᵉ)` and `Lᵉ`: evaluates `shearᶜᶜᶠ` once per face
+# and computes `Lᵉ` from registers without re-reading `Kᶜ`, `N²`, `ℓˢ`, `u`, `v`, `e`, or `ℓᵐ`.
+@kernel function _compute_tke_diffusivities_and_sink!(closure_fields, grid, closure, velocities, tracers)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    closure_ij = getclosure(i, j, closure)
+    ml = closure_ij.mixing_length
+    e = tracers[TKE_NAME]
+    N² = closure_fields.N²
+    ℓˢ = closure_fields.ℓˢ
+    Lᵉ = closure_fields.Lᵉ
+    u, v = velocities.u, velocities.v
+    eᵐⁱⁿ = closure_ij.minimum_tke
+    τ = closure_ij.negative_tke_damping_time_scale
+
+    @inbounds begin
+        w★⁰ = turbulent_velocityᶜᶜᶜ(i, j, 0, grid, closure_ij, e)
+        eᶜ = e[i, j, 1]
+        w★ᶜ = sqrt(max(eᵐⁱⁿ, eᶜ))
+        N²⁻ = N²[i, j, 1]
+        ℓˢ⁻ = ℓˢ[i, j, 1]
+        S²⁻ = face_shear_squared(i, j, 1, grid, closure_ij, u, v)
+        Kᶜ⁻ = store_face_diffusivities!(closure_fields, i, j, 1, grid, closure_ij, ℓˢ⁻, (w★⁰ + w★ᶜ) / 2, N²⁻, S²⁻)
+        B⁻ = -Kᶜ⁻ * N²⁻
+        p⁻ = peripheral_node(i, j, 1, grid, Center(), Center(), Face())
+
+        for k in 1:Nz
+            k⁺ = k + 1
+            N²⁺ = N²[i, j, k⁺]
+            ℓˢ⁺ = ℓˢ[i, j, k⁺]
+            S²⁺ = face_shear_squared(i, j, k⁺, grid, closure_ij, u, v)
+            p⁺ = peripheral_node(i, j, k⁺, grid, Center(), Center(), Face())
+
+            if k < Nz
+                e⁺ = e[i, j, k⁺]
+                w★⁺ = sqrt(max(eᵐⁱⁿ, e⁺))
+                Kᶜ⁺ = store_face_diffusivities!(closure_fields, i, j, k⁺, grid, closure_ij, ℓˢ⁺, (w★ᶜ + w★⁺) / 2, N²⁺, S²⁺)
+            else
+                e⁺ = eᶜ
+                w★⁺ = w★ᶜ
+                Kᶜ⁺ = closure_fields.Kᶜ[i, j, k⁺]
+            end
+
+            B⁺ = -Kᶜ⁺ * N²⁺
+
+            Bᶜ = boundary_aware_average(B⁻, B⁺, p⁻, p⁺)
+            N²ᶜ = boundary_aware_average(N²⁻, N²⁺, p⁻, p⁺)
+            S²ᶜ = boundary_aware_average(S²⁻, S²⁺, p⁻, p⁺)
+            ℓᶜ = cell_mixing_length(i, j, k, grid, ml, w★ᶜ, N²ᶜ, ℓˢ⁻, ℓˢ⁺)
+            Sᴰ = dissipation_stability_function_from_state(closure_ij, N²ᶜ, S²ᶜ)
+
+            ω = tke_sink_rate_from_state(eᶜ, eᵐⁱⁿ, τ, Sᴰ, ℓᶜ, Bᶜ)
+            Lᵉ[i, j, k] = -ω * !inactive_cell(i, j, k, grid)
+
+            eᶜ = e⁺
+            w★ᶜ = w★⁺
+            N²⁻ = N²⁺
+            ℓˢ⁻ = ℓˢ⁺
+            S²⁻ = S²⁺
+            B⁻ = B⁺
+            p⁻ = p⁺
+        end
     end
 end
 
@@ -791,46 +991,14 @@ sink ``ωᴮ e`` is ``-B⁻``; below it the sink falls linearly with ``e``, cont
 stays positive for any time step.
 """
 @inline function tke_sink_rate(i, j, k, grid, closure, e, B, velocities, closure_fields)
-    eᵐⁱⁿ = closure.minimum_tke
     eᵢ = @inbounds e[i, j, k]
     ℓ = mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields)
     Sᴰ = dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure, velocities, closure_fields.N²)
-
-    # `minimum_tke` floors only the turbulent velocity of the mixing length above; the dissipation
-    # rate follows √e all the way down, so that ε ∝ e^{3/2} below the floor too (as in CATKE).
-    # The `abs` keeps the unselected branch of the `ifelse` from taking √ of a negative number.
-    τ = closure.negative_tke_damping_time_scale
-    ω = ifelse(eᵢ < 0, 1 / τ, Sᴰ * sqrt(abs(eᵢ)) / ℓ)
-
-    # The buoyancy sink rate: -B⁻ / e above the floor and -B⁻ / eᵐⁱⁿ below it, so that the
-    # implicit sink ωᴮ e is continuous at e = eᵐⁱⁿ and vanishes linearly with e
-    B⁻ = min(0, B)
-    ωᴮ = -B⁻ / max(eᵢ, eᵐⁱⁿ)
-
-    return ω + ωᴮ
-end
-
-# The linear implicit coefficient Lᵉ of `∂t e = Lᵉ e + ⋯`, at cell centers, from the stored `Kᶜ`,
-# `N²` and the raw specific TKE. Launched after the diffusivity kernel, since it reads `Kᶜ` at the
-# faces above and below the cell.
-@kernel function _compute_tke_implicit_linear_coefficient!(Lᵉ, grid, closure, closure_fields, velocities, tracers)
-    i, j, k = @index(Global, NTuple)
-
-    closure_ij = getclosure(i, j, closure)
-    e = tracers[TKE_NAME]
-    N² = closure_fields.N²
-
-    B = ℑbzᵃᵃᶜ(i, j, k, grid, buoyancy_productionᶜᶜᶠ, closure_fields.Kᶜ, N²)
-    ω = tke_sink_rate(i, j, k, grid, closure_ij, e, B, velocities, closure_fields)
-    active = !inactive_cell(i, j, k, grid)
-
-    @inbounds Lᵉ[i, j, k] = - ω * active
+    return tke_sink_rate_from_state(eᵢ, closure.minimum_tke, closure.negative_tke_damping_time_scale, Sᴰ, ℓ, B)
 end
 
 # Called from `update_state!`, where every tracer — `ρe` included — momentarily holds its specific
-# value, so the kernels read `e` directly from the tracer. The static stability is diagnosed
-# first, then the mixing length column by column from it; the diffusivities and the implicit
-# coefficient then read both stored fields.
+# value, so the kernels read `e` directly from the tracer.
 function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
                                                          closure::FlavorOfTKEClosure,
                                                          model; parameters = :xyz)
@@ -843,17 +1011,13 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     arch = grid.architecture
     tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
     buoyancy = Oceananigans.TurbulenceClosures.buoyancy_force(model)
+    column_parameters = column_kernel_parameters(parameters)
 
-    launch!(arch, grid, parameters, _compute_tke_static_stability!,
-            closure_fields.N², grid, closure, tracers, buoyancy)
+    launch!(arch, grid, column_parameters, _compute_tke_stability_and_mixing_length!,
+            closure_fields.N², closure_fields.ℓᵐ, closure_fields.ℓˢ, grid, closure, tracers, buoyancy)
 
-    compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, grid, closure, tracers[TKE_NAME], closure_fields.N²; parameters)
-
-    launch!(arch, grid, parameters, _compute_tke_closure_fields!,
+    launch!(arch, grid, column_parameters, _compute_tke_diffusivities_and_sink!,
             closure_fields, grid, closure, model.velocities, tracers)
-
-    launch!(arch, grid, parameters, _compute_tke_implicit_linear_coefficient!,
-            closure_fields.Lᵉ, grid, closure, closure_fields, model.velocities, tracers)
 
     return nothing
 end
@@ -885,11 +1049,10 @@ centers — to the tendency of the `ρe` tracer. Under an explicit time discreti
 
     closure_ij = getclosure(i, j, closure)
 
-    # Retain CATKE's metric-weighted spatial reconstruction, but use the current stage's
-    # shear in both slots: averaging with the start of the full step changes the RHS
-    # integrated by Runge–Kutta and can make production negative when the shear reverses.
+    # Retain CATKE's metric-weighted spatial reconstruction using the current stage's velocity
+    # (single-velocity overload halves vertical-shear loads vs passing `(u, u, v, v)`).
     u, v = velocities.u, velocities.v
-    P = shear_production(i, j, k, grid, closure_fields.Kᵘ, u, u, v, v)
+    P = shear_production(i, j, k, grid, closure_fields.Kᵘ, u, v)
     B = ℑbzᵃᵃᶜ(i, j, k, grid, buoyancy_productionᶜᶜᶠ, closure_fields.Kᶜ, closure_fields.N²)
     B⁺ = max(0, B)
 

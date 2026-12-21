@@ -127,22 +127,24 @@ end
 
 const RichardsonStabilityClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:RationalStabilityFunction}
 
-@inline function momentum_stability_functionᶜᶜᶠ(i, j, k, grid, closure::RichardsonStabilityClosure, velocities, N²)
-    Ri = Riᶜᶜᶠ(i, j, k, grid, closure, velocities, N²)
-    return momentum_stability_function(closure.stability_functions, Ri)
-end
-
-@inline function tracer_stability_functionᶜᶜᶠ(i, j, k, grid, closure::RichardsonStabilityClosure, velocities, N²)
-    Ri = Riᶜᶜᶠ(i, j, k, grid, closure, velocities, N²)
-    return tracer_stability_function(closure.stability_functions, Ri)
-end
-
-@inline function tke_stability_functionᶜᶜᶠ(i, j, k, grid, closure::RichardsonStabilityClosure, velocities, N²)
-    Ri = Riᶜᶜᶠ(i, j, k, grid, closure, velocities, N²)
-    return tke_stability_function(closure.stability_functions, Ri)
-end
-
 @inline function dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::RichardsonStabilityClosure, velocities, N²)
     Ri = Riᶜᶜᶜ(i, j, k, grid, closure, velocities, N²)
+    return dissipation_stability_function(closure.stability_functions, Ri)
+end
+
+@inline function face_stability_functions(closure::RichardsonStabilityClosure, N², S²)
+    sf = closure.stability_functions
+    Ri = richardson_number(N², S², closure.minimum_shear_squared)
+    stable = Ri ≥ 0
+    Riᵇ = ifelse(stable, sf.Ri⁺, sf.Ri⁻)
+    shape = 1 / (1 + Riᵇ / abs(Ri))
+    Sᵘ = sf.ℂᵘ⁰ + (ifelse(stable, sf.ℂᵘ⁺, sf.ℂᵘ⁻) - sf.ℂᵘ⁰) * shape
+    Sᶜ = sf.ℂᶜ⁰ + (ifelse(stable, sf.ℂᶜ⁺, sf.ℂᶜ⁻) - sf.ℂᶜ⁰) * shape
+    Sᵉ = sf.ℂᵉ⁰ + (ifelse(stable, sf.ℂᵉ⁺, sf.ℂᵉ⁻) - sf.ℂᵉ⁰) * shape
+    return Sᵘ, Sᶜ, Sᵉ
+end
+
+@inline function dissipation_stability_function_from_state(closure::RichardsonStabilityClosure, N², S²)
+    Ri = richardson_number(N², S², closure.minimum_shear_squared)
     return dissipation_stability_function(closure.stability_functions, Ri)
 end

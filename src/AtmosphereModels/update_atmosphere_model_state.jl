@@ -1,9 +1,11 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
 using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
-using Oceananigans.Advection: AbstractUpwindBiasedAdvectionScheme, update_advection!,
-                              paired_tracer_flux_divergence, advection_workgroup
-using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
+using Oceananigans.Advection: AbstractUpwindBiasedAdvectionScheme, BoundsPreservingWENO, FluxFormAdvection,
+                              batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!,
+                              update_adaptive_timestep!, update_advection!
+using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!, fill_halo_regions!,
+                                       compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
                                        BoundaryCondition, Flux
 using Oceananigans.Fields: Field
@@ -12,13 +14,12 @@ using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parame
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
-using Oceananigans.TimeSteppers: TimeSteppers, Clock, time_discretization
+using Oceananigans.TimeSteppers: TimeSteppers, Clock
 using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormulation,
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters, ExplicitTimeDiscretization,
-                          VerticallyImplicitTimeDiscretization, AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -136,17 +137,96 @@ end
 compute_total_density!(model) = nothing
 
 # Breeze's advection container is keyed by prognostic name rather than Oceananigans'
-# `(momentum, tracers...)`, so pair each scheme with the specific field it reconstructs.
-function Oceananigans.Advection.update_advection!(advection::NamedTuple, model::AtmosphereModel)
+# `(momentum, tracers...)`, so pair each scheme with the specific field it reconstructs,
+# refresh adaptive timesteps, and update bounds-preserving limiters in sparsity-coherent
+# velocity-grouped batches followed by one batched bottom/top halo fill.
+function Oceananigans.Advection.update_advection!(advection::NamedTuple{names}, model::AtmosphereModel) where names
     fields = reconstructed_fields(model, advection)
-    return update_each_advection!(values(advection), values(fields), model)
+    update_each_adaptive_timestep!(values(advection), model)
+    return update_grouped_bounds_preserving_limiters!(map(Val, names), values(advection), values(fields), model)
 end
 
-@inline update_each_advection!(::Tuple{}, ::Tuple{}, model) = nothing
+@inline update_each_adaptive_timestep!(::Tuple{}, model) = nothing
+@inline function update_each_adaptive_timestep!(schemes::Tuple, model)
+    update_adaptive_timestep!(first(schemes), model)
+    return update_each_adaptive_timestep!(Base.tail(schemes), model)
+end
 
-@inline function update_each_advection!(schemes::Tuple, fields::Tuple, model)
-    Oceananigans.Advection.update_advection!(first(schemes), model, first(fields))
-    return update_each_advection!(Base.tail(schemes), Base.tail(fields), model)
+@inline scalar_velocity_group_key(microphysics, val_name::Val, ::Nothing) = Val(:none)
+@inline scalar_velocity_group_key(microphysics, val_name::Val, Uᵖ) = sedimentation_velocity_key(microphysics, val_name)
+
+@inline select_same_key(::Val{K}, ::Tuple{}) where K = ((), ())
+@inline function select_same_key(k::Val{K}, items::Tuple) where K
+    head = first(items)
+    same, rest = select_same_key(k, Base.tail(items))
+    if head[1] === k
+        return ((head, same...), rest)
+    else
+        return (same, (head, rest...))
+    end
+end
+
+@inline group_by_key(::Tuple{}) = ()
+@inline function group_by_key(items::Tuple)
+    k = first(items)[1]
+    same, rest = select_same_key(k, items)
+    return (same, group_by_key(rest)...)
+end
+
+# Split grouped tuples into groups of length ≥ min_shared and one flat tuple of smaller groups.
+@inline partition_shared_groups(::Val{M}, ::Tuple{}) where M = ((), ())
+@inline function partition_shared_groups(min_shared::Val{M}, groups::Tuple) where M
+    g = first(groups)
+    shared, small = partition_shared_groups(min_shared, Base.tail(groups))
+    if length(g) >= M
+        return ((g, shared...), small)
+    else
+        return (shared, (g..., small...))
+    end
+end
+
+@inline vertical_limiter_scheme(scheme) = scheme
+@inline vertical_limiter_scheme(scheme::FluxFormAdvection) = scheme.z
+
+@inline collect_limiter_items(::Tuple{}, ::Tuple{}, ::Tuple{}, model) = ()
+
+@inline function collect_limiter_items(names::Tuple, schemes::Tuple, fields::Tuple, model)
+    val_name = first(names)
+    scheme = vertical_limiter_scheme(first(schemes))
+    field = first(fields)
+    rest = collect_limiter_items(Base.tail(names), Base.tail(schemes), Base.tail(fields), model)
+    if scheme isa BoundsPreservingWENO && !isnothing(field)
+        Uᵖ = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name)
+        key = scalar_velocity_group_key(model.microphysics, val_name, Uᵖ)
+        return ((key, scheme, field), rest...)
+    else
+        return rest
+    end
+end
+
+@inline launch_limiter_group!(::Tuple{}, grid, ::Val) = ()
+
+@inline function launch_limiter_group!(items::Tuple, grid, batch_size::Val)
+    return compute_bounds_preserving_limiters!(map(item -> item[2], items), grid, map(item -> item[3], items); batch_size)
+end
+
+@inline launch_limiter_groups!(::Tuple{}, grid, ::Val) = ()
+
+@inline function launch_limiter_groups!(groups::Tuple, grid, batch_size::Val)
+    limiters = launch_limiter_group!(first(groups), grid, batch_size)
+    return (limiters..., launch_limiter_groups!(Base.tail(groups), grid, batch_size)...)
+end
+
+function update_grouped_bounds_preserving_limiters!(names::Tuple, schemes::Tuple, fields::Tuple, model)
+    items = collect_limiter_items(names, schemes, fields, model)
+    isempty(items) && return nothing
+    # Group non-sedimenting dense scalars (`:none`), shared-velocity condensate (`:ρqⁱ`), and
+    # remaining sparse hydrometeors separately so clear-air warps exit `constant_stencil` together.
+    shared_groups, small_items = partition_shared_groups(Val(2), group_by_key(items))
+    shared_limiters = launch_limiter_groups!(shared_groups, model.grid, Val(2))
+    small_limiters  = launch_limiter_group!(small_items, model.grid, Val(2))
+    fill_bottom_and_top_halo!((shared_limiters..., small_limiters...))
+    return nothing
 end
 
 # The specific field each scheme reconstructs, keyed like `advection`. `momentum` limits
@@ -574,11 +654,11 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
                                     overwrite_empty = Val(false)) where F
     moist_name = moisture_prognostic_name(model.microphysics)
     scalars = specific_scalar_fields(model)
-    # Place moisture last (tracer id Val(2)) so it sits adjacent to trailing non-sedimenting tracers (e.g. TKE).
+    # Place moisture last (tracer id Val(2)) alongside non-sedimenting tracers (e.g. TKE).
     all_names = (map(Val, keys(scalars))..., Val(moist_name))
     all_fields = (values(scalars)..., specific_prognostic_moisture(model))
-    launch_scalar_tendencies!(all_names, all_fields, Val(3), kernel, overwrite_empty,
-                              model, model_fields, advecting_velocities)
+    launch_grouped_scalar_tendencies!(all_names, all_fields, kernel, overwrite_empty,
+                                      model, model_fields, advecting_velocities)
 
     #####
     ##### Fused microphysics tendencies (no-op by default; schemes opt in)
@@ -593,22 +673,29 @@ has_continuity_correction(dynamics) = false
 
 # Vertically implicit scalar diffusivity still evaluates explicit boundary fluxes at k = 1 and k = Nz + 1
 # when a field carries a non-flux vertical boundary condition (e.g. Value or Gradient).
-has_zero_explicit_scalar_diffusion(::Nothing, field) = true
-has_zero_explicit_scalar_diffusion(closures::Tuple, field) = all(closure -> has_zero_explicit_scalar_diffusion(closure, field), closures)
-function has_zero_explicit_scalar_diffusion(::AbstractScalarDiffusivity{<:VerticallyImplicitTimeDiscretization, VerticalFormulation}, field::Field)
+@inline has_zero_explicit_scalar_diffusion(::Nothing, field) = true
+@inline has_zero_explicit_scalar_diffusion(::Tuple{}, field) = true
+
+@inline function has_zero_explicit_scalar_diffusion(closures::Tuple, field)
+    return has_zero_explicit_scalar_diffusion(first(closures), field) &&
+           has_zero_explicit_scalar_diffusion(Base.tail(closures), field)
+end
+
+@inline function has_zero_explicit_scalar_diffusion(::AbstractScalarDiffusivity{<:VerticallyImplicitTimeDiscretization, VerticalFormulation}, field::Field)
+    isnothing(field.boundary_conditions) && return true
     bottom = field.boundary_conditions.bottom
     top = field.boundary_conditions.top
     return (isnothing(bottom) || bottom isa BoundaryCondition{<:Flux}) &&
            (isnothing(top)    || top    isa BoundaryCondition{<:Flux})
 end
-has_zero_explicit_scalar_diffusion(closure, field) = false
 
-same_vertical_time_discretization(::ExplicitTimeDiscretization, ::ExplicitTimeDiscretization) = true
-function same_vertical_time_discretization(td_1::TD, td_2::TD) where {TD <: AdaptiveVerticallyImplicitDiscretization}
-    return td_1 === td_2 ||
-           (td_1.cfl === td_2.cfl && td_1.Δt isa Ref{<:Base.IEEEFloat} && td_1.Δt[] === td_2.Δt[])
-end
-same_vertical_time_discretization(td_1, td_2) = false
+@inline has_zero_explicit_scalar_diffusion(closure, field) = false
+
+@inline is_purely_vertical_offset(::Nothing) = true
+@inline is_purely_vertical_offset(Uᵖ) = Uᵖ.u isa ZeroField && Uᵖ.v isa ZeroField
+
+@inline vertical_offset_field(::Nothing) = nothing
+@inline vertical_offset_field(Uᵖ) = Uᵖ.w isa ZeroField ? nothing : Uᵖ.w
 
 # See dynamics_kernel_functions.jl
 @kernel function compute_scalar_tendency!(Gc, grid, args)
@@ -622,141 +709,172 @@ end
     @inbounds Gc[i, j, k] += scalar_tendency(i, j, k, grid, args...)
 end
 
-@kernel function _compute_advective_scalar_tendency!(Gc, grid, advection, ρ, U, c)
-    i, j, k = @index(Global, NTuple)
-    @inbounds Gc[i, j, k] = -div_ρUc(i, j, k, grid, advection, ρ, U, c)
-end
+@inline symbol_of(::Val{name}) where name = name
 
-@kernel function _add_advective_scalar_tendency!(Gc, grid, advection, ρ, U, c)
-    i, j, k = @index(Global, NTuple)
-    @inbounds Gc[i, j, k] -= div_ρUc(i, j, k, grid, advection, ρ, U, c)
-end
-
-@kernel function _compute_paired_advective_scalar_tendency!(G₁, G₂, grid, advection_1, advection_2, ρ, U, c₁, c₂)
-    i, j, k = @index(Global, NTuple)
-    d₁, d₂ = paired_tracer_flux_divergence(i, j, k, grid, advection_1, advection_2, ρ, U, c₁, c₂)
-    @inbounds G₁[i, j, k] = -d₁
-    @inbounds G₂[i, j, k] = -d₂
-end
-
-@kernel function _add_paired_advective_scalar_tendency!(G₁, G₂, grid, advection_1, advection_2, ρ, U, c₁, c₂)
-    i, j, k = @index(Global, NTuple)
-    d₁, d₂ = paired_tracer_flux_divergence(i, j, k, grid, advection_1, advection_2, ρ, U, c₁, c₂)
-    @inbounds G₁[i, j, k] -= d₁
-    @inbounds G₂[i, j, k] -= d₂
-end
-
-function is_purely_advective_scalar(kernel, model, ::Val{name}, field) where name
+@inline function is_statically_batchable_scalar(kernel, model, val_name::Val{name}, field) where name
     (kernel === compute_scalar_tendency! || kernel === add_scalar_tendency!) || return false
     has_continuity_correction(model.dynamics) && return false
-    forcing = model.forcing[name]
-    (forcing isa Returns{<:Number} && iszero(forcing.value)) || return false
-    return has_zero_explicit_scalar_diffusion(model.closure, field)
+    model.forcing[name] isa Returns{<:Number} || return false
+    model.advection[name] isa AbstractUpwindBiasedAdvectionScheme || return false
+    has_zero_explicit_scalar_diffusion(model.closure, field) || return false
+    Uᵖ = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name)
+    return is_purely_vertical_offset(Uᵖ)
 end
 
-function can_pair_scalar_tendencies(kernel, overwrite_empty, model, val_name_1::Val{name_1}, field_1,
-                                    val_name_2::Val{name_2}, field_2) where {name_1, name_2}
-    is_purely_advective_scalar(kernel, model, val_name_1, field_1) || return false
-    is_purely_advective_scalar(kernel, model, val_name_2, field_2) || return false
-    scalar_accumulate(overwrite_empty, model, val_name_1) === scalar_accumulate(overwrite_empty, model, val_name_2) || return false
-    advection_1 = model.advection[name_1]
-    advection_2 = model.advection[name_2]
-    advection_1 isa AbstractUpwindBiasedAdvectionScheme || return false
-    advection_2 isa AbstractUpwindBiasedAdvectionScheme || return false
-    same_vertical_time_discretization(time_discretization(advection_1), time_discretization(advection_2)) || return false
-    velocity_1 = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_1)
-    velocity_2 = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_2)
-    return velocity_1 === velocity_2
+@inline function is_purely_advective_scalar(kernel, model, val_name::Val{name}, field) where name
+    is_statically_batchable_scalar(kernel, model, val_name, field) || return false
+    return iszero(model.forcing[name].value)
 end
 
-@inline effective_advective_kernel(::typeof(compute_scalar_tendency!), ::Val) = compute_scalar_tendency!
-@inline effective_advective_kernel(::typeof(add_scalar_tendency!), ::Val{true}) = add_scalar_tendency!
-@inline effective_advective_kernel(::typeof(add_scalar_tendency!), ::Val{false}) = compute_scalar_tendency!
+@inline advective_accumulate(::typeof(compute_scalar_tendency!), overwrite_empty, model, val_name) = Val(false)
+@inline advective_accumulate(::typeof(add_scalar_tendency!), overwrite_empty, model, val_name) =
+    scalar_accumulate(overwrite_empty, model, val_name)
 
-@noinline function launch_advective_scalar_tendency!(kernel, grid, Gc, advection, ρ, velocity, field)
-    arch = grid.architecture
-    advective_kernel = kernel === compute_scalar_tendency! ? _compute_advective_scalar_tendency! : _add_advective_scalar_tendency!
-    launch!(arch, grid, :xyz, advective_kernel, Gc, grid, advection, ρ, velocity, field;
-            workgroup = advection_workgroup(arch))
-    return nothing
+@inline all_zero_forcing(::Tuple{}, model) = true
+
+@inline function all_zero_forcing(items::Tuple, model)
+    return iszero(getproperty(model.forcing, symbol_of(first(items)[2])).value) &&
+           all_zero_forcing(Base.tail(items), model)
 end
 
-@noinline function launch_paired_advective_scalar_tendency!(kernel, grid, G₁, G₂, advection_1, advection_2,
-                                                           ρ, velocity, field_1, field_2)
-    arch = grid.architecture
-    paired_kernel = kernel === compute_scalar_tendency! ? _compute_paired_advective_scalar_tendency! : _add_paired_advective_scalar_tendency!
-    launch!(arch, grid, :xyz, paired_kernel, G₁, G₂, grid, advection_1, advection_2, ρ, velocity, field_1, field_2;
-            workgroup = advection_workgroup(arch))
-    return nothing
+@inline all_same_item_key(::Val, ::Tuple{}) = true
+
+@inline function all_same_item_key(k::Val, items::Tuple)
+    return first(items)[1] === k && all_same_item_key(k, Base.tail(items))
 end
 
-@noinline function _launch_full_scalar_tendency!(val_name::Val{name}, id, field, kernel, accumulate, model,
-                                                 model_fields, advecting_velocities) where name
+@inline all_identical_values(v, ::Tuple{}) = true
+@inline all_identical_values(v, t::Tuple) = first(t) === v && all_identical_values(v, Base.tail(t))
+
+@noinline function launch_full_scalar_tendency!(val_name::Val{name}, id, field, kernel, overwrite_empty, model,
+                                                @nospecialize(model_fields), advecting_velocities) where name
     grid = model.grid
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
     scalar_args = (field, id, val_name, model.forcing[name], model.advection[name], common_args...)
+    accumulate = scalar_accumulate(overwrite_empty, model, val_name)
     launch_scalar_tendency!(kernel, grid.architecture, grid, val_name,
                             getproperty(model.timestepper.Gⁿ, name), scalar_args, accumulate)
     return nothing
 end
 
-@noinline function launch_full_scalar_tendency!(@nospecialize(val_name), @nospecialize(id), @nospecialize(field),
-                                                @nospecialize(kernel), @nospecialize(accumulate), @nospecialize(model),
-                                                @nospecialize(model_fields), @nospecialize(advecting_velocities))
-    return _launch_full_scalar_tendency!(val_name, id, field, kernel, accumulate, model, model_fields, advecting_velocities)
-end
-
 @noinline function launch_single_scalar_tendency!(val_name::Val{name}, id, field, kernel, overwrite_empty, model,
                                                   @nospecialize(model_fields), advecting_velocities) where name
-    accumulate = scalar_accumulate(overwrite_empty, model, val_name)
     if is_purely_advective_scalar(kernel, model, val_name, field)
-        velocity = sum_of_velocities(advecting_velocities, microphysical_velocities(model.microphysics, model.microphysical_fields, val_name))
-        effective_kernel = effective_advective_kernel(kernel, accumulate)
-        launch_advective_scalar_tendency!(effective_kernel, model.grid, getproperty(model.timestepper.Gⁿ, name),
-                                          model.advection[name], total_density(model.dynamics), velocity, field)
+        wˢ = vertical_offset_field(microphysical_velocities(model.microphysics, model.microphysical_fields, val_name))
+        accumulate = advective_accumulate(kernel, overwrite_empty, model, val_name)
+        batched_tracer_flux_divergence!((getproperty(model.timestepper.Gⁿ, name),), model.grid,
+                                        (model.advection[name],), advecting_velocities, (field,);
+                                        density = total_density(model.dynamics),
+                                        vertical_velocity_offset = wˢ,
+                                        sign = Val(-1), accumulate)
     else
-        launch_full_scalar_tendency!(val_name, id, field, kernel, accumulate, model, model_fields, advecting_velocities)
+        launch_full_scalar_tendency!(val_name, id, field, kernel, overwrite_empty, model, model_fields, advecting_velocities)
     end
     return nothing
 end
 
-@noinline function launch_paired_scalar_tendency!(kernel, overwrite_empty, model, val_name_1::Val{name_1}, field_1,
-                                                  val_name_2::Val{name_2}, field_2, advecting_velocities) where {name_1, name_2}
-    accumulate = scalar_accumulate(overwrite_empty, model, val_name_1)
-    effective_kernel = effective_advective_kernel(kernel, accumulate)
-    velocity = sum_of_velocities(advecting_velocities, microphysical_velocities(model.microphysics, model.microphysical_fields, val_name_1))
-    launch_paired_advective_scalar_tendency!(effective_kernel, model.grid,
-                                             getproperty(model.timestepper.Gⁿ, name_1),
-                                             getproperty(model.timestepper.Gⁿ, name_2),
-                                             model.advection[name_1], model.advection[name_2],
-                                             total_density(model.dynamics), velocity, field_1, field_2)
-    return nothing
+@inline launch_fallback_items!(::Tuple{}, kernel, overwrite_empty, model, model_fields, advecting_velocities) = nothing
+
+@inline function launch_fallback_items!(items::Tuple, kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    item = first(items)
+    launch_single_scalar_tendency!(item[2], item[3], item[4], kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    return launch_fallback_items!(Base.tail(items), kernel, overwrite_empty, model, model_fields, advecting_velocities)
 end
 
-@noinline launch_scalar_tendencies!(::Tuple{}, ::Tuple{}, ::Val, args...) = nothing
+@noinline launch_advective_batch!(::Tuple{}, ::Val, ::Val, kernel, overwrite_empty, model, model_fields, advecting_velocities) = nothing
 
-# The trailing element is always the prognostic moisture field, whose tracer id is Val(2).
-@noinline function launch_scalar_tendencies!(names::Tuple{Any}, fields::Tuple{Any}, ::Val,
-                                             kernel, overwrite_empty, model, @nospecialize(model_fields), advecting_velocities)
-    launch_single_scalar_tendency!(first(names), Val(2), first(fields),
-                                   kernel, overwrite_empty, model, model_fields, advecting_velocities)
-    return nothing
-end
-
-@noinline function launch_scalar_tendencies!(names::Tuple, fields::Tuple, ::Val{id},
-                                             kernel, overwrite_empty, model, @nospecialize(model_fields), advecting_velocities) where id
-    name_1, name_2 = names[1], names[2]
-    field_1, field_2 = fields[1], fields[2]
-    if can_pair_scalar_tendencies(kernel, overwrite_empty, model, name_1, field_1, name_2, field_2)
-        launch_paired_scalar_tendency!(kernel, overwrite_empty, model, name_1, field_1, name_2, field_2, advecting_velocities)
-        return launch_scalar_tendencies!(Base.tail(Base.tail(names)), Base.tail(Base.tail(fields)), Val(id + 2),
-                                         kernel, overwrite_empty, model, model_fields, advecting_velocities)
-    else
-        launch_single_scalar_tendency!(name_1, Val(id), field_1,
-                                       kernel, overwrite_empty, model, model_fields, advecting_velocities)
-        return launch_scalar_tendencies!(Base.tail(names), Base.tail(fields), Val(id + 1),
-                                         kernel, overwrite_empty, model, model_fields, advecting_velocities)
+@noinline function launch_advective_batch!(items::Tuple, batch_size::Val, accumulate::Val, kernel, overwrite_empty, model,
+                                           @nospecialize(model_fields), advecting_velocities)
+    if !all_zero_forcing(items, model)
+        return launch_fallback_items!(items, kernel, overwrite_empty, model, model_fields, advecting_velocities)
     end
+    Gs = map(item -> getproperty(model.timestepper.Gⁿ, symbol_of(item[2])), items)
+    schemes = map(item -> getproperty(model.advection, symbol_of(item[2])), items)
+    cs = map(item -> item[4], items)
+    ws = map(item -> vertical_offset_field(microphysical_velocities(model.microphysics, model.microphysical_fields, item[2])), items)
+    density = total_density(model.dynamics)
+    if all_same_item_key(first(items)[1], Base.tail(items)) && all_identical_values(first(ws), Base.tail(ws))
+        batched_tracer_flux_divergence!(Gs, model.grid, schemes, advecting_velocities, cs;
+                                        density, vertical_velocity_offset = first(ws),
+                                        sign = Val(-1), accumulate, batch_size)
+    else
+        batched_tracer_flux_divergence!(Gs, model.grid, schemes, advecting_velocities, cs;
+                                        density, vertical_velocity_offset = ws,
+                                        sign = Val(-1), accumulate, batch_size)
+    end
+    return nothing
+end
+
+@inline launch_advective_groups!(::Tuple{}, ::Val, ::Val, kernel, overwrite_empty, model, model_fields, advecting_velocities) = nothing
+
+@inline function launch_advective_groups!(groups::Tuple, batch_size::Val, accumulate::Val, kernel, overwrite_empty, model,
+                                          model_fields, advecting_velocities)
+    launch_advective_batch!(first(groups), batch_size, accumulate, kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    return launch_advective_groups!(Base.tail(groups), batch_size, accumulate, kernel, overwrite_empty, model,
+                                    model_fields, advecting_velocities)
+end
+
+@inline launch_advective_partition!(::Tuple{}, ::Val, kernel, overwrite_empty, model, model_fields, advecting_velocities) = nothing
+
+function launch_advective_partition!(batchable::Tuple, accumulate::Val, kernel, overwrite_empty, model,
+                                     @nospecialize(model_fields), advecting_velocities)
+    # Keep shared-velocity groups of size ≥ 3 (e.g. P3 ice `(ρqⁱ, ρqᶠ, ρbᶠ, ρqʷⁱ)` sharing `wⁱ`)
+    # as shared-w batches (up to K = 4), and pack remaining scalars in distinct-w batches of K = 3.
+    shared_groups, remaining = partition_shared_groups(Val(3), group_by_key(batchable))
+    launch_advective_groups!(shared_groups, Val(4), accumulate, kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    launch_advective_batch!(remaining, Val(3), accumulate, kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    return nothing
+end
+
+# Partition scalars at compile time into `(overwrite_batchable, accumulate_batchable, full)` while
+# preserving the trailing moisture tracer id `Val(2)` for any non-batchable scalar falling back to
+# `scalar_tendency`.
+@inline partition_scalar_items(::Tuple{}, ::Tuple{}, ::Val, kernel, overwrite_empty, model) = ((), (), ())
+
+@inline function partition_scalar_items(names::Tuple{Any}, fields::Tuple{Any}, ::Val, kernel, overwrite_empty, model)
+    return classify_scalar_item(first(names), Val(2), first(fields), (), (), (), kernel, overwrite_empty, model)
+end
+
+@inline function partition_scalar_items(names::Tuple{Any, Any, Vararg}, fields::Tuple{Any, Any, Vararg},
+                                        ::Val{id}, kernel, overwrite_empty, model) where id
+    overwrite_batchable, accumulate_batchable, full =
+        partition_scalar_items(Base.tail(names), Base.tail(fields), Val(id + 1), kernel, overwrite_empty, model)
+    return classify_scalar_item(first(names), Val(id), first(fields),
+                                overwrite_batchable, accumulate_batchable, full, kernel, overwrite_empty, model)
+end
+
+@inline function classify_scalar_item(val_name::Val, id::Val, field, overwrite_batchable, accumulate_batchable, full,
+                                      kernel, overwrite_empty, model)
+    if is_statically_batchable_scalar(kernel, model, val_name, field)
+        Uᵖ = microphysical_velocities(model.microphysics, model.microphysical_fields, val_name)
+        key = scalar_velocity_group_key(model.microphysics, val_name, Uᵖ)
+        item = (key, val_name, id, field)
+        if advective_accumulate(kernel, overwrite_empty, model, val_name) === Val(false)
+            return ((item, overwrite_batchable...), accumulate_batchable, full)
+        else
+            return (overwrite_batchable, (item, accumulate_batchable...), full)
+        end
+    else
+        return (overwrite_batchable, accumulate_batchable, ((val_name, id, field), full...))
+    end
+end
+
+@inline launch_full_scalar_items!(::Tuple{}, kernel, overwrite_empty, model, model_fields, advecting_velocities) = nothing
+
+@inline function launch_full_scalar_items!(items::Tuple, kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    item = first(items)
+    launch_full_scalar_tendency!(item[1], item[2], item[3], kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    return launch_full_scalar_items!(Base.tail(items), kernel, overwrite_empty, model, model_fields, advecting_velocities)
+end
+
+function launch_grouped_scalar_tendencies!(all_names::Tuple, all_fields::Tuple, kernel, overwrite_empty, model,
+                                           @nospecialize(model_fields), advecting_velocities)
+    overwrite_batchable, accumulate_batchable, full =
+        partition_scalar_items(all_names, all_fields, Val(3), kernel, overwrite_empty, model)
+    launch_advective_partition!(overwrite_batchable, Val(false), kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    launch_advective_partition!(accumulate_batchable, Val(true), kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    launch_full_scalar_items!(full, kernel, overwrite_empty, model, model_fields, advecting_velocities)
+    return nothing
 end
 
 # The specific (per-mass) fields of the microphysical prognostics and the tracers, keyed by

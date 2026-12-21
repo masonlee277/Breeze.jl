@@ -987,6 +987,10 @@ end
 @inline AM.sedimentation_velocity(::P3, μ, ::Val{:ρbᶠ}) = μ.wⁱ
 @inline AM.sedimentation_velocity(::P3, μ, ::Val{:ρqʷⁱ}) = μ.wⁱ
 
+@inline AM.sedimentation_velocity_key(::P3, ::Val{:ρqᶠ})  = Val(:ρqⁱ)
+@inline AM.sedimentation_velocity_key(::P3, ::Val{:ρbᶠ})  = Val(:ρqⁱ)
+@inline AM.sedimentation_velocity_key(::P3, ::Val{:ρqʷⁱ}) = Val(:ρqⁱ)
+
 # Liquid fraction of each sedimenting condensate mass (1 liquid, 0 ice), which routes its mass flux to the
 # right latent heat in the sedimentation transport of ρθ and ρs.
 #

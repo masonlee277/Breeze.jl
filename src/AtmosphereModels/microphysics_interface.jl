@@ -1143,6 +1143,9 @@ Microphysics schemes extend this function for each sedimenting tracer, dispatchi
 """
 @inline sedimentation_velocity(microphysics, microphysical_fields, ::Val) = nothing
 
+# Compile-time key grouping scalars that share a sedimentation velocity field.
+@inline sedimentation_velocity_key(microphysics, val_name::Val) = val_name
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

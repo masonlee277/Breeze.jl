@@ -212,3 +212,94 @@ end
 
     AM.tracer_specific_to_density!(model)
 end
+
+@testset "Velocity-grouped P3 batched advection and sparsity-grouped limiters [$FT]" for FT in test_float_types()
+    grid = RectilinearGrid(default_arch, FT; size=(8, 8, 8), halo=(5, 5, 5),
+                           x=(0, 16_000), y=(0, 16_000), z=(0, 16_000),
+                           topology=(Periodic, Periodic, Bounded))
+    constants = ThermodynamicConstants(FT)
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    p3 = P3Microphysics(FT)
+    closure = ScalarDiffusivity(VerticallyImplicitTimeDiscretization(), Oceananigans.TurbulenceClosures.VerticalFormulation(); ν=FT(1e-2), κ=FT(1e-2))
+    adaptive_implicit = AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(0.5))
+    scalar_advection = WENO(FT; order=5, bounds=(zero(FT), FT(Inf)), time_discretization=adaptive_implicit)
+
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants,
+                            microphysics=p3, closure, tracers=:ρe,
+                            momentum_advection=WENO(FT; order=5, time_discretization=adaptive_implicit),
+                            scalar_advection)
+
+    set!(model; ρ=model.dynamics.reference_state.density, θ=300,
+                u=(x, y, z) -> FT(12) * sin(FT(2π) * x / FT(16_000)),
+                v=(x, y, z) -> FT(-10) * cos(FT(2π) * y / FT(16_000)),
+                w=(x, y, z) -> FT(3) * sin(FT(π) * z / FT(16_000)),
+                qᵛ=(x, y, z) -> FT(0.012) * exp(-z / FT(3_000)),
+                qᶜˡ=(x, y, z) -> (z > 2000 && z < 8000 && x < 8_000) ? FT(5e-4) : FT(0),
+                qʳ=(x, y, z) -> (z < 6000 && x < 8_000) ? FT(6e-4) : FT(0),
+                nʳ=(x, y, z) -> (z < 6000 && x < 8_000) ? FT(8e2) : FT(0),
+                qⁱ=(x, y, z) -> (z > 6000 && z < 14000 && x < 10_000) ? FT(4e-4) : FT(0),
+                nⁱ=(x, y, z) -> (z > 6000 && z < 14000 && x < 10_000) ? FT(1e4) : FT(0),
+                qᶠ=(x, y, z) -> (z > 6000 && z < 14000 && x < 10_000) ? FT(1e-4) : FT(0),
+                bᶠ=(x, y, z) -> (z > 6000 && z < 14000 && x < 10_000) ? FT(2e-7) : FT(0),
+                qʷⁱ=(x, y, z) -> (z > 6000 && z < 10000 && x < 8_000) ? FT(5e-5) : FT(0),
+                ρe=(x, y, z) -> FT(0.2) * exp(-z / FT(4_000)))
+    time_step!(model, FT(5))
+
+    AM = Breeze.AtmosphereModels
+
+    # Verify grouped limiters + single batched bottom/top halo fill match per-scalar updates
+    fields_map = AM.reconstructed_fields(model, model.advection)
+    ref_limiters = Dict{Symbol, Array{FT, 3}}()
+    for (name, scheme) in pairs(model.advection)
+        field = fields_map[name]
+        if scheme isa Oceananigans.Advection.BoundsPreservingWENO && !isnothing(field)
+            fill!(parent(scheme.bounds.limiter), zero(FT))
+            Oceananigans.Advection.update_bounds_preserving_limiter!(scheme, grid, field)
+            ref_limiters[name] = Array(parent(scheme.bounds.limiter))
+            fill!(parent(scheme.bounds.limiter), zero(FT))
+        end
+    end
+    Oceananigans.Advection.update_advection!(model.advection, model)
+    for (name, ref) in ref_limiters
+        got = Array(parent(model.advection[name].bounds.limiter))
+        @test got == ref
+    end
+
+    # Verify grouped scalar advection matches per-scalar `scalar_tendency` across all 10 P3 + TKE scalars
+    AM.tracer_density_to_specific!(model)
+    model_fields = Oceananigans.fields(model)
+    advecting_velocities = AM.transport_velocities(model)
+    common_args = AM.scalar_tendency_arguments(model, model_fields, advecting_velocities)
+    scalars = AM.specific_scalar_fields(model)
+    all_names = (AM.moisture_prognostic_name(model.microphysics), keys(scalars)...)
+
+    for kernel in (AM.compute_scalar_tendency!, AM.add_scalar_tendency!)
+        for (scalar_index, name) in enumerate(all_names)
+            fill!(parent(model.timestepper.Gⁿ[name]), FT(1e-7 * scalar_index))
+        end
+
+        reference_tendencies = Dict{Symbol, Array{FT, 3}}()
+        for (scalar_index, name) in enumerate(all_names)
+            G_reference = CenterField(grid)
+            copyto!(parent(G_reference), parent(model.timestepper.Gⁿ[name]))
+            field = scalar_index == 1 ? AM.specific_prognostic_moisture(model) : scalars[name]
+            args = (field, Val(scalar_index + 1), Val(name), model.forcing[name], model.advection[name], common_args...)
+            AM.launch_scalar_tendency!(kernel, default_arch, grid, Val(name), G_reference, args)
+            reference_tendencies[name] = Array(interior(G_reference))
+        end
+
+        # Launch only the grouped advective scalar tendencies (excluding fused P3 microphysics source)
+        grouped_names = (map(Val, keys(scalars))..., Val(AM.moisture_prognostic_name(model.microphysics)))
+        grouped_fields = (values(scalars)..., AM.specific_prognostic_moisture(model))
+        AM.launch_grouped_scalar_tendencies!(grouped_names, grouped_fields, kernel, model, model_fields, advecting_velocities)
+
+        for name in all_names
+            got = Array(interior(model.timestepper.Gⁿ[name]))
+            reference = reference_tendencies[name]
+            scale = max(maximum(abs, reference), one(FT))
+            @test isapprox(got, reference; rtol=64 * eps(FT), atol=64 * eps(FT) * scale)
+        end
+    end
+
+    AM.tracer_specific_to_density!(model)
+end

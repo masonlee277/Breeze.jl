@@ -153,7 +153,7 @@ end
 Base.size(::TableTupleSlice{<:Any, <:Any, Dims}) where Dims = Dims
 Base.IndexStyle(::Type{<:TableTupleSlice}) = IndexLinear()
 
-@inline function Base.getindex(s::TableTupleSlice{NTuple{M, FT}, <:Any, <:Any, M, Offset}, idx::Integer) where {M, FT, Offset}
+@inline function Base.getindex(s::TableTupleSlice{<:Any, <:Any, <:Any, M, Offset}, idx::Integer) where {M, Offset}
     @boundscheck checkbounds(s, idx)
     base = Offset + M * (idx - 1)
     return ntuple(m -> @inbounds(s.data[base + m]), Val(M))
@@ -173,7 +173,7 @@ end
     reinterpret(Core.LLVMPtr{NTuple{4, Float64}, AS}, ptr)
 @inline reinterpreted_tuple_base(base, ::Val{M}) where M = TableTupleBase{M, typeof(base)}(base)
 
-@inline function Utils.table_base(s::TableTupleSlice{NTuple{M, FT}, <:Any, <:Any, M, Offset}, base::Integer) where {M, FT, Offset}
+@inline function Utils.table_base(s::TableTupleSlice{<:Any, <:Any, <:Any, M, Offset}, base::Integer) where {M, Offset}
     scalar_base = Utils.table_base(s.data, Offset + 1 + M * (Int(base) - 1))
     return reinterpreted_tuple_base(scalar_base, Val(M))
 end
@@ -183,16 +183,16 @@ end
     return ntuple(m -> Utils.table_load(handle.base, o + (m - 1)), Val(M))
 end
 
-@inline function Base.getindex(s::TableTupleSlice{NTuple{M, FT}, 4, Dims, M, Offset},
-                               i::Integer, j::Integer, k::Integer, l::Integer) where {M, FT, Dims, Offset}
+@inline function Base.getindex(s::TableTupleSlice{<:Any, 4, Dims, M, Offset},
+                               i::Integer, j::Integer, k::Integer, l::Integer) where {Dims, M, Offset}
     @boundscheck checkbounds(s, i, j, k, l)
     n₁, n₂, n₃, _ = Dims
     base = Offset + M * ((i - 1) + n₁ * ((j - 1) + n₂ * ((k - 1) + n₃ * (l - 1))))
     return ntuple(m -> @inbounds(s.data[base + m]), Val(M))
 end
 
-@inline function Base.getindex(s::TableTupleSlice{NTuple{M, FT}, 5, Dims, M, Offset},
-                               i::Integer, j::Integer, k::Integer, l::Integer, p::Integer) where {M, FT, Dims, Offset}
+@inline function Base.getindex(s::TableTupleSlice{<:Any, 5, Dims, M, Offset},
+                               i::Integer, j::Integer, k::Integer, l::Integer, p::Integer) where {Dims, M, Offset}
     @boundscheck checkbounds(s, i, j, k, l, p)
     n₁, n₂, n₃, n₄, _ = Dims
     base = Offset + M * ((i - 1) + n₁ * ((j - 1) + n₂ * ((k - 1) + n₃ * ((l - 1) + n₄ * (p - 1)))))

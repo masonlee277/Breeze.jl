@@ -69,7 +69,7 @@ using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_h
 using Oceananigans.Grids: rnode, znode, halo_size
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
-using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, apply_regionally!, construct_regionally
+using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, construct_regionally
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_fractions,
                                base_pressure, standard_pressure, thermodynamic_density,

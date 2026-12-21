@@ -67,11 +67,9 @@ const PACKED_OFFSET_FALL_SPEED  = 14 * PACKED_TABLE_4D_SIZE
 const PACKED_OFFSET_RAIN_ICE    = 16 * PACKED_TABLE_4D_SIZE
 const PACKED_SLAB_LENGTH        = PACKED_OFFSET_RAIN_ICE + 2 * PACKED_TABLE_5D_SIZE
 
-@inline packed_ice_tables(::Nothing, t1, t2) = nothing
-@inline packed_ice_tables(slab, ::Nothing, t2) = nothing
-@inline packed_ice_tables(slab, t1, ::Nothing) = nothing
+@inline packed_ice_tables(slab, t1, t2) = nothing
 
-@inline function packed_ice_tables(slab, t1::RimeDensityTablePack{4}, t2::RimeDensityTablePack{5})
+@inline function packed_ice_tables(slab::AbstractVector, t1::RimeDensityTablePack{4}, t2::RimeDensityTablePack{5})
     return P3PackedIceTables(
         packed_tuple_table(slab, t1, Val(4), Val(PACKED_OFFSET_DIAGNOSTIC)),
         packed_tuple_table(slab, t1, Val(2), Val(PACKED_OFFSET_VENTILATION)),

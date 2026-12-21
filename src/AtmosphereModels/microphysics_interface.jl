@@ -1419,6 +1419,15 @@ consumes the content.
 """
 function condensate_content end
 
+@inline function condensate_enthalpy(i, j, k, grid, formulation, dynamics, constants, microphysics,
+                                     microphysical_fields, specific_prognostic_moisture, temperature_field)
+    return condensate_content(i, j, k, grid, formulation, dynamics, constants, microphysics,
+                              microphysical_fields, specific_prognostic_moisture, temperature_field).h
+end
+
+@inline sedimentation_microphysics(microphysics) = microphysics
+@inline sedimentation_microphysical_fields(microphysics, microphysical_fields) = microphysical_fields
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -1474,16 +1483,16 @@ core) turns it into the change of the continuity-density-weighted prognostic.
 @inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, formulation, dynamics,
                                                 constants, microphysics, microphysical_fields, specific_prognostic_moisture,
                                                 temperature)
-    # Content of the cells below, at, and above k; each face draws on the two cells flanking it.
-    # At k = 1 and k = Nz the cell's own content replaces the halo (impenetrable bottom; fall speeds
+    # Content at cell k and transported enthalpy at k ∓ 1; each face draws on the two cells flanking it.
+    # At k = 1 and k = Nz the cell's own enthalpy replaces the halo (impenetrable bottom; fall speeds
     # vanish at the top). `ifelse` instead of a clamped index keeps Reactant from emitting a gather.
     args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
             specific_prognostic_moisture, temperature)
     c⁰ = condensate_content(i, j, k, args...)
-    c⁻ = ifelse(k == 1, c⁰, condensate_content(i, j, k - 1, args...))
-    c⁺ = ifelse(k == grid.Nz, c⁰, condensate_content(i, j, k + 1, args...))
+    h⁻ = ifelse(k == 1, c⁰.h, condensate_enthalpy(i, j, k - 1, args...))
+    h⁺ = ifelse(k == grid.Nz, c⁰.h, condensate_enthalpy(i, j, k + 1, args...))
     ρᵈ = continuity_density(dynamics)
-    Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+    Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, h⁻, c⁰, h⁺)
     ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,     grid, ρ)
     ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
     # anelastic: 1; compressible: qᵈ, provided ρᵈ and ρ are from the same time
@@ -1495,8 +1504,8 @@ end
 # sedimentation part of the advective flux of condensate content the cell receives through each
 # face, per unit density and integrated over the face area, summed over the condensates.
 # `mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)` returns the condensate's `((F⁻(W), F⁻(wᵗ)),
-# (F⁺(W), F⁺(wᵗ)))`. `c⁻`, `c⁰` and `c⁺` are the `(; χ, h, ∂φ∂h)` of the cells below, at and
-# above k.
+# (F⁺(W), F⁺(wᵗ)))`. `c⁰` is `(; χ, h, ∂φ∂h)` at cell `k`, and `h⁻`, `h⁺` are the transported
+# enthalpies of the cells below and above `k`.
 #
 # An upwind flux at Wᵢ does not decompose into scheme(wᵗ) + first-order(wᵢ), so the difference
 # of the two fluxes is the only form consistent with the mass the tracer tendency moves. Taking
@@ -1507,20 +1516,30 @@ end
 # below). Constituents are binned by their liquid fraction, so P3's liquid on ice contributes
 # its ice-speed flux to the liquid content, and a fraction in between blends the two
 # (`liquid_fraction_content`).
-@inline condensate_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺) = (zero(grid), zero(grid))
+@inline condensate_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, mass_fluxes, ρ, h⁻, c⁰, h⁺) = (zero(grid), zero(grid))
 
-@inline function condensate_content_fluxes(i, j, k, grid, condensates::Tuple, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+@inline function condensate_content_fluxes(i, j, k, grid, condensates::Tuple, wᵗ, mass_fluxes, ρ, h⁻, c⁰, h⁺)
     condensate = first(condensates)
     w = condensate.velocity
-    f = condensate.liquid_fraction
-    F⁻, F⁺ = mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
-    χ = liquid_fraction_content(f, c⁰.χ)
-    h⁻ = liquid_fraction_content(f, c⁻.h)
-    h⁰ = liquid_fraction_content(f, c⁰.h)
-    h⁺ = liquid_fraction_content(f, c⁺.h)
-    Φ⁻ = condensate_content_flux(i, j, k,     wᵗ, w, F⁻, χ, c⁰.∂φ∂h, h⁰, h⁻, h⁰)
-    Φ⁺ = condensate_content_flux(i, j, k + 1, wᵗ, w, F⁺, χ, c⁰.∂φ∂h, h⁰, h⁰, h⁺)
-    rest⁻, rest⁺ = condensate_content_fluxes(i, j, k, grid, Base.tail(condensates), wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+    Φ⁻ = zero(grid)
+    Φ⁺ = zero(grid)
+    active = true
+    if allow_sparse_branches(eltype(w))
+        @inbounds wˢ⁻ = w[i, j, k]
+        @inbounds wˢ⁺ = w[i, j, k + 1]
+        active = (wˢ⁻ != 0) | (wˢ⁺ != 0)
+    end
+    if active
+        f = condensate.liquid_fraction
+        F⁻, F⁺ = mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+        χ = liquid_fraction_content(f, c⁰.χ)
+        below_enthalpy = liquid_fraction_content(f, h⁻)
+        h⁰ = liquid_fraction_content(f, c⁰.h)
+        above_enthalpy = liquid_fraction_content(f, h⁺)
+        Φ⁻ = condensate_content_flux(i, j, k,     wᵗ, w, F⁻, χ, c⁰.∂φ∂h, h⁰, below_enthalpy, h⁰)
+        Φ⁺ = condensate_content_flux(i, j, k + 1, wᵗ, w, F⁺, χ, c⁰.∂φ∂h, h⁰, h⁰, above_enthalpy)
+    end
+    rest⁻, rest⁺ = condensate_content_fluxes(i, j, k, grid, Base.tail(condensates), wᵗ, mass_fluxes, ρ, h⁻, c⁰, h⁺)
     return Φ⁻ + rest⁻, Φ⁺ + rest⁺
 end
 

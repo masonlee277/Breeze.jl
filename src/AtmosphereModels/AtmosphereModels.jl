@@ -191,6 +191,9 @@ using Oceananigans.Utils: prettysummary, launch!, @apply_regionally
 # for traced Δt, on which the guard cannot branch; traced time stepping sets `last_Δt` first.
 @inline invalid_time_step(Δt) = isnan(Δt) || isinf(Δt) || Δt ≤ 0
 
+@inline allow_sparse_branches(::Type{T}) where T = T <: Union{Base.IEEEFloat, Base.BitInteger}
+@inline allow_sparse_branches(x) = allow_sparse_branches(typeof(x))
+
 #####
 ##### Interfaces (define the contract that dynamics implementations must fulfill)
 #####

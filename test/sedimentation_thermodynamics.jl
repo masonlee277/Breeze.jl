@@ -1,10 +1,15 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze, Oceananigans, Test
+using KernelAbstractions: @kernel, @index
+using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, BoundsPreservingWENO
+using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.Utils: SumOfArrays, launch!
 
 const AM = Breeze.AtmosphereModels
 const TH = Breeze.Thermodynamics
+const ADV = Breeze.Advection
 
 # A test-only scheme: one condensate, prescribed velocity, no phase changes/sources.
 struct SedimentationOnly{P, FT}
@@ -121,6 +126,208 @@ end
         end
         if speed == 0
             @test maximum(abs, data.rate) < tolerance
+        end
+    end
+end
+
+# Multi-level prescribed sedimentation profile with mixed zero and nonzero fall speeds.
+struct ProfileSedimentation{P, V}
+    phase :: P
+    fall_speeds :: V
+end
+
+AM.prognostic_field_names(::ProfileSedimentation) = (:ρqʳ,)
+AM.moisture_prognostic_name(::ProfileSedimentation) = :ρqᵛ
+AM.condensate_liquid_fraction(::ProfileSedimentation{Val{:liquid}}, ::Val{:ρqʳ}) = 1
+AM.condensate_liquid_fraction(::ProfileSedimentation{Val{:ice}}, ::Val{:ρqʳ}) = 0
+AM.sedimentation_velocity(::ProfileSedimentation, μ, ::Val{:ρqʳ}) = μ.wʳ
+AM.compute_microphysical_tendencies!(::ProfileSedimentation, model) = nothing
+AM.microphysics_model_update!(::ProfileSedimentation, model) = nothing
+@inline AM.maybe_adjust_thermodynamic_state(state, ::ProfileSedimentation, vapor, constants) = state
+@inline AM.microphysical_state(::ProfileSedimentation, ρ, μ::NamedTuple, state, velocities) = (; qʳ=μ.ρqʳ / ρ)
+@inline AM.moisture_fractions(::ProfileSedimentation{Val{:liquid}}, state::NamedTuple, vapor) = TH.MoistureMassFractions(vapor, state.qʳ, oftype(vapor, 0))
+@inline AM.moisture_fractions(::ProfileSedimentation{Val{:ice}}, state::NamedTuple, vapor) = TH.MoistureMassFractions(vapor, oftype(vapor, 0), state.qʳ)
+AM.liquid_mass_fraction(::ProfileSedimentation{Val{:liquid}}, model) = model.microphysical_fields.qʳ
+AM.liquid_mass_fraction(::ProfileSedimentation{Val{:ice}}, model) = nothing
+AM.ice_mass_fraction(::ProfileSedimentation{Val{:ice}}, model) = model.microphysical_fields.qʳ
+AM.ice_mass_fraction(::ProfileSedimentation{Val{:liquid}}, model) = nothing
+
+function AM.materialize_microphysical_fields(::ProfileSedimentation, grid, bcs)
+    return (; ρqʳ=CenterField(grid; boundary_conditions=bcs.ρqʳ),
+              qʳ=CenterField(grid), qᵛ=CenterField(grid), wʳ=AM.sedimentation_velocity_field(grid))
+end
+
+@inline function AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, m::ProfileSedimentation, state, ρ, thermo, constants)
+    @inbounds μ.qʳ[i, j, k] = state.qʳ
+    @inbounds μ.qᵛ[i, j, k] = thermo.moisture_mass_fractions.vapor
+    @inbounds μ.wʳ[i, j, k] = m.fall_speeds[k]
+    return nothing
+end
+
+@inline function unbranched_explicit_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    advection = condensate.advection
+    wˢ = condensate.velocity
+    q = condensate.specific_humidity
+    w = SumOfArrays{2}(wᵗ, wˢ)
+    c₋ᴸ, c₋ᴿ, c₊ᴸ, c₊ᴿ = ADV.bounded_face_reconstructions(i, j, k, grid, advection, q)
+    F⁻ = (ADV.bounded_sedimentation_mass_flux(i, j, k,     grid, advection, w,  q, c₋ᴸ, c₋ᴿ),
+          ADV.bounded_sedimentation_mass_flux(i, j, k,     grid, advection, wᵗ, q, c₋ᴸ, c₋ᴿ))
+    F⁺ = (ADV.bounded_sedimentation_mass_flux(i, j, k + 1, grid, advection, w,  q, c₊ᴸ, c₊ᴿ),
+          ADV.bounded_sedimentation_mass_flux(i, j, k + 1, grid, advection, wᵗ, q, c₊ᴸ, c₊ᴿ))
+    return F⁻, F⁺
+end
+
+@inline function unbranched_implicit_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    advection = condensate.advection
+    advection isa AM.AIVA || return ((zero(grid), zero(grid)), (zero(grid), zero(grid)))
+    wˢ = condensate.velocity
+    ρq = condensate.density
+    w = SumOfArrays{2}(wᵗ, wˢ)
+    F⁻ = (AM.implicit_sedimentation_mass_flux(i, j, k,     grid, advection, w,  ρq, ρ),
+          AM.implicit_sedimentation_mass_flux(i, j, k,     grid, advection, wᵗ, ρq, ρ))
+    F⁺ = (AM.implicit_sedimentation_mass_flux(i, j, k + 1, grid, advection, w,  ρq, ρ),
+          AM.implicit_sedimentation_mass_flux(i, j, k + 1, grid, advection, wᵗ, ρq, ρ))
+    return F⁻, F⁺
+end
+
+@kernel function _unbranched_sedimentation_tendency!(G, grid, condensate, wᵗ, flux_fn, ρ, formulation, dynamics,
+                                                     constants, microphysics, microphysical_fields,
+                                                     specific_prognostic_moisture, temperature)
+    i, j, k = @index(Global, NTuple)
+    args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
+            specific_prognostic_moisture, temperature)
+    c⁰ = AM.condensate_content(i, j, k, args...)
+    h⁻ = ifelse(k == 1,       c⁰.h, AM.condensate_content(i, j, k - 1, args...).h)
+    h⁺ = ifelse(k == grid.Nz, c⁰.h, AM.condensate_content(i, j, k + 1, args...).h)
+    F⁻, F⁺ = flux_fn(i, j, k, grid, condensate, wᵗ, ρ)
+    f = condensate.liquid_fraction
+    χ = AM.liquid_fraction_content(f, c⁰.χ)
+    below_h = AM.liquid_fraction_content(f, h⁻)
+    h⁰ = AM.liquid_fraction_content(f, c⁰.h)
+    above_h = AM.liquid_fraction_content(f, h⁺)
+    Φ⁻ = AM.condensate_content_flux(i, j, k,     wᵗ, condensate.velocity, F⁻, χ, c⁰.∂φ∂h, h⁰, below_h, h⁰)
+    Φ⁺ = AM.condensate_content_flux(i, j, k + 1, wᵗ, condensate.velocity, F⁺, χ, c⁰.∂φ∂h, h⁰, h⁰, above_h)
+    ρᶠ⁻ = AM.densityᶜᶜᶠ(i, j, k,     grid, ρ)
+    ρᶠ⁺ = AM.densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
+    ρᵈ = AM.continuity_density(dynamics)
+    @inbounds density_ratio = ρᵈ[i, j, k] / AM.densityᶜᶜᶜ(i, j, k, grid, ρ)
+    @inbounds G[i, j, k] = -(density_ratio * V⁻¹ᶜᶜᶜ(i, j, k, grid) * (ρᶠ⁺ * Φ⁺ - ρᶠ⁻ * Φ⁻))
+end
+
+@kernel function _unbranched_precipitation_flux!(P, grid, condensate, ρ, wᵗ)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    kᶜ = min(k, Nz)
+    top = k > Nz
+    Fᵉ⁻, Fᵉ⁺ = unbranched_explicit_fluxes(i, j, kᶜ, grid, condensate, wᵗ, ρ)
+    Fⁱ⁻, Fⁱ⁺ = unbranched_implicit_fluxes(i, j, kᶜ, grid, condensate, wᵗ, ρ)
+    F⁻ = (Fᵉ⁻[1] - Fᵉ⁻[2]) + (Fⁱ⁻[1] - Fⁱ⁻[2])
+    F⁺ = (Fᵉ⁺[1] - Fᵉ⁺[2]) + (Fⁱ⁺[1] - Fⁱ⁺[2])
+    F = ifelse(top, F⁺, F⁻)
+    ρᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρ)
+    @inbounds P[i, j, k] = -ρᶠ * F / Azᶜᶜᶠ(i, j, k, grid)
+end
+
+@testset "Sparse vs unbranched sedimentation fluxes and tendencies [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    Nz = 10
+    grid = RectilinearGrid(default_arch, FT; size=Nz, halo=4, z=(0, 1000), topology=(Flat, Flat, Bounded))
+    constants = ThermodynamicConstants(FT)
+    reference = ReferenceState(grid, constants; base_pressure=1e5, potential_temperature=290)
+
+    # Mix zero and nonzero fall speeds across faces 1:Nz (face 1 open so bottom precipitation_flux > 0;
+    # faces 5 & 6 both zero so cell 5 exercises the zero-sedimentation early exit).
+    fall_speeds = FT.((-3.0, 0.0, -2.0, -5.0, 0.0, 0.0, -4.0, 0.0, -1.0, 0.0))
+    # Mix upward and downward transport velocities including W and wᵗ of opposite sign (faces 4, 9),
+    # both upward (face 3), and both downward (face 7).
+    transport_profile = FT.((0.0, 0.5, 4.0, 2.0, -1.5, 1.0, -2.0, 3.0, 0.5, -1.0, 0.0))
+    Δt = FT(12)
+
+    advections = (
+        ("explicit BoundsPreservingWENO", WENO(FT; order=5, bounds=(zero(FT), one(FT)))),
+        ("AIVA BoundsPreservingWENO", WENO(FT; order=5, bounds=(zero(FT), one(FT)),
+                                           time_discretization=AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(0.2)))),
+    )
+
+    configs = (
+        (:LiquidIcePotentialTemperature, AnelasticDynamics(reference)),
+        (:LiquidIcePotentialTemperature, CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=290)),
+        (:StaticEnergy, AnelasticDynamics(reference)),
+    )
+
+    for (formulation_name, dynamics) in configs, (adv_label, advection) in advections
+        microphysics = ProfileSedimentation(Val(:liquid), fall_speeds)
+        model = AtmosphereModel(grid; dynamics, formulation=formulation_name, thermodynamic_constants=constants,
+                                microphysics, scalar_advection=(; ρqʳ=advection))
+        if dynamics isa CompressibleDynamics
+            set!(model; ρ=FT(1),
+                        T=z -> FT(295) - FT(0.015) * z,
+                        qᵛ=z -> FT(0.008) * exp(-z / FT(1500)),
+                        qʳ=z -> FT(1e-4) + FT(4e-3) * sin(FT(π) * z / FT(1000))^2)
+        else
+            set!(model; T=z -> FT(295) - FT(0.015) * z,
+                        qᵛ=z -> FT(0.008) * exp(-z / FT(1500)),
+                        qʳ=z -> FT(1e-4) + FT(4e-3) * sin(FT(π) * z / FT(1000))^2)
+        end
+        copyto!(interior(model.velocities.w), reshape(collect(transport_profile), 1, 1, Nz + 1))
+        model.clock.last_Δt = Δt
+        update_state!(model)
+
+        condensate = first(values(model.sedimentation))
+        ρ = AM.total_density(model.dynamics)
+        wᵗ = model.velocities.w
+
+        # 1. Explicit sedimentation tendency: sparse vs unbranched
+        G_sparse = CenterField(grid)
+        AM.add_sedimentation_tendency!(G_sparse, model, wᵗ)
+
+        G_unbranched = CenterField(grid)
+        launch!(default_arch, grid, :xyz, _unbranched_sedimentation_tendency!,
+                G_unbranched, grid, condensate, wᵗ, unbranched_explicit_fluxes, ρ,
+                model.formulation, model.dynamics, model.thermodynamic_constants,
+                model.microphysics, model.microphysical_fields,
+                AM.specific_prognostic_moisture(model), model.temperature)
+
+        g_sparse = vec(Array(interior(G_sparse)))
+        g_ref = vec(Array(interior(G_unbranched)))
+        @test any(!=(0), g_ref)
+        @test g_sparse[5] == 0
+        @test g_ref[5] == 0
+        scale = max(maximum(abs, g_ref), one(FT))
+        @test isapprox(g_sparse, g_ref; atol=100eps(FT) * scale, rtol=100eps(FT))
+
+        # 2. Precipitation flux (including non-zero bottom flux and zero-wˢ faces)
+        P_sparse = compute!(Field(precipitation_flux(model)))
+        P_unbranched = ZFaceField(grid)
+        launch!(default_arch, grid, (1, 1, Nz + 1), _unbranched_precipitation_flux!,
+                P_unbranched, grid, condensate, ρ, wᵗ)
+        p_sparse = vec(Array(interior(P_sparse)))
+        p_ref = vec(Array(interior(P_unbranched)))
+        @test p_sparse[1] > 0
+        @test any(>(0), p_sparse)
+        p_scale = max(maximum(abs, p_ref), one(FT))
+        @test isapprox(p_sparse, p_ref; atol=100eps(FT) * p_scale, rtol=100eps(FT))
+
+        # 3. Implicit sedimentation step (AIVA)
+        if condensate.advection isa AM.AIVA
+            φ_field = AM.thermodynamic_density(model.formulation)
+            φ_before = vec(Array(interior(φ_field)))
+            AM.implicit_sedimentation_step!(model, Δt, model.velocities)
+            Δφ_sparse = vec(Array(interior(φ_field))) .- φ_before
+
+            G_imp_ref = CenterField(grid)
+            launch!(default_arch, grid, :xyz, _unbranched_sedimentation_tendency!,
+                    G_imp_ref, grid, condensate, wᵗ, unbranched_implicit_fluxes, ρ,
+                    model.formulation, model.dynamics, model.thermodynamic_constants,
+                    model.microphysics, model.microphysical_fields,
+                    AM.specific_prognostic_moisture(model),
+                    AM.content_temperature(model.formulation, model.temperature))
+            Δφ_ref = Δt .* vec(Array(interior(G_imp_ref)))
+            @test any(!=(0), Δφ_ref)
+            @test Δφ_sparse[5] == 0
+            @test Δφ_ref[5] == 0
+            imp_scale = max(maximum(abs, Δφ_ref), one(FT))
+            @test isapprox(Δφ_sparse, Δφ_ref; atol=100eps(FT) * imp_scale, rtol=100eps(FT))
         end
     end
 end

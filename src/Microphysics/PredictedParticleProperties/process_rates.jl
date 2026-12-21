@@ -681,7 +681,11 @@ end
     qᵛ⁺ⁱ = p3 isa WarmOnlyP3 ? qᵛ⁺ˡ : p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, T₀, qᵛ⁺ˡ)
     transport = air_transport_properties(T, P, constants)
 
-    cloud = diagnose_cloud_dsd(p3, qᶜˡ, ℳ.nᶜˡ, ρ)
+    cloud = if isnothing(properties) || parameters isa ProcessRate{<:Any, PrognosticVaporExcess}
+        diagnose_cloud_dsd(p3, qᶜˡ, ℳ.nᶜˡ, ρ)
+    else
+        (; Nᶜˡ = properties.Nᶜˡ, nᶜˡ = properties.nᶜˡ, μᶜˡ = properties.μᶜˡ, λᶜˡ = properties.λᶜˡ)
+    end
     Nᶜˡ = cloud.Nᶜˡ
     ℳ_adjusted = P3MicrophysicalState(qᶜˡ, ℳ.nᶜˡ, qʳ, ℳ.nʳ, qⁱ, ℳ.nⁱ,
                                       qᶠ, bᶠ, qʷⁱ, qᵛ - qᵛ⁺ˡ, ℳ.nᵃ, ℳ.w)
@@ -1077,36 +1081,40 @@ end
         # Rime companions are reconstructed with the same formulas used by the
         # prognostic tendencies, excluding homogeneous freezing, which occurs after
         # this clip in the process ordering.
-        ordinary_complete_melting = max(0, complete_melting - clipping_dry_mass)
-        ordinary_total_melting = partial_melting + ordinary_complete_melting
-        sublimation = max(0, -deposition)
-        rime_mass_gain = cloud_riming + rain_riming + refreezing + cloud_freezing_mass + rain_freezing_mass +
-                         wet_growth_densification_mass
-        rime_mass_loss = Fᶠ * (ordinary_total_melting + sublimation) +
-                         clipping_rime_mass
-        rime_mass_remaining = max(0, qᶠ + (rime_mass_gain - rime_mass_loss) * sink_timescale)
+        rime_mass_remaining = zero(FT)
+        rime_volume_remaining = zero(FT)
+        if !sparse || post_process_clipping_active
+            ordinary_complete_melting = max(0, complete_melting - clipping_dry_mass)
+            ordinary_total_melting = partial_melting + ordinary_complete_melting
+            sublimation = max(0, -deposition)
+            rime_mass_gain = cloud_riming + rain_riming + refreezing + cloud_freezing_mass + rain_freezing_mass +
+                             wet_growth_densification_mass
+            rime_mass_loss = Fᶠ * (ordinary_total_melting + sublimation) +
+                             clipping_rime_mass
+            rime_mass_remaining = max(0, qᶠ + (rime_mass_gain - rime_mass_loss) * sink_timescale)
 
-        rime_density_safe = max(ρᶠ, parameters.minimum_rime_density)
-        new_rime_density_safe = max(new_rime_density, parameters.minimum_rime_density)
-        maximum_rime_density = parameters.maximum_rime_density
-        rime_volume_gain = cloud_riming / new_rime_density_safe +
-                           (rain_riming + refreezing + cloud_freezing_mass + rain_freezing_mass) /
-                           maximum_rime_density + wet_growth_densification_volume
-        rime_volume_loss = Fᶠ * (ordinary_total_melting + sublimation) /
-                           rime_density_safe + clipping_rime_volume
-        dry_ice_safe = max(qⁱ, FT(parameters.floors.mass_scale))
-        bᶠ_safe = Fᶠ * dry_ice_safe / rime_density_safe
-        melt_densification = bᶠ_safe * (parameters.pure_ice_density - rime_density_safe) *
-                              ordinary_total_melting / (rime_density_safe * dry_ice_safe)
-        densification_active = (rime_density_safe < parameters.pure_ice_density) &
-                               !tracks_liquid_on_ice(parameters)
-        melt_densification = ifelse(densification_active, melt_densification, zero(FT))
-        rime_volume_after_ordinary_processes = max(
-            0, bᶠ + (rime_volume_gain - rime_volume_loss) * sink_timescale)
-        maximum_melt_densification = rime_volume_after_ordinary_processes / sink_timescale
-        melt_densification = min(melt_densification, maximum_melt_densification)
-        rime_volume_remaining = max(
-            0, rime_volume_after_ordinary_processes - melt_densification * sink_timescale)
+            rime_density_safe = max(ρᶠ, parameters.minimum_rime_density)
+            new_rime_density_safe = max(new_rime_density, parameters.minimum_rime_density)
+            maximum_rime_density = parameters.maximum_rime_density
+            rime_volume_gain = cloud_riming / new_rime_density_safe +
+                               (rain_riming + refreezing + cloud_freezing_mass + rain_freezing_mass) /
+                               maximum_rime_density + wet_growth_densification_volume
+            rime_volume_loss = Fᶠ * (ordinary_total_melting + sublimation) /
+                               rime_density_safe + clipping_rime_volume
+            dry_ice_safe = max(qⁱ, FT(parameters.floors.mass_scale))
+            bᶠ_safe = Fᶠ * dry_ice_safe / rime_density_safe
+            melt_densification = bᶠ_safe * (parameters.pure_ice_density - rime_density_safe) *
+                                  ordinary_total_melting / (rime_density_safe * dry_ice_safe)
+            densification_active = (rime_density_safe < parameters.pure_ice_density) &
+                                   !tracks_liquid_on_ice(parameters)
+            melt_densification = ifelse(densification_active, melt_densification, zero(FT))
+            rime_volume_after_ordinary_processes = max(
+                0, bᶠ + (rime_volume_gain - rime_volume_loss) * sink_timescale)
+            maximum_melt_densification = rime_volume_after_ordinary_processes / sink_timescale
+            melt_densification = min(melt_densification, maximum_melt_densification)
+            rime_volume_remaining = max(
+                0, rime_volume_after_ordinary_processes - melt_densification * sink_timescale)
+        end
 
         ice_number_correction = ifelse(whole_particle_clipping, zero(FT),
                                        (nⁱ - nⁱ_global) / sink_timescale)

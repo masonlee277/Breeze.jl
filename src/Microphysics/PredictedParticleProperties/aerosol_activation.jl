@@ -274,7 +274,7 @@ and the activated fraction is ``N^a / 2 \\, [1 - \\text{erf}(u)]`` where
     # Critical supersaturation: sm = 2 (1/βact)^{1/2} (Aact / (3 rm))^{3/2}.
     # `sqrt(x)^3` avoids the `pow` call that `x^1.5` compiles to.
     kelvin_ratio = A_act / (3 * mode.mean_radius)
-    s_m = 2 / sqrt(mode.solute_activity) * sqrt(kelvin_ratio)^3
+    s_m = 2 / sqrt(max(zero(FT), mode.solute_activity)) * sqrt(max(zero(FT), kelvin_ratio))^3
 
     # Activated fraction via error function
     # Guard against S ≤ 0: argument → large positive → erf → 1 → N_act → 0

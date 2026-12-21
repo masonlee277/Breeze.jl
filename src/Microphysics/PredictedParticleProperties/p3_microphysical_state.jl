@@ -621,6 +621,9 @@ struct P3ProcessProps{FT}
     nⁱ_maximum_per_mass :: FT  # most ice particles per unit ice mass: the upper λ bound [1/kg]
     ρ_mean :: FT
     Nᶜˡ :: FT
+    nᶜˡ :: FT
+    μᶜˡ :: FT
+    λᶜˡ :: FT
     λʳ :: FT
 end
 
@@ -981,7 +984,7 @@ end
         rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates) : p3.process_rates.minimum_rain_slope
     return P3ProcessProps{FT}(zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
                               zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
-                              zero(FT), cloud.Nᶜˡ, λʳ)
+                              zero(FT), cloud.Nᶜˡ, cloud.nᶜˡ, cloud.μᶜˡ, cloud.λᶜˡ, λʳ)
 end
 
 @inline function p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState)
@@ -997,7 +1000,7 @@ end
     return P3ProcessProps{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,
                               ice.qⁱ_total, ice.nⁱ, ice.nⁱ_diagnostic, nⁱ_minimum_per_mass, nⁱ_maximum_per_mass,
                               ρ_mean,
-                              cloud.Nᶜˡ, λʳ)
+                              cloud.Nᶜˡ, cloud.nᶜˡ, cloud.μᶜˡ, cloud.λᶜˡ, λʳ)
 end
 
 # Every P3 tendency from one process-rate evaluation, for callers with no grid. With no

@@ -77,6 +77,24 @@ function Architectures.on_architecture(arch, s::TableColumnSlice{<:Any, N, Dims,
 end
 
 Base.size(::TableColumnSlice{<:Any, <:Any, Dims}) where Dims = Dims
+Base.IndexStyle(::Type{<:TableColumnSlice}) = IndexLinear()
+
+@inline function Base.getindex(s::TableColumnSlice{<:Any, <:Any, <:Any, C}, idx::Integer) where C
+    @boundscheck checkbounds(s, idx)
+    return @inbounds s.data[s.column + C * (idx - 1)]
+end
+
+struct TableColumnBase{C, B}
+    base :: B
+end
+
+@inline function Utils.table_base(s::TableColumnSlice{<:Any, <:Any, <:Any, C}, base::Integer) where C
+    scalar_base = Utils.table_base(s.data, s.column + C * (Int(base) - 1))
+    return TableColumnBase{C, typeof(scalar_base)}(scalar_base)
+end
+
+@inline Utils.table_load(handle::TableColumnBase{C}, offset::Integer) where C =
+    Utils.table_load(handle.base, C * Int(offset))
 
 @inline function Base.getindex(s::TableColumnSlice{<:Any, 4, Dims, C},
                                i::Integer, j::Integer, k::Integer, l::Integer) where {Dims, C}
@@ -133,6 +151,37 @@ function Architectures.on_architecture(arch, s::TableTupleSlice{<:Any, N, Dims, 
 end
 
 Base.size(::TableTupleSlice{<:Any, <:Any, Dims}) where Dims = Dims
+Base.IndexStyle(::Type{<:TableTupleSlice}) = IndexLinear()
+
+@inline function Base.getindex(s::TableTupleSlice{NTuple{M, FT}, <:Any, <:Any, M, Offset}, idx::Integer) where {M, FT, Offset}
+    @boundscheck checkbounds(s, idx)
+    base = Offset + M * (idx - 1)
+    return ntuple(m -> @inbounds(s.data[base + m]), Val(M))
+end
+
+struct TableTupleBase{M, B}
+    base :: B
+end
+
+@inline reinterpreted_tuple_base(ptr::Core.LLVMPtr{Float32, AS}, ::Val{2}) where AS =
+    reinterpret(Core.LLVMPtr{UInt64, AS}, ptr)
+@inline reinterpreted_tuple_base(ptr::Core.LLVMPtr{Float32, AS}, ::Val{4}) where AS =
+    reinterpret(Core.LLVMPtr{NTuple{4, VecElement{Float32}}, AS}, ptr)
+@inline reinterpreted_tuple_base(ptr::Core.LLVMPtr{Float64, AS}, ::Val{2}) where AS =
+    reinterpret(Core.LLVMPtr{NTuple{2, VecElement{Float64}}, AS}, ptr)
+@inline reinterpreted_tuple_base(ptr::Core.LLVMPtr{Float64, AS}, ::Val{4}) where AS =
+    reinterpret(Core.LLVMPtr{NTuple{4, Float64}, AS}, ptr)
+@inline reinterpreted_tuple_base(base, ::Val{M}) where M = TableTupleBase{M, typeof(base)}(base)
+
+@inline function Utils.table_base(s::TableTupleSlice{NTuple{M, FT}, <:Any, <:Any, M, Offset}, base::Integer) where {M, FT, Offset}
+    scalar_base = Utils.table_base(s.data, Offset + 1 + M * (Int(base) - 1))
+    return reinterpreted_tuple_base(scalar_base, Val(M))
+end
+
+@inline function Utils.table_load(handle::TableTupleBase{M}, offset::Integer) where M
+    o = M * Int(offset)
+    return ntuple(m -> Utils.table_load(handle.base, o + (m - 1)), Val(M))
+end
 
 @inline function Base.getindex(s::TableTupleSlice{NTuple{M, FT}, 4, Dims, M, Offset},
                                i::Integer, j::Integer, k::Integer, l::Integer) where {M, FT, Dims, Offset}

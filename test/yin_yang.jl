@@ -261,6 +261,35 @@ end
             test_panel_components(model.velocities.u, flow, 1; rtol)
             test_panel_components(model.velocities.v, flow, 2; rtol)
         end
+
+        @testset "Streaming momentum WENO5 matches standard tendencies on Yin-Yang panels" begin
+            tolerance = FT === Float64 ? 1e-12 : 1f-5
+            sentinel = FT(777)
+            s = solid_body_rotation(grid, constants; α = π / 4)
+            function build_streaming_test_model()
+                model = balanced_flow_model(grid, s)
+                set!(model; w = (λ, φ, z) -> FT(2) * sin(π * z / 10_000) * cosd(φ))
+                for name in (:ρu, :ρv, :ρw)
+                    fill!(model.timestepper.Gⁿ[name], sentinel)
+                end
+                update_state!(model; compute_tendencies = true)
+                return model
+            end
+
+            baseline = withenv("OCEANANIGANS_WENO5_Z_STREAMING" => "0", "OCEANANIGANS_WENO5_CP_ASYNC" => "0") do
+                build_streaming_test_model()
+            end
+            streaming = withenv("OCEANANIGANS_WENO5_Z_STREAMING" => "1", "OCEANANIGANS_WENO5_CP_ASYNC" => "1") do
+                build_streaming_test_model()
+            end
+            for name in (:ρu, :ρv, :ρw), r in 1:2
+                Nx, Ny, Nz = size(getregion(grid, r))
+                streaming_tendency = Array(interior(getregion(streaming.timestepper.Gⁿ[name], r)))
+                baseline_tendency = Array(interior(getregion(baseline.timestepper.Gⁿ[name], r)))
+                @test !any(==(sentinel), streaming_tendency[1:Nx, 1:Ny, 1:Nz])
+                @test isapprox(streaming_tendency, baseline_tendency; rtol = tolerance, atol = tolerance)
+            end
+        end
     finally
         Oceananigans.defaults.FloatType = previous_float_type
     end

@@ -1,7 +1,9 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
 using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
-using Oceananigans.Advection: update_advection!
+using Oceananigans.Advection: WENO, momentum_weno_flux_divergence!, update_advection!,
+                              use_async_horizontal_weno, use_streaming_vertical_weno
+using Oceananigans.Architectures: ReactantState, child_architecture
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
 using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
@@ -208,8 +210,6 @@ function launch_compute_velocities!(model)
 end
 
 function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
-    grid = model.grid
-    arch = grid.architecture
     Gρu = model.timestepper.Gⁿ.ρu
     Gρv = model.timestepper.Gⁿ.ρv
     Gρw = model.timestepper.Gⁿ.ρw
@@ -240,10 +240,37 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.thermodynamic_constants)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
-    launch!(arch, grid, u_parameters, compute_x_momentum_tendency!, Gρu, grid, u_args)
-    launch!(arch, grid, v_parameters, compute_y_momentum_tendency!, Gρv, grid, v_args)
+    launch_momentum_tendency!(model, Gρu, Val(1), model.velocities.u, u_parameters,
+                              compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args)
+    launch_momentum_tendency!(model, Gρv, Val(2), model.velocities.v, v_parameters,
+                              compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args)
     compute_vertical_momentum_tendency!(model, Gρw, w_args)
 
+    return nothing
+end
+
+function launch_momentum_tendency!(model, G, direction, velocity, parameters,
+                                   fused_kernel!::F, completion_kernel!::CF, args) where {F, CF}
+    grid = model.grid
+    arch = grid.architecture
+    advection = model.advection.momentum
+
+    if parameters === :xyz &&
+       advection isa WENO{3} &&
+       !(child_architecture(arch) isa ReactantState) &&
+       advecting_vertical_velocity(model.dynamics, model.velocities) === model.velocities.w
+        vertical_streaming = use_streaming_vertical_weno()
+        async_horizontal = use_async_horizontal_weno()
+        if vertical_streaming || async_horizontal
+            momentum_weno_flux_divergence!(G, grid, advection, direction, advecting_momentum(model), velocity;
+                                           vertical_streaming, async_horizontal,
+                                           vertical_velocity = model.velocities.w)
+            launch!(arch, grid, :xyz, completion_kernel!, G, grid, args)
+            return nothing
+        end
+    end
+
+    launch!(arch, grid, parameters, fused_kernel!, G, grid, args)
     return nothing
 end
 
@@ -279,8 +306,8 @@ end
 # stepping — the anelastic single-column mode overrides this to hold `Gρw ≡ 0` (`w ≡ 0`), since the
 # anelastic mass constraint with rigid boundaries forces no resolved vertical velocity in a column.
 function compute_vertical_momentum_tendency!(model::AtmosphereModel, Gρw, w_args)
-    grid = model.grid
-    launch!(grid.architecture, grid, :xyz, compute_z_momentum_tendency!, Gρw, grid, w_args)
+    launch_momentum_tendency!(model, Gρw, Val(3), model.velocities.w, :xyz,
+                              compute_z_momentum_tendency!, _complete_z_momentum_tendency!, w_args)
     return nothing
 end
 
@@ -604,6 +631,21 @@ end
 @kernel function compute_z_momentum_tendency!(Gρw, grid, args)
     i, j, k = @index(Global, NTuple)
     @inbounds Gρw[i, j, k] = z_momentum_tendency(i, j, k, grid, args...)
+end
+
+@kernel function _complete_x_momentum_tendency!(Gρu, grid, args)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gρu[i, j, k] = x_momentum_tendency(i, j, k, grid, args..., Gρu[i, j, k])
+end
+
+@kernel function _complete_y_momentum_tendency!(Gρv, grid, args)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gρv[i, j, k] = y_momentum_tendency(i, j, k, grid, args..., Gρv[i, j, k])
+end
+
+@kernel function _complete_z_momentum_tendency!(Gρw, grid, args)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gρw[i, j, k] = z_momentum_tendency(i, j, k, grid, args..., Gρw[i, j, k])
 end
 
 """

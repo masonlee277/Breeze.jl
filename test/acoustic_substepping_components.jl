@@ -39,6 +39,7 @@ using Breeze.AtmosphereModels: SlowDynamics,
 using Breeze.Thermodynamics: ExnerReferenceState, surface_density, LiquidIceDensityState, MoistureMassFractions,
                              VaporEquivalentExponent, DryExponent, air_pressure, dry_air_gas_constant
 using Breeze.Microphysics: adjust_thermodynamic_state
+using Dates: DateTime
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans.Architectures: architecture, on_architecture
@@ -1189,6 +1190,272 @@ end
             @test length(captured_mis.timestepper.substepper.graph_cache) == 6
     finally
         Breeze.CompressibleEquations.capture_acoustic_substeps!(old_capture)
+        Oceananigans.defaults.FloatType = old_FT
+    end
+end
+
+@testset "Autonomous full-step device graph capture [$(FT)]" for FT in test_float_types()
+    old_FT = Oceananigans.defaults.FloatType
+    old_time_step_capture = Breeze.TimeSteppers.capture_time_step()
+    old_acoustic_capture = Breeze.CompressibleEquations.capture_acoustic_substeps()
+    Oceananigans.defaults.FloatType = FT
+    try
+        @test_throws ArgumentError Breeze.CompressibleEquations.parse_capture_env("maybe", "BREEZE_CAPTURE_TIME_STEP")
+
+        grid = RectilinearGrid(default_arch, FT; size = (8, 8, 8), halo = (5, 5, 5),
+                               x = (0, 16_000), y = (0, 16_000), z = (0, 8_000),
+                               topology = (Periodic, Periodic, Bounded))
+
+        vertical_discretization = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//2))
+        default_advection = WENO(FT; order = 5, time_discretization = vertical_discretization)
+        coriolis = FPlane(FT; f = FT(5e-5))
+        default_closure = TKEBasedTurbulenceClosure(FT)
+        sponge = Relaxation(rate = FT(1//30), mask = GaussianMask{:z}(center = FT(7_000), width = FT(1_000)))
+        surface_temperature = FT(301)
+        drag_coefficient = FT(15//10_000)
+        bulk_bcs = (
+            ρu = FieldBoundaryConditions(bottom = Breeze.BulkDrag(coefficient = drag_coefficient, gustiness = one(FT), surface_temperature = surface_temperature)),
+            ρv = FieldBoundaryConditions(bottom = Breeze.BulkDrag(coefficient = drag_coefficient, gustiness = one(FT), surface_temperature = surface_temperature)),
+            ρE = FieldBoundaryConditions(bottom = BulkSensibleHeatFlux(coefficient = drag_coefficient, gustiness = one(FT), surface_temperature = surface_temperature)),
+            ρqᵗ = FieldBoundaryConditions(bottom = BulkVaporFlux(coefficient = drag_coefficient, gustiness = one(FT), surface_temperature = surface_temperature)),
+        )
+
+        function build_autonomous_model(; capture,
+                                          acoustic_capture = false,
+                                          advection = default_advection,
+                                          boundary_conditions = bulk_bcs,
+                                          forcing = (; ρw = sponge),
+                                          closure = default_closure,
+                                          clock = Clock(grid),
+                                          timestepper_kwargs = NamedTuple())
+            Breeze.CompressibleEquations.capture_acoustic_substeps!(acoustic_capture)
+            Breeze.TimeSteppers.capture_time_step!(capture)
+            td = SplitExplicitTimeDiscretization(FT; substeps = 6)
+            dynamics = CompressibleDynamics(td; reference_potential_temperature = FT(300))
+            model = AtmosphereModel(grid; dynamics, advection, coriolis, closure, forcing,
+                                    boundary_conditions, clock, timestepper_kwargs,
+                                    thermodynamic_constants = ThermodynamicConstants(FT))
+            set_discrete_reference_state!(model)
+            θ₀(x, y, z) = FT(300) + FT(3//2) * exp(-((x - FT(8_000))^2 + (y - FT(8_000))^2 + (z - FT(3_000))^2) / FT(3_000)^2)
+            set!(model; θ = θ₀, u = FT(5), v = FT(-2), qᵗ = FT(1//100))
+            return model
+        end
+
+        function assert_step_exact(captured, eager)
+            @test captured.clock == eager.clock
+            for (name, field_eager) in pairs(Oceananigans.prognostic_fields(eager))
+                field_captured = Oceananigans.prognostic_fields(captured)[name]
+                @test all(Array(interior(field_captured)) .=== Array(interior(field_eager)))
+            end
+        end
+
+        eager = build_autonomous_model(; capture = false)
+        captured = build_autonomous_model(; capture = true)
+        Breeze.TimeSteppers.capture_time_step!(false)
+
+        has_graphs = Oceananigans.Utils.supports_graphs(default_arch)
+        @test isnothing(eager.timestepper.graph_cache)
+        @test Breeze.TimeSteppers.is_autonomous_step(captured) == has_graphs
+        if has_graphs
+            @test captured.timestepper.graph_cache isa Oceananigans.Utils.GraphCache
+            @test (@allocated Breeze.TimeSteppers.is_autonomous_step(captured)) == 0
+        else
+            @test isnothing(captured.timestepper.graph_cache)
+        end
+
+        # Step 1 eager, Step 2 capture, Steps 3-5 replay with 0 B allocation
+        measure_time_step_allocations(model, Δt) = @allocated time_step!(model, Δt)
+        for step in 1:5
+            time_step!(eager, FT(4))
+            if step == 5 && has_graphs
+                allocs = measure_time_step_allocations(captured, FT(4))
+                @test allocs == 0
+            else
+                time_step!(captured, FT(4))
+            end
+            if has_graphs
+                @test length(captured.timestepper.graph_cache) == (step == 1 ? 0 : 1)
+            end
+        end
+        assert_step_exact(captured, eager)
+
+        # Mid-run Δt change (4 -> 3 -> 4) including transition steps must stay 0 ULP exact
+        for Δt in (FT(3), FT(3), FT(3), FT(3), FT(4), FT(4), FT(4))
+            time_step!(eager, Δt)
+            time_step!(captured, Δt)
+        end
+        assert_step_exact(captured, eager)
+        has_graphs && @test length(captured.timestepper.graph_cache) == 2
+
+        # Clock{Float32} + non-dyadic Float64 Δt must match eager clock and fields bitwise (0 ULP)
+        non_dyadic_step = Float64(3) / Float64(10)
+        eager_float32_clock = build_autonomous_model(; capture = false, clock = Clock{Float32}(time = Float32(10)))
+        captured_float32_clock = build_autonomous_model(; capture = true, clock = Clock{Float32}(time = Float32(10)))
+        for _ in 1:6
+            time_step!(eager_float32_clock, non_dyadic_step)
+            time_step!(captured_float32_clock, non_dyadic_step)
+        end
+        assert_step_exact(captured_float32_clock, eager_float32_clock)
+        has_graphs && @test length(captured_float32_clock.timestepper.graph_cache) >= 1
+
+        # Calendar Clock{DateTime} must match eager clock and fields bitwise (0 ULP)
+        eager_datetime_clock = build_autonomous_model(; capture = false, clock = Clock(time = DateTime(2020, 1, 1)))
+        captured_datetime_clock = build_autonomous_model(; capture = true, clock = Clock(time = DateTime(2020, 1, 1)))
+        for _ in 1:4
+            time_step!(eager_datetime_clock, 6)
+            time_step!(captured_datetime_clock, 6)
+        end
+        assert_step_exact(captured_datetime_clock, eager_datetime_clock)
+
+        # Non-dyadic Float64 Δt without AIVA or stage-timestep microphysics must not thrash cache
+        eager_explicit = build_autonomous_model(; capture = false, advection = WENO(FT; order = 5))
+        captured_explicit = build_autonomous_model(; capture = true, advection = WENO(FT; order = 5))
+        for _ in 1:6
+            time_step!(eager_explicit, non_dyadic_step)
+            time_step!(captured_explicit, non_dyadic_step)
+        end
+        assert_step_exact(captured_explicit, eager_explicit)
+        has_graphs && @test length(captured_explicit.timestepper.graph_cache) == 1
+
+        # Enabling both outer full-step and inner acoustic-substep capture must not leak inner graphs
+        eager_both = build_autonomous_model(; capture = false, acoustic_capture = false)
+        captured_both = build_autonomous_model(; capture = true, acoustic_capture = true)
+        for _ in 1:4
+            time_step!(eager_both, FT(4))
+            time_step!(captured_both, FT(4))
+        end
+        assert_step_exact(captured_both, eager_both)
+        if has_graphs
+            @test length(captured_both.timestepper.graph_cache) == 1
+            @test length(captured_both.timestepper.substepper.graph_cache) == 0
+        end
+
+        # TimeStepCallsite callbacks do not run inside time_step! and remain autonomous;
+        # UpdateStateCallsite and TendencyCallsite callbacks disable full-step capture.
+        time_step_callback = Callback(m -> nothing; callsite = Oceananigans.TimeStepCallsite())
+        update_state_callback = Callback(m -> nothing; callsite = Oceananigans.UpdateStateCallsite())
+        tendency_callback = Callback(m -> nothing; callsite = Oceananigans.TendencyCallsite())
+        @test Breeze.TimeSteppers.is_autonomous_step(captured, (time_step_callback,)) == has_graphs
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured, (update_state_callback,))
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured, (tendency_callback,))
+
+        # Non-autonomous configurations: is_autonomous_step is false and fallback matches eager identically
+        # 1. StochasticRounding
+        eager_stochastic = build_autonomous_model(; capture = false, timestepper_kwargs = (; rounding = StochasticRounding(seed = 42)))
+        captured_stochastic = build_autonomous_model(; capture = true, timestepper_kwargs = (; rounding = StochasticRounding(seed = 42)))
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_stochastic)
+        for _ in 1:3
+            time_step!(eager_stochastic, FT(4))
+            time_step!(captured_stochastic, FT(4))
+        end
+        assert_step_exact(captured_stochastic, eager_stochastic)
+        has_graphs && @test length(captured_stochastic.timestepper.graph_cache) == 0
+
+        # 2. Time-dependent forcing
+        forcing_amplitude = FT(1e-5)
+        time_dependent_forcing = (; ρw = Forcing((x, y, z, t) -> forcing_amplitude * sin(t)))
+        eager_forcing = build_autonomous_model(; capture = false, forcing = time_dependent_forcing)
+        captured_forcing = build_autonomous_model(; capture = true, forcing = time_dependent_forcing)
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_forcing)
+        for _ in 1:3
+            time_step!(eager_forcing, FT(4))
+            time_step!(captured_forcing, FT(4))
+        end
+        assert_step_exact(captured_forcing, eager_forcing)
+        has_graphs && @test length(captured_forcing.timestepper.graph_cache) == 0
+
+        # 3. Time-dependent flux boundary condition
+        time_dependent_bcs = (; ρqᵗ = FieldBoundaryConditions(bottom = FluxBoundaryCondition((x, y, t) -> forcing_amplitude * sin(t))))
+        eager_boundary = build_autonomous_model(; capture = false, boundary_conditions = time_dependent_bcs)
+        captured_boundary = build_autonomous_model(; capture = true, boundary_conditions = time_dependent_bcs)
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_boundary)
+        for _ in 1:3
+            time_step!(eager_boundary, FT(4))
+            time_step!(captured_boundary, FT(4))
+        end
+        assert_step_exact(captured_boundary, eager_boundary)
+        has_graphs && @test length(captured_boundary.timestepper.graph_cache) == 0
+
+        # 4. Bulk boundary conditions: PolynomialCoefficient is autonomous; time-dependent SST,
+        # FilteredSurfaceVelocities, and custom coefficient/gustiness are non-autonomous.
+        polynomial_bulk_bcs = (
+            ρu = FieldBoundaryConditions(bottom = Breeze.BulkDrag(coefficient = PolynomialCoefficient(FT), surface_temperature = surface_temperature)),
+            ρv = FieldBoundaryConditions(bottom = Breeze.BulkDrag(coefficient = PolynomialCoefficient(FT), surface_temperature = surface_temperature)),
+        )
+        captured_polynomial_bulk = build_autonomous_model(; capture = true, boundary_conditions = polynomial_bulk_bcs)
+        @test Breeze.TimeSteppers.is_autonomous_step(captured_polynomial_bulk) == has_graphs
+
+        time_dependent_bulk_bcs = (; ρu = FieldBoundaryConditions(bottom = Breeze.BulkDrag(coefficient = drag_coefficient, surface_temperature = (x, y, t) -> surface_temperature + sin(t))))
+        captured_time_dependent_bulk = build_autonomous_model(; capture = true, boundary_conditions = time_dependent_bulk_bcs)
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_time_dependent_bulk)
+
+        filtered_velocities = FilteredSurfaceVelocities(grid; filter_timescale = FT(60))
+        filtered_bcs = (; ρu = FieldBoundaryConditions(bottom = Breeze.BulkDrag(coefficient = drag_coefficient, surface_temperature = surface_temperature, filtered_velocities = filtered_velocities)))
+        captured_filtered = build_autonomous_model(; capture = true, boundary_conditions = filtered_bcs)
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_filtered)
+
+        non_autonomous_bulk_coefficient = Breeze.BoundaryConditions.BulkDragFunction(
+            coefficient = (args...) -> drag_coefficient, gustiness = one(FT), surface_temperature = surface_temperature)
+        @test !Breeze.TimeSteppers.is_autonomous_bc_condition(non_autonomous_bulk_coefficient)
+        unit_gustiness = one(FT)
+        non_autonomous_bulk_gustiness = Breeze.BoundaryConditions.BulkDragFunction(
+            coefficient = drag_coefficient, gustiness = (args...) -> unit_gustiness, surface_temperature = surface_temperature)
+        @test !Breeze.TimeSteppers.is_autonomous_bc_condition(non_autonomous_bulk_gustiness)
+
+        # 5. FieldTimeSeries forcing and FunctionField in ScalarDiffusivity, BoundaryCondition, and Relaxation mask
+        time_series_forcing = FieldTimeSeries{Center, Center, Center}(grid, [zero(FT), FT(10), FT(20)])
+        set!(time_series_forcing[1], zero(FT))
+        set!(time_series_forcing[2], forcing_amplitude)
+        set!(time_series_forcing[3], 2 * forcing_amplitude)
+        captured_time_series = build_autonomous_model(; capture = true, forcing = (; ρθ = time_series_forcing))
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_time_series)
+
+        diffusivity_scale = FT(1e-2)
+        time_dependent_function_field = Oceananigans.Fields.FunctionField{Center, Center, Center}(
+            (x, y, z, t) -> diffusivity_scale * (one(t) + sin(t)), grid; clock = Clock(time = zero(FT)))
+        captured_function_field_diffusivity = build_autonomous_model(; capture = true,
+            closure = Oceananigans.TurbulenceClosures.ScalarDiffusivity(FT; ν = time_dependent_function_field))
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_function_field_diffusivity)
+
+        time_dependent_surface_field = Oceananigans.Fields.FunctionField{Center, Center, Nothing}(
+            (x, y, t) -> forcing_amplitude * sin(t), grid; clock = Clock(time = zero(FT)))
+        @test !Breeze.TimeSteppers.is_autonomous_bc_condition(time_dependent_surface_field)
+        @test !Breeze.TimeSteppers.is_autonomous_bc(FluxBoundaryCondition(time_dependent_surface_field))
+
+        function_field_mask_sponge = Relaxation(rate = FT(1//30), mask = time_dependent_function_field)
+        captured_function_field_mask = build_autonomous_model(; capture = true, forcing = (; ρw = function_field_mask_sponge))
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_function_field_mask)
+
+        custom_mask_sponge = Relaxation(rate = FT(1//30), mask = (x, y, z) -> one(x))
+        captured_custom_mask = build_autonomous_model(; capture = true, forcing = (; ρw = custom_mask_sponge))
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_custom_mask)
+
+        # 6. Closures and DefaultBoundaryCondition: DynamicSmagorinsky, non-autonomous AMD, Smagorinsky(Pr=...),
+        # and DefaultBoundaryCondition wrapping a time-dependent boundary condition.
+        captured_dynamic = build_autonomous_model(; capture = true, closure = DynamicSmagorinsky())
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_dynamic)
+
+        captured_amd_default = build_autonomous_model(; capture = true, closure = AnisotropicMinimumDissipation(FT))
+        @test Breeze.TimeSteppers.is_autonomous_step(captured_amd_default) == has_graphs
+
+        poincare_constant = FT(1//3)
+        captured_amd_function = build_autonomous_model(; capture = true, closure = AnisotropicMinimumDissipation(FT; Cν = (x, y, z) -> poincare_constant))
+        @test !Breeze.TimeSteppers.is_autonomous_step(captured_amd_function)
+
+        captured_smagorinsky_default = build_autonomous_model(; capture = true, closure = SmagorinskyLilly(FT))
+        @test Breeze.TimeSteppers.is_autonomous_step(captured_smagorinsky_default) == has_graphs
+
+        non_autonomous_smagorinsky = Oceananigans.TurbulenceClosures.Smagorinskys.Smagorinsky{
+            Oceananigans.TurbulenceClosures.ExplicitTimeDiscretization}(FT(16//100), (; ρqᵗ = (x, y, z) -> one(x)))
+        @test !Breeze.TimeSteppers.is_autonomous_closure(non_autonomous_smagorinsky)
+
+        time_dependent_default_bc = Oceananigans.BoundaryConditions.DefaultBoundaryCondition(
+            FluxBoundaryCondition((x, y, t) -> forcing_amplitude * sin(t)))
+        @test !Breeze.TimeSteppers.is_autonomous_bc(time_dependent_default_bc)
+        @test Breeze.TimeSteppers.is_autonomous_bc(Oceananigans.BoundaryConditions.DefaultBoundaryCondition(FluxBoundaryCondition(zero(FT))))
+    finally
+        Breeze.TimeSteppers.capture_time_step!(old_time_step_capture)
+        Breeze.CompressibleEquations.capture_acoustic_substeps!(old_acoustic_capture)
         Oceananigans.defaults.FloatType = old_FT
     end
 end

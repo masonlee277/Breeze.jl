@@ -56,6 +56,7 @@ using Oceananigans.Utils: Utils, @apply_regionally, launch!, prettysummary, Kern
 using Breeze.Utils: @regional
 using ..AtmosphereModels: AtmosphereModels
 using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, DefaultGustiness, TKEGustiness
+using ..TimeSteppers: TimeSteppers
 
 using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractions, dynamics_pressure, standard_pressure, total_density, thermodynamic_state_density,
                               precipitating_mass_fraction
@@ -186,5 +187,7 @@ end
 include("static_stability.jl")
 include("tke_based_turbulence_closure.jl")
 include("richardson_number_stability_functions.jl")
+
+TimeSteppers.is_autonomous_closure(::TKEBasedTurbulenceClosure) = true
 
 end # module TurbulenceClosures

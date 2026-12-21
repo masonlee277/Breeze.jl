@@ -435,11 +435,11 @@ const CAPTURE_ACOUSTIC_SUBSTEPS = Ref(false)
 capture_acoustic_substeps() = CAPTURE_ACOUSTIC_SUBSTEPS[]
 capture_acoustic_substeps!(enabled::Bool) = (CAPTURE_ACOUSTIC_SUBSTEPS[] = enabled)
 
-function parse_capture_env(value)
+function parse_capture_env(value, name = "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS")
     normalized = lowercase(strip(value))
     normalized in ("true", "1", "yes") && return true
     normalized in ("false", "0", "no", "") && return false
-    throw(ArgumentError("Invalid BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS value $(repr(value)); expected true/false, 1/0, or yes/no"))
+    throw(ArgumentError("Invalid $name value $(repr(value)); expected true/false, 1/0, or yes/no"))
 end
 
 acoustic_graph_cache(grid) = capture_acoustic_substeps() && supports_graphs(architecture(grid)) ? GraphCache() : nothing

@@ -1,10 +1,25 @@
+using Dates: AbstractTime
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans.AbstractOperations: KernelFunctionOperation
+using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, FluxFormAdvection,
+                              adaptive_advection_timestep, update_adaptive_timestep!
+using Oceananigans.BoundaryConditions: BoundaryConditions as OceananigansBC,
+                                       BoundaryCondition, DefaultBoundaryCondition,
+                                       FieldBoundaryConditions, Flux, Gradient, Value, NormalFlow,
+                                       Mixed, MixedCondition, XZReducedCondition
+using Oceananigans.Fields: AbstractField, ConstantField, Field, ZeroField
+using Oceananigans.Forcings: DirectionalMask, LinearTarget, MultipleForcings, Relaxation,
+                             onefunction, zerofunction
 using Oceananigans.Grids: Center
+using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
+using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: div_xyᶜᶜᶜ
-using Oceananigans: TendencyCallsite
-using Oceananigans.Utils: time_difference_in_seconds
+using Oceananigans.OutputReaders: has_field_time_series
+using Oceananigans: UpdateStateCallsite, TendencyCallsite
+using Oceananigans.Utils: GraphCache, execute_captured!, supports_graphs, is_capturing_graph,
+                          without_graph_capture, ExplicitTimeDiscretization, IMEXTimeDiscretization,
+                          time_difference_in_seconds, seconds_to_nanosecond
 
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
@@ -14,11 +29,19 @@ using Oceananigans.TimeSteppers:
     compute_flux_bc_tendencies!,
     step_lagrangian_particles!
 
-using Oceananigans.TurbulenceClosures: step_closure_prognostics!
+using Oceananigans.TurbulenceClosures: step_closure_prognostics!, AnisotropicMinimumDissipation, ScalarDiffusivity
+using Oceananigans.TurbulenceClosures.Smagorinskys: Smagorinsky, LillyCoefficient
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
                                 compute_closure_tendencies!, refreshes_state_after_update, invalid_time_step,
                                 continuity_density, thermodynamic_density
+
+using Breeze.BoundaryConditions: BulkDragFunction, BulkSensibleHeatFluxFunction, BulkVaporFluxFunction,
+                                 DefaultGustiness, EnergyFluxBoundaryConditionFunction,
+                                 FittedStabilityFunction, NearWallVirtualPotentialTemperature,
+                                 PolynomialCoefficient, RichardsonNumberMapping, StabilityFunction,
+                                 StaticEnergyFluxBoundaryConditionFunction, TKEGustiness,
+                                 ThetaFluxBoundaryConditionFunction
 
 using Breeze.CompressibleEquations:
     CompressibleEquations,
@@ -75,8 +98,11 @@ Fields
 - `scalar_tendencies`: when the moisture and tracer tendencies are built,
   `PreLoopScalarTendencies` (between stages, the default) or
   `PostLoopScalarTendencies` (after each stage's own acoustic loop).
+- `graph_cache`: optional `Oceananigans.Utils.GraphCache` for recording and replaying an
+  autonomous full RK3 time step on supported serial GPU architectures; `nothing` when disabled
+  or unsupported.
 """
-struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST} <: AcousticTimeStepper
+struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
     β₁ :: FT
     β₂ :: FT
     β₃ :: FT
@@ -86,6 +112,23 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST} <: AcousticTimeStepper
     substepper :: AS
     rounding :: R
     scalar_tendencies :: ST
+    graph_cache :: CG
+
+    function AcousticRungeKutta3(β₁::FT, β₂::FT, β₃::FT, U⁰::U0, Gⁿ::TG, implicit_solver::TI,
+                                 substepper::AS, rounding::R, scalar_tendencies::ST,
+                                 graph_cache::CG = nothing) where {FT, U0, TG, TI, AS, R, ST, CG}
+        return new{FT, U0, TG, TI, AS, R, ST, CG}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
+                                                  substepper, rounding, scalar_tendencies, graph_cache)
+    end
+end
+
+const CAPTURE_TIME_STEP = Ref(false)
+
+capture_time_step() = CAPTURE_TIME_STEP[]
+capture_time_step!(enabled::Bool) = (CAPTURE_TIME_STEP[] = enabled)
+
+function time_step_graph_cache(grid)
+    return capture_time_step() && supports_graphs(architecture(grid)) && is_autonomous_grid(grid) ? GraphCache() : nothing
 end
 
 AtmosphereModels.stage_abscissae(ts::AcousticRungeKutta3) = (ts.β₁, ts.β₂)
@@ -139,11 +182,10 @@ function AcousticRungeKutta3(grid, prognostic_fields;
     β₃ = FT(β[3])
 
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
-    AS = typeof(substepper)
+    graph_cache = time_step_graph_cache(grid)
 
-    return AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST}(β₁, β₂, β₃, U⁰, Gⁿ,
-                                                          implicit_solver, substepper, rounding,
-                                                          scalar_tendencies)
+    return AcousticRungeKutta3(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver, substepper, rounding,
+                               scalar_tendencies, graph_cache)
 end
 
 @regional AcousticRungeKutta3
@@ -332,16 +374,297 @@ function OceananigansTimeSteppers.maybe_prepare_first_time_step!(model::Compress
     return nothing
 end
 
+#####
+##### Autonomous full-step graph capture eligibility
+#####
+
+is_autonomous_grid(grid) = true
+is_autonomous_grid(::MultiRegionGrids) = false
+is_autonomous_grid(::MutableGridOfSomeKind) = false
+
+is_autonomous_array(::Union{Field, ZeroField, ConstantField}) = true
+is_autonomous_array(a::AbstractArray) = !(a isa AbstractField)
+is_autonomous_array(_) = false
+
+function has_model_callsite_callback(callbacks)
+    return !isempty(callbacks) && any(callback -> callback.callsite isa Union{UpdateStateCallsite, TendencyCallsite}, callbacks)
+end
+
+is_autonomous_smagorinsky_coefficient(::Union{Number, LillyCoefficient{<:Number}}) = true
+is_autonomous_smagorinsky_coefficient(_) = false
+
+is_autonomous_prandtl(::Number) = true
+is_autonomous_prandtl(nt::NamedTuple) = all(is_autonomous_prandtl, values(nt))
+is_autonomous_prandtl(_) = false
+
+is_autonomous_closure(closure) = false
+is_autonomous_closure(::Nothing) = true
+is_autonomous_closure(closures::Tuple) = all(is_autonomous_closure, closures)
+
+function is_autonomous_closure(closure::AnisotropicMinimumDissipation)
+    return is_autonomous_diffusivity(closure.Cν) &&
+           is_autonomous_diffusivity(closure.Cκ) &&
+           (isnothing(closure.Cb) || closure.Cb isa Number)
+end
+
+function is_autonomous_closure(closure::Smagorinsky)
+    return is_autonomous_smagorinsky_coefficient(closure.coefficient) && is_autonomous_prandtl(closure.Pr)
+end
+
+is_autonomous_closure(closure::ScalarDiffusivity) = is_autonomous_diffusivity(closure.ν) && is_autonomous_diffusivity(closure.κ)
+
+is_autonomous_diffusivity(::Union{Nothing, Number}) = true
+is_autonomous_diffusivity(nt::NamedTuple) = all(is_autonomous_diffusivity, values(nt))
+is_autonomous_diffusivity(diffusivity) = is_autonomous_array(diffusivity)
+
+is_autonomous_microphysics(microphysics) = false
+is_autonomous_microphysics(::Nothing) = true
+
+is_autonomous_forcing(forcing) = false
+is_autonomous_forcing(::Returns) = true
+is_autonomous_forcing(forcing::MultipleForcings) = all(is_autonomous_forcing, forcing.forcings)
+
+function is_autonomous_forcing(r::Relaxation)
+    return isnothing(r.transform) && r.rate isa Number &&
+           is_autonomous_relaxation_mask(r.mask) && is_autonomous_relaxation_target(r.target)
+end
+
+is_autonomous_relaxation_mask(::DirectionalMask) = true
+is_autonomous_relaxation_mask(mask) = mask === onefunction || is_autonomous_array(mask)
+
+is_autonomous_relaxation_target(::Union{Number, LinearTarget}) = true
+is_autonomous_relaxation_target(target) = target === zerofunction || is_autonomous_array(target)
+
+is_autonomous_field_bcs(field) = true
+is_autonomous_field_bcs(field::Field) = is_autonomous_bcs(field.boundary_conditions)
+
+is_autonomous_bcs(::Nothing) = true
+
+function is_autonomous_bcs(bcs::FieldBoundaryConditions)
+    return is_autonomous_bc(bcs.west) && is_autonomous_bc(bcs.east) &&
+           is_autonomous_bc(bcs.south) && is_autonomous_bc(bcs.north) &&
+           is_autonomous_bc(bcs.bottom) && is_autonomous_bc(bcs.top) &&
+           is_autonomous_bc(bcs.immersed)
+end
+
+is_autonomous_bc(::Nothing) = true
+is_autonomous_bc(bc::DefaultBoundaryCondition) = is_autonomous_bc(bc.boundary_condition)
+is_autonomous_bc(bc::BoundaryCondition) = is_autonomous_bc_classification(bc.classification) && is_autonomous_bc_condition(bc.condition)
+is_autonomous_bc(bc) = false
+
+is_autonomous_bc_classification(::Union{OceananigansBC.Periodic, Gradient, Mixed}) = true
+is_autonomous_bc_classification(::Flux{ExplicitTimeDiscretization}) = true
+is_autonomous_bc_classification(c::Flux{<:IMEXTimeDiscretization}) = is_autonomous_bc_condition(c.time_discretization.implicit_coefficient)
+is_autonomous_bc_classification(::Value{Nothing}) = true
+is_autonomous_bc_classification(::NormalFlow{Nothing}) = true
+is_autonomous_bc_classification(classification) = false
+
+is_autonomous_wall_state(::Union{Nothing, Number}) = true
+is_autonomous_wall_state(state) = is_autonomous_array(state)
+
+is_autonomous_gustiness(::Union{Number, DefaultGustiness, TKEGustiness{<:Number}}) = true
+is_autonomous_gustiness(_) = false
+
+is_autonomous_stability_function(::Nothing) = true
+is_autonomous_stability_function(::StabilityFunction{<:Number}) = true
+
+function is_autonomous_stability_function(stability_function::FittedStabilityFunction)
+    return stability_function.scalar_roughness_length isa Number &&
+           stability_function.richardson_number_mapping isa RichardsonNumberMapping{<:Number} &&
+           stability_function.stability_function isa StabilityFunction{<:Number}
+end
+
+is_autonomous_stability_function(_) = false
+
+is_autonomous_bulk_coefficient(::Number) = true
+is_autonomous_bulk_coefficient(_) = false
+
+function is_autonomous_bulk_coefficient(c::PolynomialCoefficient)
+    polynomial_ok = isnothing(c.polynomial) || (c.polynomial isa Tuple && all(x -> x isa Number, c.polynomial))
+    virtual_potential_temperature_ok = isnothing(c.virtual_potential_temperature) ||
+                                       c.virtual_potential_temperature isa NearWallVirtualPotentialTemperature ||
+                                       is_autonomous_array(c.virtual_potential_temperature)
+    return polynomial_ok && virtual_potential_temperature_ok &&
+           is_autonomous_stability_function(c.stability_function) &&
+           c.roughness_length isa Number &&
+           c.minimum_wind_speed isa Number &&
+           c.moisture_availability isa Number
+end
+
+function is_autonomous_bulk_bc(c)
+    return isnothing(c.filtered_velocities) &&
+           is_autonomous_bulk_coefficient(c.coefficient) &&
+           is_autonomous_gustiness(c.gustiness)
+end
+
+is_autonomous_bc_condition(::Union{Nothing, Number}) = true
+is_autonomous_bc_condition(c::MixedCondition) = is_autonomous_bc_condition(c.coefficient) && is_autonomous_bc_condition(c.inhomogeneity)
+is_autonomous_bc_condition(c::XZReducedCondition) = is_autonomous_bc_condition(c.condition)
+
+function is_autonomous_bc_condition(c::BulkDragFunction)
+    return is_autonomous_bulk_bc(c) && is_autonomous_wall_state(c.surface_temperature)
+end
+
+function is_autonomous_bc_condition(c::BulkSensibleHeatFluxFunction)
+    return is_autonomous_bulk_bc(c) && isnothing(c.filtered_scalar) &&
+           is_autonomous_wall_state(c.surface_temperature)
+end
+
+function is_autonomous_bc_condition(c::BulkVaporFluxFunction)
+    return is_autonomous_bulk_bc(c) && isnothing(c.filtered_scalar) &&
+           is_autonomous_wall_state(c.surface_temperature) &&
+           is_autonomous_wall_state(c.surface_relative_humidity)
+end
+
+is_autonomous_bc_condition(c::EnergyFluxBoundaryConditionFunction) = is_autonomous_bc_condition(c.condition)
+is_autonomous_bc_condition(c::StaticEnergyFluxBoundaryConditionFunction) = is_autonomous_bc_condition(c.condition)
+is_autonomous_bc_condition(c::ThetaFluxBoundaryConditionFunction) = is_autonomous_bc_condition(c.condition)
+is_autonomous_bc_condition(condition) = is_autonomous_array(condition)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `true` if `time_step!(model, Δt; callbacks)` has no time- or iteration-dependent
+host or device state and can be recorded into a single device graph on `architecture(model.grid)`.
+"""
+is_autonomous_step(model, callbacks = ()) = false
+
+function is_autonomous_step(model::CompressibleAcousticModel, callbacks = ())
+    arch = architecture(model.grid)
+    supports_graphs(arch) || return false
+    is_autonomous_grid(model.grid) || return false
+    model.timestepper isa AcousticRungeKutta3 || return false
+    model.timestepper.rounding isa RoundToNearest || return false
+    isnothing(model.radiation) || return false
+    isnothing(model.particles) || return false
+    has_field_time_series(typeof(model)) && return false
+    has_model_callsite_callback(callbacks) && return false
+    is_autonomous_closure(model.closure) || return false
+    is_autonomous_microphysics(model.microphysics) || return false
+    all(is_autonomous_forcing, values(model.forcing)) || return false
+    all(is_autonomous_field_bcs, values(prognostic_fields(model))) || return false
+    all(is_autonomous_field_bcs, values(model.microphysical_fields)) || return false
+    all(is_autonomous_field_bcs, values(model.velocities)) || return false
+    return true
+end
+
+uses_adaptive_timestep(scheme) = false
+uses_adaptive_timestep(::AdaptiveImplicitVerticalAdvection) = true
+uses_adaptive_timestep(scheme::FluxFormAdvection) = uses_adaptive_timestep(scheme.z)
+
+uses_stage_timestep(microphysics) = false
+
+advance_clock_time(time::TT, timestep) where TT = convert(TT, time + timestep)
+advance_clock_time(time::AbstractTime, timestep) = time + seconds_to_nanosecond(timestep)
+
+clock_snapshot(clock) = (clock.time, clock.last_Δt, clock.last_stage_Δt, clock.iteration, clock.stage)
+
+function restore_clock!(clock, snapshot)
+    clock.time, clock.last_Δt, clock.last_stage_Δt, clock.iteration, clock.stage = snapshot
+    return nothing
+end
+
+@inline function update_all_adaptive_timesteps!(schemes::Tuple, model)
+    update_adaptive_timestep!(first(schemes), model)
+    return update_all_adaptive_timesteps!(Base.tail(schemes), model)
+end
+
+@inline update_all_adaptive_timesteps!(::Tuple{}, model) = nothing
+
+function advance_autonomous_host_state!(model, timestep, next_clock_time)
+    clock = model.clock
+    ts = model.timestepper
+    tick_stage!(clock, ts.β₁ * timestep)
+    tick_stage!(clock, (ts.β₂ - ts.β₁) * timestep)
+    corrected_timestep = time_difference_in_seconds(next_clock_time, clock.time)
+    tick_stage!(clock, corrected_timestep, timestep)
+    update_all_adaptive_timesteps!(values(model.advection), model)
+    return nothing
+end
+
+function next_step_stage_timestep(ts, clock, timestep, next_clock_time)
+    stage_one_time = advance_clock_time(clock.time, ts.β₁ * timestep)
+    stage_two_time = advance_clock_time(stage_one_time, (ts.β₂ - ts.β₁) * timestep)
+    DT = typeof(clock.last_stage_Δt)
+    corrected_timestep = convert(DT, time_difference_in_seconds(next_clock_time, stage_two_time))
+    last_timestep = convert(typeof(clock.last_Δt), timestep)
+    stage_timestep = ts.β₁ * (corrected_timestep / final_stage_increment(ts))
+    return ifelse(isfinite(stage_timestep), stage_timestep, ts.β₁ * last_timestep)
+end
+
+function run_captured_step_body!(model, timestep, arch, entry_clock)
+    if is_capturing_graph(arch)
+        clock = model.clock
+        post_eager_clock = clock_snapshot(clock)
+        restore_clock!(clock, entry_clock)
+        update_all_adaptive_timesteps!(values(model.advection), model)
+        try
+            eager_acoustic_time_step!(model, timestep, ())
+        finally
+            restore_clock!(clock, post_eager_clock)
+            update_all_adaptive_timesteps!(values(model.advection), model)
+        end
+    else
+        without_graph_capture() do
+            eager_acoustic_time_step!(model, timestep, ())
+        end
+    end
+    return nothing
+end
+
+function captured_acoustic_time_step!(model, timestep)
+    clock = model.clock
+    ts = model.timestepper
+    grid = model.grid
+    arch = architecture(grid)
+    FT = eltype(grid)
+
+    entry_clock = clock_snapshot(clock)
+    entry_iteration = clock.iteration
+    next_clock_time = next_time(clock, timestep)
+
+    if any(uses_adaptive_timestep, values(model.advection)) || uses_stage_timestep(model.microphysics)
+        entry_stage_timestep = convert(FT, adaptive_advection_timestep(ts, clock))
+        final_stage_timestep = convert(FT, next_step_stage_timestep(ts, clock, timestep, next_clock_time))
+    else
+        entry_stage_timestep = nothing
+        final_stage_timestep = nothing
+    end
+
+    key = (timestep, entry_stage_timestep, final_stage_timestep, model, ts.Gⁿ)
+
+    execute_captured!(ts.graph_cache, arch, key) do
+        run_captured_step_body!(model, timestep, arch, entry_clock)
+    end
+
+    if clock.iteration == entry_iteration
+        advance_autonomous_host_state!(model, timestep, next_clock_time)
+    end
+
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Step forward `model` one time step `Δt` with Wicker–Skamarock RK3 and
 linearized acoustic substepping.
 """
-function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, Δt; callbacks=[])
+function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, Δt; callbacks = ())
 
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
+    ts = model.timestepper
+    if !isnothing(ts.graph_cache) && model.clock.stage == 1 && is_autonomous_step(model, callbacks)
+        captured_acoustic_time_step!(model, Δt)
+        return nothing
+    end
+
+    eager_acoustic_time_step!(model, Δt, callbacks)
+    return nothing
+end
+
+function eager_acoustic_time_step!(model, Δt, callbacks)
     ts = model.timestepper
     β₁ = ts.β₁
     β₂ = ts.β₂

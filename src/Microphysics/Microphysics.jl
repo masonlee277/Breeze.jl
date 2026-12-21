@@ -31,6 +31,7 @@ using ..AtmosphereModels: AtmosphereModels, moisture_fractions, grid_moisture_fr
     materialize_microphysical_fields, update_microphysical_fields!,
     NothingMicrophysicalState, WarmRainState, thermodynamic_state_density,
     specific_prognostic_moisture, total_density, invalid_time_step
+using ..TimeSteppers: TimeSteppers
 
 include("saturation_adjustment.jl")
 include("bulk_microphysics.jl")
@@ -49,5 +50,12 @@ using .PredictedParticleProperties
 export PredictedParticlePropertiesMicrophysics, P3Microphysics,
        DiagnosticVaporExcess, PrognosticVaporExcess,
        PrognosticLiquidFraction, NoLiquidFraction
+
+const AutonomousMicrophysics = Union{SaturationAdjustment, InstantaneousPrecipitation,
+                                     BulkMicrophysics, DCMIP2016KesslerMicrophysics,
+                                     PredictedParticlePropertiesMicrophysics}
+
+TimeSteppers.is_autonomous_microphysics(::AutonomousMicrophysics) = true
+TimeSteppers.uses_stage_timestep(::Union{BulkMicrophysics, PredictedParticlePropertiesMicrophysics}) = true
 
 end # module Microphysics

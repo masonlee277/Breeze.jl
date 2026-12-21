@@ -340,8 +340,12 @@ include("single_column_mode.jl")
 using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
 function __init__()
-    enabled = CompressibleEquations.parse_capture_env(get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"))
-    CompressibleEquations.capture_acoustic_substeps!(enabled)
+    acoustic_enabled = CompressibleEquations.parse_capture_env(
+        get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"), "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS")
+    CompressibleEquations.capture_acoustic_substeps!(acoustic_enabled)
+    time_step_enabled = CompressibleEquations.parse_capture_env(
+        get(ENV, "BREEZE_CAPTURE_TIME_STEP", "false"), "BREEZE_CAPTURE_TIME_STEP")
+    TimeSteppers.capture_time_step!(time_step_enabled)
     return nothing
 end
 

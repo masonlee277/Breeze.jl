@@ -70,6 +70,7 @@ using Breeze.Thermodynamics:
 using Breeze.Microphysics: thermodynamic_adjustment_factor
 
 using Oceananigans: CPU, RectilinearGrid
+using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Oceananigans.Fields: interior, ZeroField
 using Oceananigans.Fields: CenterField, ZFaceField, set!
 using Oceananigans.Grids: Periodic, Bounded
@@ -630,14 +631,19 @@ end
         μ = Breeze.AtmosphereModels.materialize_microphysical_fields(p3, grid, NamedTuple())
 
         @test haskey(μ, :wᶜˡ)
-        @test haskey(μ, :wⁿᶜˡ)
+        @test !haskey(μ, :wⁿᶜˡ)
 
         cloud_mass_velocity = microphysical_velocities(p3, μ, Val(:ρqᶜˡ))
-        cloud_number_velocity = microphysical_velocities(p3, μ, Val(:ρnᶜˡ))
         @test cloud_mass_velocity !== nothing
-        @test cloud_number_velocity !== nothing
         @test cloud_mass_velocity.w === μ.wᶜˡ
-        @test cloud_number_velocity.w === μ.wⁿᶜˡ
+        @test isnothing(microphysical_velocities(p3, μ, Val(:ρnᶜˡ)))
+
+        p3_aerosol = PredictedParticlePropertiesMicrophysics(FT; aerosol = PPP.AerosolActivation(PPP.AerosolMode(FT)))
+        μ_aerosol = Breeze.AtmosphereModels.materialize_microphysical_fields(p3_aerosol, grid, NamedTuple())
+        @test haskey(μ_aerosol, :wⁿᶜˡ)
+        cloud_number_velocity = microphysical_velocities(p3_aerosol, μ_aerosol, Val(:ρnᶜˡ))
+        @test cloud_number_velocity !== nothing
+        @test cloud_number_velocity.w === μ_aerosol.wⁿᶜˡ
 
         ρ = FT(1)
         T = FT(283.15)
@@ -694,6 +700,67 @@ end
                                     g_constants, transport_rime, cloud.μᶜˡ, cloud.λᶜˡ)
             @test ρᶠ_above ≈ ρᶠ_below rtol=FT(1e-12)
             @test p3.process_rates.minimum_rime_density < ρᶠ_above < p3.process_rates.maximum_rime_density
+        end
+    end
+
+    @testset "p3_compute_fall_speeds! clear-air short-circuit matches dense computation bitwise [$FT]" for FT in test_float_types()
+        constants = ThermodynamicConstants(FT)
+        grid = RectilinearGrid(CPU(), FT; size=(1, 1, 2), x=(0, 1), y=(0, 1), z=(0, 2))
+        ρ = FT(1.1)
+        T = FT(265)
+        P = FT(70000)
+        pˢᵗ = FT(100000)
+        qᵛ = FT(2e-3)
+        states = (
+            P3MicrophysicalState(FT(0), FT(1e8), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0)),
+            P3MicrophysicalState(FT(1e-16), FT(1e8), FT(-1e-6), FT(1e2), FT(1e-16), FT(1e3), FT(0), FT(0), FT(1e-16), FT(0), FT(0), FT(0)),
+            P3MicrophysicalState(FT(4e-4), FT(2e8), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0)),
+            P3MicrophysicalState(FT(0), FT(1e8), FT(8e-4), FT(1e3), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0), FT(0)),
+            P3MicrophysicalState(FT(0), FT(1e8), FT(0), FT(0), FT(5e-4), FT(2e4), FT(2e-4), FT(5e-7), FT(1e-4), FT(0), FT(0), FT(0)),
+            P3MicrophysicalState(FT(0), FT(1e8), FT(0), FT(0), FT(0), FT(2e4), FT(0), FT(0), FT(5e-4), FT(0), FT(0), FT(0)),
+            P3MicrophysicalState(FT(3e-4), FT(2e8), FT(6e-4), FT(8e2), FT(4e-4), FT(1e4), FT(1e-4), FT(3e-7), FT(5e-5), FT(0), FT(0), FT(0)),
+        )
+        nan_state = P3MicrophysicalState(FT(NaN), FT(1e8), FT(NaN), FT(1e3), FT(NaN), FT(1e4), FT(0), FT(0), FT(NaN), FT(0), FT(0), FT(0))
+        configs = (
+            PredictedParticlePropertiesMicrophysics(FT),
+            PredictedParticlePropertiesMicrophysics(FT; aerosol = PPP.AerosolActivation(PPP.AerosolMode(FT))),
+            PredictedParticlePropertiesMicrophysics(FT; precipitation_boundary_condition = ImpenetrableBoundaryCondition()),
+            PredictedParticlePropertiesMicrophysics(FT; liquid_fraction = PPP.NoLiquidFraction()),
+            PredictedParticlePropertiesMicrophysics(FT; minimum_mass_mixing_ratio = zero(FT)),
+        )
+        for p3 in configs
+            μ = Breeze.AtmosphereModels.materialize_microphysical_fields(p3, grid, NamedTuple())
+            bc = p3.precipitation_boundary_condition
+            for k in (1, 2), ℳ in states
+                q = MoistureMassFractions(qᵛ, ℳ.qᶜˡ + ℳ.qʳ + ℳ.qʷⁱ, ℳ.qⁱ)
+                𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, pˢᵗ, P), T, constants)
+                props = PPP.p3_fall_speed_properties(p3, ρ, ℳ, 𝒰, constants)
+                ref = PPP.p3_fall_speed_compute(p3, ρ, ℳ, props, constants)
+                PPP.p3_compute_fall_speeds!(μ, 1, 1, k, p3, ρ, ℳ, 𝒰, constants)
+                expected(𝕎) = k == 1 ? Breeze.AtmosphereModels.bottom_sedimentation_velocity(bc, -𝕎) : -𝕎
+                @test μ.wᶜˡ[1, 1, k] === expected(ref.𝕎ᶜˡ)
+                @test μ.wʳ[1, 1, k] === expected(ref.𝕎ʳ)
+                @test μ.wⁿʳ[1, 1, k] === expected(ref.𝕎ⁿʳ)
+                @test μ.wⁱ[1, 1, k] === expected(ref.𝕎ⁱ)
+                @test μ.wⁿⁱ[1, 1, k] === expected(ref.𝕎ⁿⁱ)
+                if p3.aerosol !== nothing
+                    @test μ.wⁿᶜˡ[1, 1, k] === expected(ref.𝕎ⁿᶜˡ)
+                end
+            end
+
+            # NaN mixing ratios propagate as NaN rather than silently becoming zero
+            q_nan = MoistureMassFractions(qᵛ, FT(NaN), FT(NaN))
+            𝒰_nan = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q_nan, pˢᵗ, P), T, constants)
+            for k in (1, 2)
+                PPP.p3_compute_fall_speeds!(μ, 1, 1, k, p3, ρ, nan_state, 𝒰_nan, constants)
+                zeroed_at_bottom = k == 1 && !isnothing(bc)
+                for name in (:wᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
+                    @test zeroed_at_bottom ? (μ[name][1, 1, k] === zero(FT)) : isnan(μ[name][1, 1, k])
+                end
+                if p3.aerosol !== nothing
+                    @test zeroed_at_bottom ? (μ.wⁿᶜˡ[1, 1, k] === zero(FT)) : isnan(μ.wⁿᶜˡ[1, 1, k])
+                end
+            end
         end
     end
 

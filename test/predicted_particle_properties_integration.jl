@@ -761,10 +761,42 @@ end
         end
 
         # `div_ρUc` reads the fall speeds as advecting velocities via `Az_qᶜᶜᶠ`, so they must be
-        # located at (Center, Center, Face) like the resolved `w`.
-        for name in (:wᶜˡ, :wⁿᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
+        # located at (Center, Center, Face) like the resolved `w`, and carry no horizontal halos.
+        @test !haskey(μ, :wⁿᶜˡ)
+        @test isnothing(sedimentation_velocity(p3, μ, Val(:ρnᶜˡ)))
+        for name in (:wᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
             @test location(μ[name]) === (Center, Center, Face)
             @test location(μ[name]) === location(model.velocities.w)
+            @test size(parent(μ[name])) == size(μ[name])
+        end
+
+        p3_aerosol = PredictedParticlePropertiesMicrophysics(FT; aerosol = Breeze.Microphysics.PredictedParticleProperties.AerosolActivation(Breeze.Microphysics.PredictedParticleProperties.AerosolMode(FT)))
+        μ_aerosol = Breeze.AtmosphereModels.materialize_microphysical_fields(p3_aerosol, grid, NamedTuple())
+        @test haskey(μ_aerosol, :wⁿᶜˡ)
+        @test location(μ_aerosol.wⁿᶜˡ) === (Center, Center, Face)
+        @test sedimentation_velocity(p3_aerosol, μ_aerosol, Val(:ρnᶜˡ)) === μ_aerosol.wⁿᶜˡ
+        @test size(parent(μ_aerosol.wⁿᶜˡ)) == size(μ_aerosol.wⁿᶜˡ)
+
+        # Verify sedimentation_velocity_field across Periodic Z, Flat Z, and YinYangGrid topologies
+        periodic_z_grid = RectilinearGrid(default_arch, FT; size=(4, 4, 4), halo=(3, 3, 3),
+                                          x=(0, 1), y=(0, 1), z=(0, 1),
+                                          topology=(Periodic, Periodic, Periodic))
+        w_pz = Breeze.AtmosphereModels.sedimentation_velocity_field(periodic_z_grid)
+        @test size(parent(w_pz)) == (4, 4, 4 + 6)
+        Oceananigans.BoundaryConditions.fill_halo_regions!(w_pz)
+
+        flat_z_grid = RectilinearGrid(default_arch, FT; size=(4, 4), halo=(3, 3),
+                                      x=(0, 1), y=(0, 1),
+                                      topology=(Periodic, Periodic, Flat))
+        w_fz = Breeze.AtmosphereModels.sedimentation_velocity_field(flat_z_grid)
+        @test size(parent(w_fz)) == (4, 4, 1)
+        Oceananigans.BoundaryConditions.fill_halo_regions!(w_fz)
+
+        if default_arch isa CPU
+            yy_grid = Oceananigans.MultiRegion.YinYangGrid(CPU(), FT; size=(36, 12, 4), halo=(2, 2, 2), z=(0, 1))
+            w_yy = Breeze.AtmosphereModels.sedimentation_velocity_field(yy_grid)
+            @test location(w_yy) === (Center, Center, Face)
+            Oceananigans.BoundaryConditions.fill_halo_regions!(w_yy)
         end
 
         # Non-sedimenting prognostics stay stationary.

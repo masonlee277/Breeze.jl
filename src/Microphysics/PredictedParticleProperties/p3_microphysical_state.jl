@@ -249,7 +249,7 @@ The P3 scheme requires the following fields on `grid`:
 Hallett–Mossop splintering, refreshed by `compute_p3_surface_temperature!` before
 each stage's microphysical tendencies.
 
-**Sedimentation velocities** (`wᶜˡ`, `wⁿᶜˡ`, `wʳ`, `wⁿʳ`, `wⁱ`, `wⁿⁱ`):
+**Sedimentation velocities** (`wᶜˡ`, `wʳ`, `wⁿʳ`, `wⁱ`, `wⁿⁱ`, and `wⁿᶜˡ` when `p3.aerosol isa AerosolActivation`):
 z-Face fields, because the scalar flux divergence consumes them as advecting velocities at
 (Center, Center, Face). The surface face carries the precipitation flux out of the domain
 unless `precipitation_boundary_condition = ImpenetrableBoundaryCondition()`; the top face
@@ -285,7 +285,6 @@ function AM.materialize_microphysical_fields(p3::P3, grid, bcs)
     # Face), with the bottom face written by the diagnosing kernel rather than by halo filling
     # and an impenetrable top holding w = 0 so nothing falls in through the model top.
     wᶜˡ = AM.sedimentation_velocity_field(grid)  # Cloud mass-weighted terminal velocity
-    wⁿᶜˡ = AM.sedimentation_velocity_field(grid) # Cloud number-weighted terminal velocity
     wʳ = AM.sedimentation_velocity_field(grid)   # Rain mass-weighted terminal velocity
     wⁿʳ = AM.sedimentation_velocity_field(grid)  # Rain number-weighted terminal velocity
     wⁱ = AM.sedimentation_velocity_field(grid)   # Ice mass-weighted terminal velocity
@@ -297,7 +296,7 @@ function AM.materialize_microphysical_fields(p3::P3, grid, bcs)
 
     fields = (; ρqᶜˡ, ρqʳ, ρnʳ, ρqⁱ, ρnⁱ, ρqᶠ, ρbᶠ, ρqʷⁱ,
                 qᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, qᵛ,
-                wᶜˡ, wⁿᶜˡ, wʳ, wⁿʳ, wⁱ, wⁿⁱ,
+                wᶜˡ, wʳ, wⁿʳ, wⁱ, wⁿⁱ,
                 surface_temperature)
 
     return merge(fields,
@@ -310,8 +309,9 @@ end
 @inline cloud_number_fields(::Nothing, grid) = (;)
 
 @inline cloud_number_fields(::AerosolActivation, grid) =
-    (; ρnᶜˡ = CenterField(grid),        # Cloud number density [1/m³]
-     nᶜˡ = CenterField(grid))           # Cloud number concentration [kg⁻¹]
+    (; ρnᶜˡ = CenterField(grid),                   # Cloud number density [1/m³]
+     nᶜˡ = CenterField(grid),                      # Cloud number concentration [kg⁻¹]
+     wⁿᶜˡ = AM.sedimentation_velocity_field(grid)) # Cloud number-weighted terminal velocity
 
 @inline aerosol_fields(::Nothing, grid) = (;)
 @inline aerosol_fields(::AerosolActivation{<:Any, false}, grid) = (;)
@@ -534,7 +534,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Update diagnostic microphysical fields after state update.
 
 Writes the specific quantities `qᶜˡ`, `qʳ`, `nʳ`, `qⁱ`, `nⁱ`, `qᶠ`, `bᶠ`, `qʷⁱ`, the
-optional number and supersaturation diagnostics, and the six z-Face terminal velocities
+optional number and supersaturation diagnostics, and the z-Face terminal velocities
 that sedimentation advects with.
 
 After the moisture refactor, vapor is the prognostic moisture variable.
@@ -779,13 +779,16 @@ end
 @inline function write_p3_fall_speeds!(μ, i, j, k, p3::P3, result::P3FallSpeedResult)
     bc = p3.precipitation_boundary_condition
     AM.write_sedimentation_velocity!(μ.wᶜˡ, i, j, k, bc, result.𝕎ᶜˡ)
-    AM.write_sedimentation_velocity!(μ.wⁿᶜˡ, i, j, k, bc, result.𝕎ⁿᶜˡ)
+    write_cloud_number_fall_speed!(μ, i, j, k, p3.aerosol, bc, result.𝕎ⁿᶜˡ)
     AM.write_sedimentation_velocity!(μ.wʳ, i, j, k, bc, result.𝕎ʳ)
     AM.write_sedimentation_velocity!(μ.wⁿʳ, i, j, k, bc, result.𝕎ⁿʳ)
     AM.write_sedimentation_velocity!(μ.wⁱ, i, j, k, bc, result.𝕎ⁱ)
     AM.write_sedimentation_velocity!(μ.wⁿⁱ, i, j, k, bc, result.𝕎ⁿⁱ)
     return nothing
 end
+
+@inline write_cloud_number_fall_speed!(μ, i, j, k, ::Nothing, bc, 𝕎ⁿᶜˡ) = nothing
+@inline write_cloud_number_fall_speed!(μ, i, j, k, ::AerosolActivation, bc, 𝕎ⁿᶜˡ) = AM.write_sedimentation_velocity!(μ.wⁿᶜˡ, i, j, k, bc, 𝕎ⁿᶜˡ)
 
 # `G` is the reduced tuple from `p3_tendency_fields`. The sums land on top of the
 # advection, diffusion and forcing the scalar kernels have already written. `relaxations`
@@ -873,8 +876,46 @@ end
 # has already built the state for this cell, so rebuilding it here would repeat the whole
 # `grid_microphysical_state` read for nothing.
 @inline function p3_compute_fall_speeds!(μ, i, j, k, p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)
-    properties = p3_fall_speed_properties(p3, ρ, ℳ, 𝒰, constants)
-    result = p3_fall_speed_compute(p3, ρ, ℳ, properties, constants)
+    FT = typeof(ρ)
+    if !(FT <: Base.IEEEFloat)
+        properties = p3_fall_speed_properties(p3, ρ, ℳ, 𝒰, constants)
+        result = p3_fall_speed_compute(p3, ρ, ℳ, properties, constants)
+        return write_p3_fall_speeds!(μ, i, j, k, p3, result)
+    end
+
+    𝕎ᶜˡ = ifelse(isnan(ℳ.qᶜˡ), ℳ.qᶜˡ, zero(FT))
+    𝕎ⁿᶜˡ = 𝕎ᶜˡ
+    if cloud_fall_speed_active(p3, ℳ.qᶜˡ)
+        cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+        T = temperature(𝒰, constants)
+        P = air_pressure(𝒰, constants)
+        ν = air_kinematic_viscosity(T, P, constants)
+        cloud_speeds = cloud_terminal_velocities(p3, ℳ.qᶜˡ, ρ, ν, cloud.μᶜˡ, cloud.λᶜˡ, constants)
+        𝕎ᶜˡ = cloud_speeds.mass_weighted
+        𝕎ⁿᶜˡ = cloud_speeds.number_weighted
+    end
+
+    𝕎ʳ = ifelse(isnan(ℳ.qʳ), ℳ.qʳ, zero(FT))
+    𝕎ⁿʳ = 𝕎ʳ
+    if rain_fall_speed_active(p3, ℳ.qʳ)
+        rain_speeds = rain_terminal_velocities(p3, ℳ.qʳ, ℳ.nʳ, ρ)
+        𝕎ʳ = rain_speeds.mass_weighted
+        𝕎ⁿʳ = rain_speeds.number_weighted
+    end
+
+    qʷⁱ = active_liquid_on_ice(p3, ℳ.qʷⁱ)
+    ice_mass = total_ice_mass(ℳ.qⁱ, qʷⁱ)
+    𝕎ⁱ = ifelse(isnan(ice_mass), ice_mass, zero(FT))
+    𝕎ⁿⁱ = 𝕎ⁱ
+    qⁱ_total = max(ice_mass, FT(p3.process_rates.floors.mass_scale))
+    if ice_fall_speed_active(p3, qⁱ_total)
+        ice = p3_core_ice_properties(p3, ρ, ℳ)
+        ice_speeds = ice_terminal_velocities(p3, ice.qⁱ_total, ice.nⁱ, ice.Fᶠ, ice.ρᶠ, ρ; Fˡ = ice.Fˡ)
+        𝕎ⁱ = ice_speeds.mass_weighted
+        𝕎ⁿⁱ = ice_speeds.number_weighted
+    end
+
+    result = P3FallSpeedResult{FT}(𝕎ᶜˡ, 𝕎ⁿᶜˡ, 𝕎ʳ, 𝕎ⁿʳ, 𝕎ⁱ, 𝕎ⁿⁱ)
     return write_p3_fall_speeds!(μ, i, j, k, p3, result)
 end
 
@@ -928,7 +969,9 @@ end
 
 # Cloud mass and number: mass- and number-weighted Stokes fall speeds
 @inline AM.sedimentation_velocity(::P3, μ, ::Val{:ρqᶜˡ}) = μ.wᶜˡ
-@inline AM.sedimentation_velocity(::P3, μ, ::Val{:ρnᶜˡ}) = μ.wⁿᶜˡ
+@inline AM.sedimentation_velocity(p3::P3, μ, ::Val{:ρnᶜˡ}) = cloud_number_sedimentation_velocity(p3.aerosol, μ)
+@inline cloud_number_sedimentation_velocity(::Nothing, μ) = nothing
+@inline cloud_number_sedimentation_velocity(::AerosolActivation, μ) = μ.wⁿᶜˡ
 
 # Rain mass and number
 @inline AM.sedimentation_velocity(::P3, μ, ::Val{:ρqʳ}) = μ.wʳ

@@ -3,6 +3,9 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: prognostic_fields, fields, architecture, TendencyCallsite, CenterField
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme,
                               implicit_vertical_velocityᶜᶜᶠ
+using Oceananigans.BoundaryConditions: needs_implicit_solver
+using Oceananigans.Fields: Field, location
+using Oceananigans.Grids: Center
 using Oceananigans.Operators: Azᶜᶜᶠ, δzᵃᵃᶜ, V⁻¹ᶜᶜᶜ, ℑzᵃᵃᶠ
 using Oceananigans.Utils: launch!, KernelParameters
 
@@ -26,7 +29,8 @@ using Breeze.AtmosphereModels:
     tracer_density_to_specific!,
     tracer_specific_to_density!
 
-using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
+using Breeze.CompressibleEquations: CompressibleDynamics, RK3RHS, implicit_steps_in_place!,
+                                     implicit_step_closures, implicit_step_scratch, needs_implicit_step,
                                      compute_transport_density_tendency!, scalar_state_dry_density
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
@@ -108,31 +112,10 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     velocities = tendency_transport_velocities(model)
     implicit_solver = model.timestepper.implicit_solver
 
-    explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
-
-    # The scalars' implicit solves, several fields per column thread, once every scalar has taken
-    # its explicit update: no scalar's implicit coefficients depend on another scalar.
-    # The solvers and their scratch are per region; a tuple of requests is split into regions.
-    # Guarded on the solver rather than on `needs_implicit_solver(advection)`; see the note in
-    # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
-    if !isnothing(implicit_solver)
-        # The explicit tendency advected each species with the full transport velocity —
-        # dynamical plus microphysical (terminal) — so the implicit half must split the
-        # same combined velocity, or precipitating species lose the withheld fraction of
-        # their sedimentation flux wherever the split engages (issue #914);
-        # `implicit_advection_velocities` forms that sum and lets the implicit remainder
-        # carry sedimenting condensate out through the bottom.
-        implicit_requests = map(map(Val, names)) do name_val
-            name = unval(name_val)
-            advection = field_advection_scheme(model.advection, name)
-            w = implicit_advection_velocities(model.dynamics, velocities, name,
-                                              model.microphysics, model.microphysical_fields)
-            return (prognostic[name], closure_scalar_index(model, name), implicit_step_scheme(advection), w)
-        end
-
-        @apply_regionally scalar_implicit_steps!(implicit_requests, model.timestepper.substepper, implicit_solver,
-                                                 model.closure, model.closure_fields, model.clock, fields(model),
-                                                 kernel_Δt, ρ)
+    if isnothing(implicit_solver)
+        explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
+    else
+        fused_scalar_substeps!(model, names, U⁰, velocities, implicit_solver, ρ, kernel_Δt, rounding)
     end
 
     # The tracers' solves have just moved sedimenting condensate implicitly; move its latent
@@ -141,9 +124,60 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     # in `implicit_substep!`, so the moved content takes the same closure diffusion as the rest
     # of the field; its implicit vertical transport ran inside the substep loop, before this
     # step (a first-order splitting difference).
-    isnothing(model.timestepper.implicit_solver) ||
+    isnothing(implicit_solver) ||
         implicit_sedimentation_step!(model, Δt_stage, velocities, model.formulation, ρ)
 
+    return nothing
+end
+
+# Explicit stage update `u = u⁰ + Δt G` can fuse into the vertical tridiagonal solve as a lazy
+# `RK3RHS` when round-to-nearest is active, `u⁰` is a plain `Field` (avoiding composite multirate
+# start states), the field is vertically centered, has no implicit boundary condition, and takes an
+# implicit step.
+@inline function can_fuse_rk3_rhs(::RoundToNearest, ::Field, implicit_closure, field, tracer_index, scheme, w)
+    return location(field)[3] === Center &&
+           !needs_implicit_solver(field.boundary_conditions) &&
+           needs_implicit_step(implicit_closure, field, tracer_index, scheme, w)
+end
+
+@inline can_fuse_rk3_rhs(rounding, u⁰, implicit_closure, field, tracer_index, scheme, w) = false
+
+# Fused explicit + vertically-implicit scalar substeps behind a function barrier on `U⁰` (which
+# changes type across multirate stages): eligible scalars supply a lazy `RK3RHS` directly to the
+# vertical solve, while non-eligible scalars take an explicit substep first.
+function fused_scalar_substeps!(model, names, U⁰, velocities, implicit_solver, ρ, kernel_Δt, rounding)
+    grid = model.grid
+    arch = grid.architecture
+    Gⁿ = model.timestepper.Gⁿ
+    prognostic = prognostic_fields(model)
+    implicit_closure, _ = implicit_step_closures(model.closure, model.closure_fields)
+
+    # The explicit tendency advected each species with the full transport velocity —
+    # dynamical plus microphysical (terminal) — so the implicit half must split the
+    # same combined velocity, or precipitating species lose the withheld fraction of
+    # their sedimentation flux wherever the split engages (issue #914);
+    # `implicit_advection_velocities` forms that sum and lets the implicit remainder
+    # carry sedimenting condensate out through the bottom.
+    implicit_requests = map(map(Val, names)) do name_val
+        name = unval(name_val)
+        field = prognostic[name]
+        u⁰ = U⁰[name]
+        tracer_index = closure_scalar_index(model, name)
+        scheme = implicit_step_scheme(field_advection_scheme(model.advection, name))
+        w = implicit_advection_velocities(model.dynamics, velocities, name,
+                                          model.microphysics, model.microphysical_fields)
+        if can_fuse_rk3_rhs(rounding, u⁰, implicit_closure, field, tracer_index, scheme, w)
+            return (field, tracer_index, scheme, w, RK3RHS(u⁰, Gⁿ[name], kernel_Δt))
+        else
+            key = rounding_key(rounding, model.clock.iteration, model.clock.stage, name_position(name, keys(prognostic)))
+            launch_rk3_substep!(rounding, arch, grid, field, u⁰, Gⁿ[name], kernel_Δt, key)
+            return (field, tracer_index, scheme, w)
+        end
+    end
+
+    @apply_regionally scalar_implicit_steps!(implicit_requests, model.timestepper.substepper, implicit_solver,
+                                             model.closure, model.closure_fields, model.clock, fields(model),
+                                             kernel_Δt, ρ)
     return nothing
 end
 

@@ -1,9 +1,8 @@
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: prognostic_fields, fields, architecture, TendencyCallsite, CenterField
-using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme,
-                              implicit_vertical_velocityᶜᶜᶠ
-using Oceananigans.Operators: Azᶜᶜᶠ, δzᵃᵃᶜ, V⁻¹ᶜᶜᶜ, ℑzᵃᵃᶠ
+using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme
+using Oceananigans.Operators: δzᵃᵃᶜ, V⁻¹ᶜᶜᶜ
 using Oceananigans.Utils: launch!, KernelParameters
 
 using Breeze.AtmosphereModels:
@@ -27,7 +26,8 @@ using Breeze.AtmosphereModels:
     tracer_specific_to_density!
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!, scalar_state_dry_density
+                                     compute_transport_density_tendency!, scalar_state_dry_density,
+                                     implicit_advective_base_flux
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -378,17 +378,6 @@ advecting_state(model) =
 advecting_state(::Nothing, ::Nothing, model) = (advecting_vertical_velocity(model.dynamics, model.velocities), continuity_density(model.dynamics))
 
 advecting_state(w_cache, ρ_cache, model) = (w_cache, ρ_cache)
-
-# First-order upwind flux of the stage-entry thermodynamic state carried by the implicit
-# half's velocity wⁱ = (1 - s) w, density-weighted like the implicit Center-field
-# coefficients so base + perturbation sum to the full-field operator.
-@inline function implicit_advective_base_flux(i, j, k, grid, scheme, td, W, ρθ, ρᵈ)
-    wⁱ = implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, W)
-    ρᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᵈ)
-    θ⁻ = @inbounds ρθ[i, j, k-1] / ρᵈ[i, j, k-1]
-    θ⁺ = @inbounds ρθ[i, j, k]   / ρᵈ[i, j, k]
-    return Azᶜᶜᶠ(i, j, k, grid) * ρᶠ * (max(wⁱ, 0) * θ⁻ + min(wⁱ, 0) * θ⁺)
-end
 
 @kernel function _implicit_advection_base_tendency!(Gρθ, grid, scheme, td, W, ρθ, ρᵈ)
     i, j, k = @index(Global, NTuple)

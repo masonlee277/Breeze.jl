@@ -31,7 +31,7 @@ using Oceananigans: Field, CenterField, XFaceField, YFaceField, ZFaceField, arch
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.MultiRegion: MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans: fields
-using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme
+using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme, implicit_vertical_velocityᶜᶜᶠ
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
@@ -42,13 +42,13 @@ using Oceananigans.Operators: Operators
 using Oceananigans.Operators:
     ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂zᶜᶜᶠ,
     ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, ℑzᵃᵃᶜ,
-    δxᶠᵃᵃ, δyᵃᶠᵃ, δzᵃᵃᶠ, δxᶜᵃᵃ, δyᵃᶜᵃ,
+    δxᶠᵃᵃ, δyᵃᶠᵃ, δzᵃᵃᶠ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ,
     Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
     Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ,
     Δz⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ,
     Δxᶠᶜᶜ,
     Δyᶜᶠᶜ,
-    Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
+    Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
 using Oceananigans.Utils: launch!, GraphCache, execute_captured!, supports_graphs
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
@@ -541,6 +541,7 @@ function launch_linearization_basic_state!(substepper, model)
             model.dynamics,
             model.dynamics.dry_density,
             model.dynamics.total_density,
+            model.temperature,
             specific_prognostic_moisture(model),
             model.microphysics,
             model.microphysical_fields,
@@ -556,18 +557,38 @@ function launch_linearization_basic_state!(substepper, model)
     return nothing
 end
 
+# In condensate-free cells (L = 0), the already-diagnosed `model.temperature` is the exact root
+# for every temperature solver, with sensitivity `θ ∂T/∂θ = T / (1 - κ)`. Cloudy, zero-θ, or
+# traced cells fall through to `temperature_and_sensitivity`.
+@inline function linearization_temperature_and_sensitivity(𝒰, constants, T)
+    return temperature_and_sensitivity(𝒰, constants)
+end
+
+@inline function linearization_temperature_and_sensitivity(𝒰::LiquidIceDensityState, constants, T)
+    q = 𝒰.moisture_mass_fractions
+    dry = (q.liquid == 0) & (q.ice == 0) & (𝒰.potential_temperature > 0) & (T > 0)
+    if dry isa Bool && dry
+        κ = exner_exponent(𝒰.exner_exponent, q, constants)
+        γ = 1 / (1 - κ)
+        return T, γ * T
+    end
+    return temperature_and_sensitivity(𝒰, constants)
+end
+
 # θᴸ and Cᴸ = ρ Rᵐ (θ ∂T/∂θ) / (ρᵈ θ) per cell, from the same moisture and state the core closes
 # the thermodynamics with (`_compute_temperature_and_pressure!`). In saturated cells of a scheme
 # that adjusts the partition of its moisture, Cᴸ is the slope of the adjusted pressure along the
 # loop's flux instead. The divisors are zero only before `set!`; there they are replaced by one,
 # and θ = 0 has zero sensitivity.
 @kernel function _compute_linearization_basic_state!(θᴸ, Cᴸ, Λᴴ, grid, formulation, dynamics, dry_density,
-                                                     total_density, specific_prognostic_moisture,
+                                                     total_density, temperature_field,
+                                                     specific_prognostic_moisture,
                                                      microphysics, microphysical_fields, constants)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         ρᵈ  = dry_density[i, j, k]
         ρ   = total_density[i, j, k]
+        T₀  = temperature_field[i, j, k]
         qᵛᵉ = specific_prognostic_moisture[i, j, k]
     end
 
@@ -576,7 +597,7 @@ end
     𝒰  = compressible_density_state(i, j, k, formulation, dynamics, ρ̂ᵈ, ρ, q)
     θ  = 𝒰.potential_temperature
     θ̂  = ifelse(θ == 0, one(θ), θ)
-    T, θ∂T∂θ = temperature_and_sensitivity(𝒰, constants)
+    T, θ∂T∂θ = linearization_temperature_and_sensitivity(𝒰, constants, T₀)
     Rᵐ = mixture_gas_constant(q, constants)
     C  = ρ * Rᵐ * θ∂T∂θ / (ρ̂ᵈ * θ̂)
     λᴴ = fixed_composition_sensitivity(formulation, 𝒰, T, constants)
@@ -785,10 +806,11 @@ end
     θ̂ = ifelse(θ == 0, one(θ), θ)
     ρ̂ = ifelse(ρ == 0, one(ρ), ρ)
     Π = Ĥ / (ĉᵖ * θ̂)
+    lnΠ = PotentialTemperatureFormulations.log_exner(κ̂, Π)
 
-    χᵛ = phase_potential_temperature_content(MoistureMassFractions(1 - q.vapor, - q.liquid, - q.ice), κ̂, q, constants, T, θ, ĉᵖ, Π)
-    χˡ = phase_potential_temperature_content(MoistureMassFractions(- q.vapor, 1 - q.liquid, - q.ice), κ̂, q, constants, T, θ, ĉᵖ, Π)
-    χⁱ = phase_potential_temperature_content(MoistureMassFractions(- q.vapor, - q.liquid, 1 - q.ice), κ̂, q, constants, T, θ, ĉᵖ, Π)
+    χᵛ = phase_potential_temperature_content(MoistureMassFractions(1 - q.vapor, - q.liquid, - q.ice), κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ)
+    χˡ = phase_potential_temperature_content(MoistureMassFractions(- q.vapor, 1 - q.liquid, - q.ice), κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ)
+    χⁱ = phase_potential_temperature_content(MoistureMassFractions(- q.vapor, - q.liquid, 1 - q.ice), κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ)
 
     density_ratio = ρᵈ / ρ̂
     gas_pressure_content = θ * (cᵖᵐ * T / Ĥ) * vapor_gas_constant(constants) / Rᵐ
@@ -796,8 +818,9 @@ end
     return density_ratio * (χᵛ - gas_pressure_content), density_ratio * χˡ, density_ratio * χⁱ
 end
 
-@inline phase_potential_temperature_content(Δq, κ̂, q, constants, T, θ, ĉᵖ, Π) =
-    PotentialTemperatureFormulations.potential_temperature_content(Δq, κ̂, q, constants, T, θ, ĉᵖ, Π)
+@inline function phase_potential_temperature_content(Δq, κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ)
+    return PotentialTemperatureFormulations.potential_temperature_content(Δq, κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ)
+end
 
 # The liquid fraction of each condensate mass the scheme carries: the phase its sensitivity is
 # that of. A scheme declares it per mass with `condensate_liquid_fraction`. The names are passed as
@@ -840,6 +863,7 @@ function moisture_content_state(substepper, model)
             equilibrium = saturation_adjusted_equilibrium(microphysics),
             microphysical_fields = model.microphysical_fields, constants = model.thermodynamic_constants,
             ρᵈ = model.dynamics.dry_density, ρ = model.dynamics.total_density,
+            temperature = model.temperature,
             qᵛᵉ = specific_prognostic_moisture(model), Λᴴ = substepper.fixed_composition_sensitivity,
             liquid_fractions = condensate_liquid_fractions(microphysics, condensate_vals))
 end
@@ -873,6 +897,7 @@ moisture_forcing(timestepper, model, name) = timestepper.Gⁿ[name]
     @inbounds begin
         ρᵈ = s.ρᵈ[i, j, k]
         ρ = s.ρ[i, j, k]
+        T₀ = s.temperature[i, j, k]
         qᵛᵉ = s.qᵛᵉ[i, j, k]
         λᴴ = s.Λᴴ[i, j, k]
     end
@@ -880,7 +905,8 @@ moisture_forcing(timestepper, model, name) = timestepper.Gⁿ[name]
     q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
     ρ̂ᵈ = ifelse(ρᵈ == 0, one(ρᵈ), ρᵈ)
     𝒰 = compressible_density_state(i, j, k, s.formulation, s.dynamics, ρ̂ᵈ, ρ, q)
-    T = temperature(𝒰, s.constants)
+    pos = T₀ > 0
+    T = (pos isa Bool && pos) ? T₀ : temperature(𝒰, s.constants)
     λᵛ, λˡ, λⁱ = moisture_pressure_sensitivities(s.formulation, 𝒰, T, ρᵈ, s.constants)
 
     # The moisture density holds the phases a change of it takes: the vapor, unless the scheme
@@ -911,6 +937,30 @@ end
                (Σλr + λᴴᴱ) * Δρᵈ
     end
     return W⁰
+end
+
+# Moisture forcing rate Gᵂ and scaling ς when stage-start state matches stage-entry state (W⁰ = 0).
+@inline function moisture_tendency_no_rewind(i, j, k, grid, s, d)
+    sensitivities = stage_entry_sensitivities(i, j, k, grid, s, d.ρqᶜ)
+    λᵐ, λˡ, λⁱ, Σλr, λᴴᴱ, ς = sensitivities
+    @inbounds begin
+        Gᵂ = - λᵐ * d.Gρqᵐ[i, j, k] - condensate_sensitivity_sum(i, j, k, λˡ, λⁱ, s.liquid_fractions, d.Gρqᶜ) +
+               Σλr * d.Gᵗρᵈ[i, j, k] + λᴴᴱ * d.Gˢρᵈ[i, j, k]
+    end
+    return Gᵂ, ς
+end
+
+function moisture_tendency_densities_no_rewind(substepper, model)
+    microphysics = model.microphysics
+    Gⁿ = model.timestepper.Gⁿ
+    moisture_name = moisture_prognostic_name(microphysics)
+    condensate_names = condensate_field_names(microphysics)
+    condensate_vals = map(Val, condensate_names)
+    timestepper = model.timestepper
+    return (; Gᵗρᵈ = substepper.transport_density_tendency, Gˢρᵈ = Gⁿ.ρᵈ,
+              Gρqᵐ = moisture_forcing(timestepper, model, moisture_name),
+              ρqᶜ = values(model.microphysical_fields[condensate_names]),
+              Gρqᶜ = map(name -> moisture_forcing(timestepper, model, unval(name)), condensate_vals))
 end
 
 # The content W⁰ of the start state relative to the stage-entry state, its slow rate Gᵂ, and the
@@ -1495,54 +1545,122 @@ end
 # then uses per-stage Uᴸ as base, collapsing back to ``U_outer + Δevolved`` —
 # preserving the invariant. Auxiliary fields (predictors, divergence/damping
 # workspace) reset to zero; they carry no stage-to-stage history.
-function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing)
-    @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual)
+# Height-coordinate substep kernels use topology-aware horizontal operators and never read
+# perturbation halos on serial CPU/GPU; terrain grids still require full halo fills.
+function fill_initial_perturbation_halos!(dynamics, substepper, model)
+    fill_substep_halos!((substepper.density_perturbation,
+                         substepper.density_potential_temperature_perturbation,
+                         substepper.previous_density_potential_temperature_perturbation), model)
+    fill_substep_halos!((substepper.momentum_perturbation.u,
+                         substepper.momentum_perturbation.v), model)
+    return nothing
+end
 
-    # The only fill of the ρ′ halos in the stage: no substep kernel reads ρ′ off its own column. Filled
-    # here, with (ρθ)′ and its stash in one launch per side, so any halo reads stay finite.
-    fill_halo_regions!((substepper.density_perturbation,
-                        substepper.density_potential_temperature_perturbation,
-                        substepper.previous_density_potential_temperature_perturbation))
-    fill_horizontal_velocity_halos!(substepper.momentum_perturbation)
+function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing;
+                                         no_rewind = Val(false), implicit_advection_base = nothing)
+    @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
+                                                  no_rewind, implicit_advection_base)
+    fill_initial_perturbation_halos!(model.dynamics, substepper, model)
+    return nothing
+end
+
+# First-order upwind flux of the stage-entry thermodynamic state carried by the implicit
+# half's velocity wⁱ = (1 - s) w, density-weighted so base + perturbation sum to the full operator.
+@inline function implicit_advective_base_flux(i, j, k, grid, scheme, td, W, ρθ, ρᵈ)
+    wⁱ = implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, W)
+    ρᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᵈ)
+    θ⁻ = @inbounds ρθ[i, j, k - 1] / ρᵈ[i, j, k - 1]
+    θ⁺ = @inbounds ρθ[i, j, k]     / ρᵈ[i, j, k]
+    return Azᶜᶜᶠ(i, j, k, grid) * ρᶠ * (max(wⁱ, 0) * θ⁻ + min(wⁱ, 0) * θ⁺)
+end
+
+@inline apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ, ρᵈ, ::Nothing) = @inbounds Gρᵡ[i, j, k]
+
+@inline function apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ, ρᵈ, base::Tuple)
+    scheme, td, W = base
+    G = @inbounds Gρᵡ[i, j, k] - V⁻¹ᶜᶜᶜ(i, j, k, grid) *
+        δzᵃᵃᶜ(i, j, k, grid, implicit_advective_base_flux, scheme, td, W, ρθ, ρᵈ)
+    @inbounds Gρᵡ[i, j, k] = G
+    return G
+end
+
+function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
+                                     no_rewind = Val(false), implicit_advection_base = nothing)
+    if no_rewind isa Val{true} && isnothing(residual)
+        state = moisture_content_state(substepper, model)
+        densities = moisture_tendency_densities_no_rewind(substepper, model)
+        launch_initialize_stage_perturbations_no_rewind!(substepper, model, state, densities,
+                                                         forcing_interval, implicit_advection_base)
+    else
+        # Prognostic perturbations: rewind init (`launch_initialize_stage_perturbations!`).
+        # The loop integrates the pressure, so the thermodynamic perturbation (and the copy the divergence
+        # damping differences) also gains the moisture content of the start state, and the slow forcing the
+        # rate of that content (Section 3b). Both are added in the same launch as the rewind, which also
+        # evaluates what the end of the stage takes off again, after the slow tendencies have ramped over
+        # `forcing_interval` (`remove_moisture_content!`).
+        state, densities = moisture_content_arguments(substepper, model, Uᴸ_outer)
+        launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
+                                               forcing_interval, residual, implicit_advection_base)
+        # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
+        initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual)
+    end
 
     return nothing
 end
 
-function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual)
+function launch_initialize_stage_perturbations_no_rewind!(substepper, model, state, densities,
+                                                          forcing_interval, implicit_advection_base)
     grid = model.grid
-    arch = architecture(grid)
-
-    # Zero the auxiliary workspaces (predictor/damping scratch) and the
-    # time-averaged-velocity accumulator slots in one launch. The velocity slots
-    # then accumulate raw `momentum_perturbation` each substep and are normalized
-    # by `finalize_time_averaged_velocity!` at stage end. The launch covers the east,
-    # north and top faces of a bounded grid, whose sums the stage end reads too.
-    launch!(arch, grid, face_extent(grid), _zero_stage_workspaces!,
-            substepper.density_predictor,
-            substepper.density_potential_temperature_predictor,
-            substepper.time_averaged_velocities.u,
-            substepper.time_averaged_velocities.v,
+    _, _, TZ = topology(grid)
+    _, top = closed_sides(TZ)
+    ρᵡ = thermodynamic_density(model.formulation)
+    ρᵡ_name = thermodynamic_density_name(model.formulation)
+    launch!(architecture(grid), grid, :xyz, _initialize_stage_perturbations_no_rewind!,
+            substepper.density_perturbation,
+            substepper.density_potential_temperature_perturbation,
+            substepper.previous_density_potential_temperature_perturbation,
+            substepper.momentum_perturbation.u,
+            substepper.momentum_perturbation.v,
+            substepper.momentum_perturbation.w,
             substepper.time_averaged_velocities.w,
-            grid)
-
-    # Prognostic perturbations: rewind init (`launch_initialize_stage_perturbations!`).
-    # The loop integrates the pressure, so the thermodynamic perturbation (and the copy the divergence
-    # damping differences) also gains the moisture content of the start state, and the slow forcing the
-    # rate of that content (Section 3b). Both are added in the same launch as the rewind, which also
-    # evaluates what the end of the stage takes off again, after the slow tendencies have ramped over
-    # `forcing_interval` (`remove_moisture_content!`).
-    state, densities = moisture_content_arguments(substepper, model, Uᴸ_outer)
-    launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities, forcing_interval, residual)
-    # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
-    initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual)
-
+            substepper.scaled_thermodynamic_tendency,
+            substepper.stage_end_moisture_content,
+            model.timestepper.Gⁿ[ρᵡ_name],
+            model.dynamics.dry_density, ρᵡ,
+            grid, state, densities, forcing_interval, implicit_advection_base, size(grid, 3), top)
     return nothing
+end
+
+@kernel function _initialize_stage_perturbations_no_rewind!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, ρw′, w̄,
+                                                            Gˢρᵡ, content, Gρᵡ, ρᴸ, ρθᴸ,
+                                                            grid, state, densities, forcing_interval,
+                                                            implicit_advection_base, Nz, zero_top)
+    i, j, k = @index(Global, NTuple)
+    Gᵂ, ς = moisture_tendency_no_rewind(i, j, k, grid, state, densities)
+    G = apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθᴸ, ρᴸ, implicit_advection_base)
+    @inbounds begin
+        ρ′[i, j, k]    = 0
+        ρθ′[i, j, k]   = 0
+        ρθ′ˢ⁻[i, j, k] = 0
+        ρu′[i, j, k]   = 0
+        ρv′[i, j, k]   = 0
+        ρw′[i, j, k]   = 0
+        zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
+
+        Gˢ = ς * (G + Gᵂ)
+        Gˢρᵡ[i, j, k] = Gˢ
+
+        Gᵡ = Gˢ / ς - Gᵂ
+        ρᵡˢ = forcing_interval * Gᵡ
+        content[i, j, k] = (ς - 1) * ρᵡˢ + ς * (forcing_interval * Gᵂ)
+    end
 end
 
 # A function barrier: the slow tendencies in `densities` are of a different type at each stage of a
 # multirate step (`moisture_forcing`), so their type is not known in the caller. Behind the barrier
 # it is, and the launch is compiled for it rather than dispatched argument by argument.
-function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities, forcing_interval, residual)
+function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
+                                                forcing_interval, residual, implicit_advection_base = nothing)
     grid = model.grid
     # The per-stage Uᴸ for ρ and ρθ is held in `model.dynamics.dry_density` and the formulation's ρθ
     # field — untouched by the substep loop, so they equal the per-stage linearization base.
@@ -1562,7 +1680,7 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
             model.timestepper.Gⁿ[ρᵡ_name],
             Uᴸ_outer.ρᵈ, Uᴸ_outer[ρᵡ_name], Uᴸ_outer.ρu, Uᴸ_outer.ρv,
             model.dynamics.dry_density, ρᵡ, model.momentum.ρu, model.momentum.ρv,
-            grid, state, densities, forcing_interval, residual_fields(residual))
+            grid, state, densities, forcing_interval, residual_fields(residual), implicit_advection_base)
     return nothing
 end
 
@@ -1574,22 +1692,6 @@ face_extent(grid) = size(grid, (Face(), Face(), Face()))
 @inline function interior_nodes(i, j, k, grid)
     Nx, Ny, Nz = size(grid)
     return (i <= Nx) & (j <= Ny) & (k <= Nz), (j <= Ny) & (k <= Nz), (i <= Nx) & (k <= Nz), (i <= Nx) & (j <= Ny)
-end
-
-# Zero the five stage-start workspace/accumulator fields in one launch over `face_extent(grid)`:
-# the two cell-centered workspaces and the x, y and z face accumulators, each over its own nodes.
-@kernel function _zero_stage_workspaces!(b, c, d, e, f, grid)
-    i, j, k = @index(Global, NTuple)
-    center, x_face, y_face, z_face = interior_nodes(i, j, k, grid)
-    @inbounds begin
-        if center
-            b[i, j, k] = 0
-            c[i, j, k] = 0
-        end
-        x_face && (d[i, j, k] = 0)
-        y_face && (e[i, j, k] = 0)
-        z_face && (f[i, j, k] = 0)
-    end
 end
 
 # Rewind-initialize the four non-vertical perturbations (ρ′, ρθ′, ρu′, ρv′) in one launch, and add the
@@ -1608,9 +1710,11 @@ end
 @kernel function _initialize_stage_perturbations!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, Gˢρᵡ, content, Gρᵡ,
                                                   ρ_outer, ρθ_outer, ρu_outer, ρv_outer,
                                                   ρ_stage, ρθ_stage, ρu_stage, ρv_stage,
-                                                  grid, state, densities, forcing_interval, residual)
+                                                  grid, state, densities, forcing_interval, residual,
+                                                  implicit_advection_base)
     i, j, k = @index(Global, NTuple)
     W⁰, Gᵂ, ς = moisture_content_and_tendency(i, j, k, grid, state, densities)
+    G = apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ_stage, ρ_stage, implicit_advection_base)
     @inbounds begin
         δρᵡ = with_residual(ρθ_outer[i, j, k] - ρθ_stage[i, j, k], residual.ρᵡ, i, j, k)
         ρ′[i, j, k]  = with_residual(ρ_outer[i, j, k] - ρ_stage[i, j, k], residual.ρ, i, j, k)
@@ -1619,7 +1723,7 @@ end
         ρu′[i, j, k] = with_residual(ρu_outer[i, j, k] - ρu_stage[i, j, k], residual.ρu, i, j, k)
         ρv′[i, j, k] = with_residual(ρv_outer[i, j, k] - ρv_stage[i, j, k], residual.ρv, i, j, k)
 
-        Gˢ = ς * (Gρᵡ[i, j, k] + Gᵂ)
+        Gˢ = ς * (G + Gᵂ)
         Gˢρᵡ[i, j, k] = Gˢ
 
         # The thermodynamic tendency as the scaled sum holds it, and the slow path of the
@@ -1630,17 +1734,23 @@ end
     end
 end
 
-@kernel function _initialize_perturbation_with_rewind!(perturbation, Uᴸ_outer, Uᴸ_stage, residual)
+@kernel function _initialize_perturbation_with_rewind!(perturbation, w̄, Uᴸ_outer, Uᴸ_stage,
+                                                     residual, Nz, zero_top)
     i, j, k = @index(Global, NTuple)
-    @inbounds perturbation[i, j, k] = with_residual(Uᴸ_outer[i, j, k] - Uᴸ_stage[i, j, k], residual, i, j, k)
+    @inbounds begin
+        perturbation[i, j, k] = with_residual(Uᴸ_outer[i, j, k] - Uᴸ_stage[i, j, k], residual, i, j, k)
+        zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
+    end
 end
 
 function initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual = nothing)
     grid = model.grid
     arch = architecture(grid)
+    _, _, TZ = topology(grid)
+    _, top = closed_sides(TZ)
     launch!(arch, grid, :xyz, _initialize_perturbation_with_rewind!,
-            substepper.momentum_perturbation.w,
-            Uᴸ_outer.ρw, model.momentum.ρw, vertical_residual(residual))
+            substepper.momentum_perturbation.w, substepper.time_averaged_velocities.w,
+            Uᴸ_outer.ρw, model.momentum.ρw, vertical_residual(residual), size(grid, 3), top)
     return nothing
 end
 
@@ -2153,8 +2263,8 @@ close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ
     return ρ★, ρθ★
 end
 
-@kernel function _build_predictors!(ρ′★, ρθ′★, ρθ′ˢ⁻, ρ′, ρθ′, ρw′, ρu′, ρv′,
-                                    grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+@kernel function _build_predictors!(ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                    grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
 
     i, j, k = @index(Global, NTuple)
 
@@ -2164,12 +2274,14 @@ end
                                      grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
         ρ′★[i, j, k] = ρ★
         ρθ′★[i, j, k] = ρθ★
+        accumulate_substep!(ū, i, j, k, ρu′[i, j, k], first_substep)
+        accumulate_substep!(v̄, i, j, k, ρv′[i, j, k], first_substep)
     end
 end
 
 # Predictor build with inline `- θᴸ ρ′★` removal for adaptive-implicit vertical advection
-@kernel function _build_predictors_without_mass_part!(ρ′★, ρθ′★, ρθ′ˢ⁻, ρ′, ρθ′, ρw′, ρu′, ρv′,
-                                                      grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+@kernel function _build_predictors_without_mass_part!(ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                                      grid, dynamics, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
 
     i, j, k = @index(Global, NTuple)
 
@@ -2181,6 +2293,8 @@ end
         ρθ★₀ = convert(eltype(ρθ′★), ρθ★)
         ρ′★[i, j, k] = ρ★₀
         ρθ′★[i, j, k] = ρθ★₀ - θᴸ[i, j, k] * ρ★₀
+        accumulate_substep!(ū, i, j, k, ρu′[i, j, k], first_substep)
+        accumulate_substep!(v̄, i, j, k, ρv′[i, j, k], first_substep)
     end
 end
 
@@ -2289,21 +2403,134 @@ end
 @inline θFᶻ(i, j, k, grid, θᴸ, dynamics, ρu′, ρv′, ρw′) = ℑbzᵃᵃᶠ(i, j, k, grid, θᴸ) * Fʷ(i, j, k, grid, dynamics, ρu′, ρv′, ρw′)
 @inline ℑb_wθ(i, j, k, grid, w, θ) = @inbounds w[i, j, k] * ℑbzᵃᵃᶠ(i, j, k, grid, θ)
 
-# Post-solve recovery: substitute the tridiag-solved `(ρw)′ᵐ⁺` back
-# into the `ρ′★`, `ρθ′★` predictors to get `ρ′ᵐ⁺`, `ρθ′ᵐ⁺`
-#
-# NOTE: this runs *before* the divergence damping, so `avg` accumulates the pre-damping (ρu)′,(ρv)′.
-# Identical for dry runs (the transport velocity is unused without scalars); for moist
-# runs it omits the per-substep damping increment from the transport average.
-@kernel function _post_solve_recovery!(ρ′, ρθ′, ρw′, ρu′, ρv′, ρ′★, ρθ′★, avg, grid, dynamics, δτᵐ⁺, θᴸ)
+@inline function ℑbzᵃᵃᶠ_from_neighbors(i, j, k, grid, f⁺, f⁻)
+    p⁺ = peripheral_node(i, j, k,     grid, Center(), Center(), Center())
+    p⁻ = peripheral_node(i, j, k - 1, grid, Center(), Center(), Center())
+    f⁺ = ifelse(p⁺, f⁻, f⁺)
+    f⁻ = ifelse(p⁻, f⁺, f⁻)
+    return (f⁺ + f⁻) / 2
+end
+
+# Fused Step C + Step D for height-coordinate grids (where the forward sweep is strictly
+# column-local): solves the factorized Thomas system for `(ρw)′`, then fuses recovery of
+# `ρ′, ρθ′` and `w̄` accumulation directly into the backward substitution sweep.
+@kernel function _solve_vertical_momentum_and_recover!(ρ′, ρθ′, ρw′, w̄,
+                                                       ρ′★, ρθ′★, a, β, t,
+                                                       grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
+                                                       θᴸ, Cᴸ, g, dˢ⁻,
+                                                       fw, Gˢρw, sponge, first_substep)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    FT = eltype(grid)
+    Φ = eltype(ρw′)
+
+    @inbounds begin
+        ρw⁻ = ρw′[i, j, 1]
+        ϕ⁻ = zero(Φ)
+        ρw′[i, j, 1] = ϕ⁻
+
+        if Nz >= 2
+            ρw⁰ = ρw′[i, j, 2]
+            C⁻ = Cᴸ[i, j, 1]
+            p′★⁻ = C⁻ * ρθ′★[i, j, 1]
+            p′⁻ = C⁻ * ρθ′[i, j, 1]
+            ρ′★⁻ = ρ′★[i, j, 1]
+            ρ′⁻ = ρ′[i, j, 1]
+
+            for k = 2:Nz
+                ρw⁺ = (dˢ⁻ != 0 || k < Nz) ? ρw′[i, j, k + 1] : zero(Φ)
+
+                Gρwᵖ, Gρwᵇ, p′★⁻, p′⁻, ρ′★⁻, ρ′⁻ =
+                    vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
+                                                       ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
+                                                       p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, FT)
+
+                Gρwᵈ = vertical_damping_rhs(i, j, k, grid, dˢ⁻, ρw⁻, ρw⁰, ρw⁺)
+                Gρwˢ = sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw⁰)
+
+                rhs = ρw⁰ + Δτ * fw * Gˢρw[i, j, k] - Gρwᵖ - Gρwᵇ - Gρwᵈ - Gρwˢ
+
+                aᵏ⁻¹ = a[i, j, k - 1]
+                βᵏ = β[i, j, k]
+                definitely_diagonally_dominant = abs(βᵏ) > 10 * eps(Φ)
+                ϕ★ = (rhs - masked_multiply(aᵏ⁻¹, ϕ⁻)) / βᵏ
+                ϕ⁻ = convert(Φ, ifelse(definitely_diagonally_dominant, ϕ★, rhs))
+                ρw′[i, j, k] = ϕ⁻
+
+                ρw⁻ = ρw⁰
+                ρw⁰ = ρw⁺
+            end
+        end
+
+        ϕ⁺ = ρw′[i, j, Nz + 1]
+        θₖ = θᴸ[i, j, Nz]
+        θF⁺ = ℑbzᵃᵃᶠ_from_neighbors(i, j, Nz + 1, grid, θᴸ[i, j, Nz + 1], θₖ) * ϕ⁺
+
+        if Nz == 1
+            accumulate_substep!(w̄, i, j, 1, ϕ⁻, first_substep)
+            θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, 1, grid, θₖ, θᴸ[i, j, 0]) * ϕ⁻
+            Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, 1, grid)
+            ρ′[i, j, 1]  = ρ′★[i, j, 1]  - δτᵐ⁺ * ((ϕ⁺  - ϕ⁻)  * Δz⁻¹)
+            ρθ′[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
+        else
+            accumulate_substep!(w̄, i, j, Nz, ϕ⁻, first_substep)
+            θ⁻ = θᴸ[i, j, Nz - 1]
+            θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, Nz, grid, θₖ, θ⁻) * ϕ⁻
+            Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, Nz, grid)
+            ρ′[i, j, Nz]  = ρ′★[i, j, Nz]  - δτᵐ⁺ * ((ϕ⁺  - ϕ⁻)  * Δz⁻¹)
+            ρθ′[i, j, Nz] = ρθ′★[i, j, Nz] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
+
+            ϕ⁺  = ϕ⁻
+            θF⁺ = θFₖ
+            θₖ  = θ⁻
+
+            for k = Nz-1:-1:2
+                ϕₖ = convert(Φ, ρw′[i, j, k] - masked_multiply(t[i, j, k + 1], ϕ⁺))
+                ρw′[i, j, k] = ϕₖ
+                accumulate_substep!(w̄, i, j, k, ϕₖ, first_substep)
+
+                θ⁻  = θᴸ[i, j, k - 1]
+                θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, k, grid, θₖ, θ⁻) * ϕₖ
+                Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
+                ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ((ϕ⁺  - ϕₖ)  * Δz⁻¹)
+                ρθ′[i, j, k] = ρθ′★[i, j, k] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
+
+                ϕ⁺  = ϕₖ
+                θF⁺ = θFₖ
+                θₖ  = θ⁻
+            end
+
+            ϕ¹ = zero(Φ)
+            accumulate_substep!(w̄, i, j, 1, ϕ¹, first_substep)
+            θF¹ = ℑbzᵃᵃᶠ_from_neighbors(i, j, 1, grid, θₖ, θᴸ[i, j, 0]) * ϕ¹
+            Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, 1, grid)
+            ρ′[i, j, 1]  = ρ′★[i, j, 1]  - δτᵐ⁺ * ((ϕ⁺  - ϕ¹)  * Δz⁻¹)
+            ρθ′[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θF¹) * Δz⁻¹)
+        end
+    end
+end
+
+@inline accumulate_substep!(::Nothing, i, j, k, value, first_substep) = nothing
+
+@inline function accumulate_substep!(dest, i, j, k, value, first_substep)
+    @inbounds if first_substep isa Bool
+        dest[i, j, k] = first_substep ? value : dest[i, j, k] + value
+    else
+        dest[i, j, k] = ifelse(first_substep, value, dest[i, j, k] + value)
+    end
+    return nothing
+end
+
+# Post-solve recovery (used on terrain grids where Step C reads neighboring columns of `ρθ′`,
+# requiring a kernel barrier before overwriting `ρ′` and `ρθ′`; horizontal time-averaged
+# velocities are already accumulated during the predictor pass).
+@kernel function _post_solve_recovery!(ρ′, ρθ′, ρw′, ρu′, ρv′, ρ′★, ρθ′★, w̄, grid, dynamics, δτᵐ⁺, θᴸ, first_substep)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
         ρθ′ᵐ⁺ = ρθ′★[i, j, k] - δτᵐ⁺ * ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu′, ρv′, ρw′)
         ρθ′[i, j, k] = ρθ′ᵐ⁺
-        avg.u[i, j, k] += ρu′[i, j, k]
-        avg.v[i, j, k] += ρv′[i, j, k]
-        avg.w[i, j, k] += ρw′[i, j, k]
+        accumulate_substep!(w̄, i, j, k, ρw′[i, j, k], first_substep)
     end
 end
 
@@ -2703,31 +2930,37 @@ end
                                                    ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
                                                    grid, dynamics, inv_Nτ, ωˢ⁻)
     i, j, k = @index(Global, NTuple)
+    Nx, Ny, Nz = size(grid)
     _, x_face, y_face, z_face = interior_nodes(i, j, k, grid)
-    z_face &= k <= size(grid, 3)
 
     @inbounds begin
         if x_face
-            ρu_total = ρu_stage[i, j, k] + u_avg[i, j, k] * inv_Nτ
+            Σρu′ = ifelse(i <= Nx, u_avg[i, j, k], zero(eltype(u_avg)))
+            ρu_total = ρu_stage[i, j, k] + Σρu′ * inv_Nτ
             ρᶠᶜᶜ = ℑxᶠᵃᵃ(i, j, k, grid, ρᴸ)
             ρ̂ᶠᶜᶜ = ifelse(ρᶠᶜᶜ == 0, one(ρᶠᶜᶜ), ρᶠᶜᶜ)
             u_avg[i, j, k] = ρu_total / ρ̂ᶠᶜᶜ
         end
 
         if y_face
-            ρv_total = ρv_stage[i, j, k] + v_avg[i, j, k] * inv_Nτ
+            Σρv′ = ifelse(j <= Ny, v_avg[i, j, k], zero(eltype(v_avg)))
+            ρv_total = ρv_stage[i, j, k] + Σρv′ * inv_Nτ
             ρᶜᶠᶜ = ℑyᵃᶠᵃ(i, j, k, grid, ρᴸ)
             ρ̂ᶜᶠᶜ = ifelse(ρᶜᶠᶜ == 0, one(ρᶜᶠᶜ), ρᶜᶠᶜ)
             v_avg[i, j, k] = ρv_total / ρ̂ᶜᶠᶜ
         end
 
         if z_face
-            ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
-            ρw′⁰ = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer) - ρwᴸ
-            ρw_total = ρwᴸ + (w_avg[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
-            ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
-            ρ̂ᶜᶜᶠ = ifelse(ρᶜᶜᶠ == 0, one(ρᶜᶜᶠ), ρᶜᶜᶠ)
-            w_avg[i, j, k] = ρw_total / ρ̂ᶜᶜᶠ * (k > 1)
+            if k <= Nz
+                ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
+                ρw′⁰ = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer) - ρwᴸ
+                ρw_total = ρwᴸ + (w_avg[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
+                ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
+                ρ̂ᶜᶜᶠ = ifelse(ρᶜᶜᶠ == 0, one(ρᶜᶜᶠ), ρᶜᶜᶠ)
+                w_avg[i, j, k] = ρw_total / ρ̂ᶜᶜᶠ * (k > 1)
+            else
+                w_avg[i, j, k] = 0
+            end
         end
     end
 end
@@ -3250,13 +3483,14 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # (old (ρθ)′ is stashed into ρθ′ˢ⁻ inside `_build_predictors!`; its halos are filled with
     # those of the new (ρθ)′ after Step D, before the damping that reads them.)
 
-    # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
-    # vertical advection applied to ρθ′★.
-    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection)
+    # Step B: the predictors ρ′★, ρθ′★ (and pre-damping `avg.{u,v}` accumulation), with the
+    # implicit half of the thermodynamic perturbation's vertical advection applied to ρθ′★.
+    first_substep = (n == 1)
+    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection, first_substep)
     fill_predictor_halos!(model.dynamics, substepper.density_potential_temperature_predictor, model)
 
-    # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
-    @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)
+    # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′ (and `avg.w`).
+    @apply_regionally launch_acoustic_column_solve!(substepper, model, stage, first_substep)
 
     # Per-substep open-boundary enforcement (issue #738): relax the outermost
     # open-boundary cell of ρ′, (ρθ)′ toward the prescribed wall value, before
@@ -3272,7 +3506,6 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # fills their halos and enforces impenetrability, and the last substep's are finished by
     # `finish_horizontal_momentum_perturbations!`.
     apply_divergence_damping!(separate_divergence_damping(substepper.damping), substepper, grid, stage.Δτ, constants)
-    # (time-averaged velocity accumulation is fused into `_post_solve_recovery!`)
     return nothing
 end
 
@@ -3287,7 +3520,7 @@ regional_substep_view(model) =
 # Step B on one region: the column predictors, then the implicit half of the IMEX vertical-advection
 # split for the thermodynamic perturbation, applied to the predictor before Step C so the pressure
 # solve and recovery substitution see a transport-consistent ρθ′★ (issue #897).
-function launch_acoustic_predictors!(substepper, model, stage, advection)
+function launch_acoustic_predictors!(substepper, model, stage, advection, first_substep = false)
     grid = model.grid
     arch = architecture(grid)
     Gⁿ = model.timestepper.Gⁿ
@@ -3298,22 +3531,30 @@ function launch_acoustic_predictors!(substepper, model, stage, advection)
             substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
             substepper.previous_density_potential_temperature_perturbation,
+            substepper.time_averaged_velocities.u,
+            substepper.time_averaged_velocities.v,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
             substepper.momentum_perturbation.w,
             substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
             grid, model.dynamics, Δτ, δτˢ⁻,
             Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
-            substepper.linearization_potential_temperature)
+            substepper.linearization_potential_temperature,
+            first_substep)
 
     implicit_advection_substep!(model, substepper, advection, Δτ)
 
     return nothing
 end
 
-# Steps C and D on one region: the fused (ρw)′ tridiagonal RHS + solve, and the post-solve recovery,
-# which are local to each column. The caller fills the halos.
-function launch_acoustic_column_solve!(substepper, model, stage)
+# Steps C and D on one region: on height-coordinate grids the forward sweep is strictly
+# column-local, so Step C and Step D fuse into one `:xy` column sweep; terrain grids read
+# neighboring columns of `ρθ′` in Step C and dispatch to separate kernels.
+function launch_acoustic_column_solve!(substepper, model, stage, first_substep = false)
+    return launch_acoustic_column_solve!(model.dynamics, substepper, model, stage, first_substep)
+end
+
+function launch_acoustic_column_solve!(dynamics, substepper, model, stage, first_substep)
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -3321,44 +3562,31 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     ω = FT(substepper.forward_weight)
     (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
 
-    # Implicit-vertical-damping prefactors. When the damping strategy
-    # is `ThermalDivergenceDamping(damp_vertical=true)`, the
-    # vertical part of the divergence damping is folded into the
-    # tridiag with `dᵐ⁺ = ω·α·Δz²` on the LHS and
-    # `dˢ⁻ = (1−ω)·α·Δz²` on the predictor RHS. Both reduce to
-    # zero for `NoDivergenceDamping` or when the user opts out via
-    # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
-    # Step C: fused vertical RHS evaluation and implicit tridiag solve for `(ρw)′`.
     solver = substepper.vertical_solver
-    launch!(arch, grid, :xy, _solve_vertical_momentum!,
-            substepper.momentum_perturbation.w,
-            substepper.density_predictor,
-            substepper.density_potential_temperature_predictor,
+    launch!(arch, grid, :xy, _solve_vertical_momentum_and_recover!,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
+            substepper.momentum_perturbation.w,
+            substepper.time_averaged_velocities.w,
+            substepper.density_predictor,
+            substepper.density_potential_temperature_predictor,
             solver.factors.a, solver.factors.β, solver.t,
-            grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
+            grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
+            substepper.linearization_potential_temperature,
             substepper.linearization_pressure_coefficient,
             g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
             substepper.slow_vertical_momentum_tendency,
-            substepper.sponge)
-
-    # Step D: post-solve recovery of ρ′, (ρθ)′ using new (ρw)′
-    launch!(arch, grid, :xyz, _post_solve_recovery!,
-            substepper.density_perturbation,
-            substepper.density_potential_temperature_perturbation,
-            substepper.momentum_perturbation.w,
-            substepper.momentum_perturbation.u,
-            substepper.momentum_perturbation.v,
-            substepper.density_predictor,
-            substepper.density_potential_temperature_predictor,
-            substepper.time_averaged_velocities,
-            grid, model.dynamics, δτᵐ⁺,
-            substepper.linearization_potential_temperature)
+            substepper.sponge,
+            first_substep)
 
     return nothing
+end
+
+function fill_vertical_halos!(field, args...)
+    return apply_regionally!(fill_bottom_and_top_halo!, field.data, field.boundary_conditions, field.indices,
+                             instantiated_location(field), field.grid, args...)
 end
 
 """
@@ -3370,7 +3598,10 @@ stage depend on `substepper.substep_distribution`. `advection` is the advection 
 thermodynamic density. The recovery of the full state from the stage-entry state and
 the accumulated perturbations is rounded with the round-off treatment `rounding`.
 """
-function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stage, Uᴸ, advection, rounding)
+function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stage, Uᴸ, advection, rounding;
+                                    refresh_velocities_and_halos = true,
+                                    no_rewind = Val(false),
+                                    implicit_advection_base = nothing)
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -3403,7 +3634,9 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # effectively starts from U(t) = Uᴸ (the outer-step-start state). The slow thermodynamic
     # tendency ramps over `forcing_interval` in the stage.
     forcing_interval = Nτ * Δτ * substepper.thermodynamic_tendency_factor
-    initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval, start_state_residual(model.timestepper, model))
+    initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval,
+                                    start_state_residual(model.timestepper, model);
+                                    no_rewind, implicit_advection_base)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval)
@@ -3445,11 +3678,15 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                               grid, model.dynamics, rounding, key, residual_fields(residual))
     fill_residual_halos!(residual, model)
 
-    # Thread clock + model fields so time-dependent Open BCs on the recovered
-    # prognostic state dispatch correctly in `getbc` (see #717).
-    fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
-    fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
-    AtmosphereModels.compute_velocities!(model; fill_momentum = false, fill_density = false) # filled just above
+    if refresh_velocities_and_halos
+        # Thread clock + model fields so time-dependent Open BCs on the recovered
+        # prognostic state dispatch correctly in `getbc` (see #717).
+        fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
+        fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+        AtmosphereModels.compute_velocities!(model; fill_momentum = false, fill_density = false) # filled just above
+    elseif !isnothing(model.timestepper.implicit_solver)
+        fill_vertical_halos!(model.dynamics.dry_density, boundary_condition_args(model)...)
+    end
 
     return nothing
 end

@@ -449,6 +449,7 @@ end
 end
 
 @inline AtmosphereModels.auxiliary_dynamics_halo_fields(dynamics::CompressibleDynamics) = (dynamics.pressure,)
+@inline AtmosphereModels.needs_total_density_diagnosis(::CompressibleDynamics) = true
 
 @kernel function _compute_temperature_and_pressure!(temperature_field, pressure_field,
                                                     dry_density, total_density, formulation, dynamics,

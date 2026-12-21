@@ -153,10 +153,11 @@ for arch in arches
                     substepper.density_predictor,
                     substepper.density_potential_temperature_predictor,
                     substepper.previous_density_potential_temperature_perturbation,
+                    nothing, nothing,
                     substepper.density_perturbation,
                     substepper.density_potential_temperature_perturbation,
                     ρw′, ρu′, ρv′, grid, model.dynamics, Δτ, zero(FT),
-                    Gⁿ.ρᵈ, Gⁿ.ρθ, one(FT), substepper.linearization_potential_temperature)
+                    Gⁿ.ρᵈ, Gⁿ.ρθ, one(FT), substepper.linearization_potential_temperature, false)
 
             # Compare every predictor cell with the finite-volume divergence of the actual face fluxes.
             divergence = (diff(ρu_values; dims=1) + diff(ρv_values; dims=2)) / FT(1kilometers)
@@ -578,7 +579,15 @@ for arch in arches
 
             foreach(u -> fill!(u, -91), ū)
             initialize_stage_perturbations!(substepper, model, U, 0)
-            @test all(u -> all(iszero, Array(interior(u))), ū)
+            # Substep 1 overwrites interior faces; top w face is zeroed at stage start, and
+            # bounded east/north faces are overwritten directly by `finalize_time_averaged_velocity!`.
+            stage = (; Δτ = zero(FT), δτᵐ⁺ = zero(FT), δτˢ⁻ = zero(FT),
+                       Gˢρᵡ = substepper.scaled_thermodynamic_tendency, U⁰ = U, forcing_interval = zero(FT))
+            factor_vertical_solver!(substepper, model.grid, model.dynamics, model.thermodynamic_constants, zero(FT))
+            acoustic_substep_loop!(1, model, substepper, stage, nothing)
+            @test all(iszero, Array(interior(ū.u))[1:end-1, :, :])
+            @test all(iszero, Array(interior(ū.v))[:, 1:end-1, :])
+            @test all(iszero, Array(interior(ū.w)))
 
             finalize_time_averaged_velocity!(substepper, model, 1, U)
             ρᵈ = Array(interior(model.dynamics.dry_density))

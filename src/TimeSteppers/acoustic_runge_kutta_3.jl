@@ -206,6 +206,17 @@ refresh_stage_linearization!(::AcousticRungeKutta3, substepper, model) = prepare
 # The round-off treatment of the acoustic loop's recovery of the full state, given the stage's.
 acoustic_loop_rounding(timestepper, rounding) = rounding
 
+# On `AcousticRungeKutta3`, the base-state implicit vertical advection tendency folds into the
+# perturbation-initialization pass instead of launching a separate pass over `Gⁿ.ρθ`.
+folded_implicit_advection_base(ts, model, advection) = nothing
+
+function folded_implicit_advection_base(::AcousticRungeKutta3, model, advection::AdaptiveImplicitVerticalAdvection)
+    scheme = vertical_scheme(advection)
+    td = OceananigansTimeSteppers.time_discretization(scheme)
+    w, _ = advecting_state(model)
+    return (scheme, td, w)
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -215,7 +226,8 @@ then update remaining scalars. The stage's updates are rounded with the round-of
 With `PostLoopScalarTendencies` the scalar tendencies are rebuilt between the loop and the
 scalar update, and `callbacks` with a `TendencyCallsite` fire again on them.
 """
-function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ())
+function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ();
+                               no_rewind = Val(false))
     ts = model.timestepper
     substepper = ts.substepper
     U⁰ = stage_start_state(ts, model)
@@ -236,10 +248,12 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     @noinline compute_flux_bc_tendencies!(model)
     @noinline compute_closure_tendencies!(model)
 
-    # Base-state part of the IMEX vertical-advection split's implicit half (a no-op unless
-    # the thermodynamic scheme is adaptive-implicit); the perturbation part is solved per
-    # substep inside the loop, dispatched on the scheme type.
-    @noinline add_implicit_advection_tendency!(model)
+    θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
+    implicit_advection_base = folded_implicit_advection_base(ts, model, θ_advection)
+
+    # Base-state part of the IMEX vertical-advection split's implicit half (separate on steppers
+    # that assemble stage forcing from `Gⁿ.ρθ` before the acoustic loop).
+    isnothing(implicit_advection_base) && @noinline add_implicit_advection_tendency!(model)
 
     # Combine the stored stage tendencies and increments into this stage's slow forcing and
     # start state (a no-op for Wicker–Skamarock RK3, whose stages all start from Uⁿ and apply
@@ -248,8 +262,11 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     @noinline assemble_stage_forcing!(ts, model, Δt)
 
     # Linearized acoustic substep loop: Nτ substeps of size Δτ = Δt/N.
-    θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
-    acoustic_rk3_substep_loop!(model, substepper, Δt, β, U⁰, θ_advection, acoustic_loop_rounding(ts, rounding))
+    refresh_velocities_and_halos = !(ts.scalar_tendencies isa PreLoopScalarTendencies) ||
+                                   AtmosphereModels.needs_post_loop_velocities(model.closure) ||
+                                   any(field -> needs_implicit_solver(field.boundary_conditions), prognostic_fields(model))
+    acoustic_rk3_substep_loop!(model, substepper, Δt, β, U⁰, θ_advection, acoustic_loop_rounding(ts, rounding);
+                               refresh_velocities_and_halos, no_rewind, implicit_advection_base)
 
     # With `PostLoopScalarTendencies`, build the scalar tendencies now, with the transport
     # velocity this loop just averaged, and assemble the scalars' stage forcing from them
@@ -351,12 +368,11 @@ function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, �
     # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
-    # Snapshot outer-step-start state into U⁰ and seed the time-averaged transport velocity.
+    # Snapshot outer-step-start state into U⁰ for use by all stages.
     store_initial_state!(model)
-    seed_time_averaged_velocities!(ts.substepper, model)
 
-    # Stage 1: U* = Uⁿ + (Δt/3) R(Uⁿ)
-    acoustic_rk3_substep!(model, Δt, β₁, RoundToNearest(), callbacks)
+    # Stage 1: U* = Uⁿ + (Δt/3) R(Uⁿ); U⁰ was just snapshotted from the live state (`no_rewind`).
+    acoustic_rk3_substep!(model, Δt, β₁, RoundToNearest(), callbacks; no_rewind = Val(true))
 
     tick_stage!(model.clock, β₁ * Δt)
     update_state!(model, callbacks; compute_tendencies = true)

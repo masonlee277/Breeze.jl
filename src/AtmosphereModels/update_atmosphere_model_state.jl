@@ -13,7 +13,9 @@ using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
 using Oceananigans.TimeSteppers: TimeSteppers, Clock, time_discretization
-using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormulation, compute_closure_fields!
+using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormulation,
+                                       compute_closure_fields!, ScalarDiffusivity,
+                                       AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
 using Oceananigans.Utils: launch!, KernelParameters, ExplicitTimeDiscretization,
                           VerticallyImplicitTimeDiscretization, AdaptiveVerticallyImplicitDiscretization
@@ -50,16 +52,19 @@ update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=t
 
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
     fix_negative_moisture!(model)  # fix negative moisture from advection
-    compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
-    @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
-
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
+
+    # Fuse total-density diagnosis with auxiliary thermodynamics, diagnostic microphysics,
+    # and (when enabled) pressure before halo fills, batching `total_density` into the
+    # auxiliary halo fill; then convert all tracers symmetrically over parent arrays.
+    compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true)
+    tracer_density_to_specific!(model)
 
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
     # Momentum is a prognostic field, filled just above, and so is the continuity density
     # unless it is a reference profile (anelastic dynamics).
     fill_density = !continuity_density_is_prognostic(model.dynamics)
-    compute_auxiliary_variables!(model; fill_momentum = false, fill_density)
+    compute_auxiliary_variables!(model; fill_momentum = false, fill_density, compute_thermodynamics = false)
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
@@ -74,7 +79,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     compute_tendencies && compute_tendencies!(model, callbacks)
 
-    @apply_regionally tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
+    tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
     return nothing
 end
@@ -97,10 +102,34 @@ function compute_forcings!(model)
     return nothing
 end
 
+# Closures whose post-loop implicit solve or `step_closure_prognostics!` reads `model.velocities`
+# require a fresh velocity and halo update at the end of the acoustic loop.
+is_constant_diffusivity(::Union{Number, Nothing}) = true
+is_constant_diffusivity(nt::NamedTuple) = all(is_constant_diffusivity, values(nt))
+is_constant_diffusivity(_) = false
+
+needs_post_loop_velocities(::Nothing) = false
+needs_post_loop_velocities(closures::Tuple) = any(needs_post_loop_velocities, closures)
+needs_post_loop_velocities(::AnisotropicMinimumDissipation) = false
+needs_post_loop_velocities(::SmagorinskyLilly) = false
+needs_post_loop_velocities(closure::ScalarDiffusivity) = !is_constant_diffusivity(closure.ν) || !is_constant_diffusivity(closure.κ)
+needs_post_loop_velocities(closure) = true
+
 # Tracer↔specific conversion uses the TOTAL air density (mass fractions qˣ = ρˣ/ρ), keeping the
 # thermodynamics in mass fractions. For anelastic, `total_density === continuity_density`.
-tracer_density_to_specific!(model) = tracer_density_to_specific!(model.tracers, total_density(model.dynamics))
-tracer_specific_to_density!(model) = tracer_specific_to_density!(model.tracers, total_density(model.dynamics))
+# Both conversions run symmetrically over full parent arrays in one fused kernel across all tracers,
+# preserving density units in tracer halos (`c[0] == c[Nx]`) without rescaling unfilled corners.
+function tracer_density_to_specific!(model::AtmosphereModel)
+    isempty(model.tracers) && return nothing
+    @apply_regionally launch_tracer_density_to_specific!(model.grid, values(model.tracers), total_density(model.dynamics))
+    return nothing
+end
+
+function tracer_specific_to_density!(model::AtmosphereModel)
+    isempty(model.tracers) && return nothing
+    @apply_regionally launch_tracer_specific_to_density!(model.grid, values(model.tracers), total_density(model.dynamics))
+    return nothing
+end
 
 # Diagnose the total air density ρ = ρᵈ + Σρˣ. No-op unless the dynamics carries a distinct
 # total-density field (CompressibleDynamics overrides this); anelastic aliases continuity_density.
@@ -138,21 +167,46 @@ end
     return merge(θ, q, micro, model.tracers)
 end
 
-function tracer_density_to_specific!(tracers, density)
-    # TODO: do all tracers a single kernel
-    ρ = parent(density)
-    for ρc in tracers
-        parent(ρc) .= ifelse.(ρ .== 0, zero(eltype(ρ)), parent(ρc) ./ ρ)
-    end
+function launch_tracer_density_to_specific!(grid, tracers::Tuple, density)
+    tracer_parents = map(parent, tracers)
+    params = KernelParameters(size(first(tracer_parents)), (0, 0, 0))
+    launch!(grid.architecture, grid, params, _tracer_density_to_specific!, tracer_parents, parent(density))
     return nothing
 end
 
-function tracer_specific_to_density!(tracers, density)
-    # TODO: do all tracers a single kernel
-    for c in tracers
-        parent(c) .*= parent(density)
-    end
+function launch_tracer_specific_to_density!(grid, tracers::Tuple, density)
+    tracer_parents = map(parent, tracers)
+    params = KernelParameters(size(first(tracer_parents)), (0, 0, 0))
+    launch!(grid.architecture, grid, params, _tracer_specific_to_density!, tracer_parents, parent(density))
     return nothing
+end
+
+@inline convert_tracers_to_specific!(i, j, k, ρ, ::Tuple{}) = nothing
+
+@inline function convert_tracers_to_specific!(i, j, k, ρ, tracers::Tuple)
+    c = first(tracers)
+    @inbounds c[i, j, k] = ifelse(ρ == 0, zero(eltype(c)), c[i, j, k] / ρ)
+    return convert_tracers_to_specific!(i, j, k, ρ, Base.tail(tracers))
+end
+
+@inline convert_tracers_to_density!(i, j, k, ρ, ::Tuple{}) = nothing
+
+@inline function convert_tracers_to_density!(i, j, k, ρ, tracers::Tuple)
+    c = first(tracers)
+    @inbounds c[i, j, k] *= ρ
+    return convert_tracers_to_density!(i, j, k, ρ, Base.tail(tracers))
+end
+
+@kernel function _tracer_density_to_specific!(tracers, density)
+    i, j, k = @index(Global, NTuple)
+    ρ = @inbounds density[min(i, size(density, 1)), min(j, size(density, 2)), min(k, size(density, 3))]
+    convert_tracers_to_specific!(i, j, k, ρ, tracers)
+end
+
+@kernel function _tracer_specific_to_density!(tracers, density)
+    i, j, k = @index(Global, NTuple)
+    ρ = @inbounds density[min(i, size(density, 1)), min(j, size(density, 2)), min(k, size(density, 3))]
+    convert_tracers_to_density!(i, j, k, ρ, tracers)
 end
 
 #####
@@ -300,12 +354,13 @@ Compute auxiliary model variables:
     * specific thermodynamic variable (``s = ρs / ρ`` or ``θ = ρθ / ρ``)
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
-function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true)
+function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true,
+                                      compute_thermodynamics = true)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
     compute_velocities!(model; fill_momentum, fill_density)
 
     # Dispatch on thermodynamic formulation type
-    compute_auxiliary_thermodynamic_variables!(model)
+    compute_thermodynamics && compute_auxiliary_thermodynamic_variables!(model)
 
     # Dispatch on dynamics type (computes pressure for compressible dynamics)
     compute_auxiliary_dynamics_variables!(model)
@@ -333,7 +388,15 @@ function compute_horizontally_extended_closure_fields!(model)
     return nothing
 end
 
-function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
+@inline total_density_halo_fields(dynamics, ::Val{false}) = ()
+@inline total_density_halo_fields(dynamics, ::Val{true}) = (total_density(dynamics),)
+
+function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel; compute_total_density = false)
+    diagnose_ρ = (compute_total_density && needs_total_density_diagnosis(model.dynamics)) ? Val(true) : Val(false)
+    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ)
+end
+
+function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val)
     grid = model.grid
     arch = grid.architecture
 
@@ -347,20 +410,32 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.thermodynamic_constants,
                               model.microphysics,
                               model.microphysical_fields,
-                              model.moisture_density)
+                              model.moisture_density,
+                              diagnose_ρ)
 
-    # Batch newly-written diagnostic and auxiliary fields; prognostic halos are already filled.
+    # Batch newly-written diagnostic and auxiliary fields (including total_density when diagnosed here).
     diagnostic_microphysical_fields = Base.structdiff(model.microphysical_fields,
                                                       NamedTuple{prognostic_field_names(model.microphysics)})
     dynamics_fields = computes_pressure_with_thermodynamics(model.microphysics) ?
                       auxiliary_dynamics_halo_fields(model.dynamics) : ()
-    auxiliary_fields = (model.temperature,
+    auxiliary_fields = (total_density_halo_fields(model.dynamics, diagnose_ρ)...,
+                        model.temperature,
                         specific_thermodynamic_field(model.formulation),
                         dynamics_fields...,
                         values(diagnostic_microphysical_fields)...)
     fill_halo_regions!(auxiliary_fields, boundary_condition_args(model)...)
 
     return nothing
+end
+
+@inline function diagnose_total_density!(i, j, k, ::Val{false}, dynamics, microphysics, moisture_density, microphysical_fields)
+    return @inbounds total_density(dynamics)[i, j, k]
+end
+
+@inline function diagnose_total_density!(i, j, k, ::Val{true}, dynamics, microphysics, moisture_density, microphysical_fields)
+    ρ = total_density(i, j, k, continuity_density(dynamics), microphysics, moisture_density, microphysical_fields)
+    @inbounds total_density(dynamics)[i, j, k] = ρ
+    return ρ
 end
 
 @kernel function _compute_velocities!(u, v, w, ρu, ρv, ρw, grid, dynamics)
@@ -379,14 +454,14 @@ end
                                                              constants,
                                                              microphysics,
                                                              microphysical_fields,
-                                                             moisture_density)
+                                                             moisture_density,
+                                                             diagnose_ρ)
     i, j, k = @index(Global, NTuple)
 
+    ρ = diagnose_total_density!(i, j, k, diagnose_ρ, dynamics, microphysics, moisture_density, microphysical_fields)
     compute_auxiliary_thermodynamic_variables!(formulation, dynamics, i, j, k, grid)
 
-    ρ_field = total_density(dynamics)  # total ρ → qᵛᵉ is a mass fraction (thermo unchanged)
     @inbounds begin
-        ρ = ρ_field[i, j, k]
         ρqᵛᵉ = moisture_density[i, j, k]
         # qᵛᵉ: vapor specific humidity (non-equilibrium) or equilibrium moisture (saturation adjustment)
         qᵛᵉ = ρqᵛᵉ / ρ

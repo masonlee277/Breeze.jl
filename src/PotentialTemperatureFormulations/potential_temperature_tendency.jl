@@ -245,11 +245,12 @@ end
     ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
     H = liquid_ice_enthalpy(T, q, constants)
     Π = H / (ĉᵖ * θ)
+    lnΠ = log_exner(κ̂, Π)
 
     Δqˡ = sedimentation_composition_increment(dynamics, q, Val(:liquid))
     Δqⁱ = sedimentation_composition_increment(dynamics, q, Val(:ice))
-    χˡ = potential_temperature_content(Δqˡ, κ̂, q, constants, T, θ, ĉᵖ, Π)
-    χⁱ = potential_temperature_content(Δqⁱ, κ̂, q, constants, T, θ, ĉᵖ, Π)
+    χˡ = potential_temperature_content(Δqˡ, κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ)
+    χⁱ = potential_temperature_content(Δqⁱ, κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ)
 
     h, ∂θ∂h = sedimentation_thermal_response(dynamics, κ̂, q, constants, T, Π)
     return (; χ = (χˡ, χⁱ), h, ∂φ∂h = ∂θ∂h)
@@ -258,23 +259,26 @@ end
 # `implicit_sedimentation_step!` rediagnoses T from the post-solve state (see above).
 AtmosphereModels.content_temperature(::LiquidIcePotentialTemperatureFormulation, temperature_field) = nothing
 
+@inline log_exner(::DryExponent, Π) = zero(Π)
+@inline log_exner(::VaporEquivalentExponent, Π) = log(Π)
+
 # The derivative of θˡⁱ = H / (ĉᵖ Π) along one composition increment at fixed T and p
-@inline function potential_temperature_content(Δq, κ̂, q, constants, T, θ, ĉᵖ, Π)
+@inline function potential_temperature_content(Δq, κ̂, q, constants, T, θ, ĉᵖ, Π, lnΠ = log_exner(κ̂, Π))
     ΔH = enthalpy_increment(Δq, constants, T)
     Δqᵗ = - dry_air_increment(Δq)
     Δĉᵖ = (constants.vapor.heat_capacity - constants.dry_air.heat_capacity) * Δqᵗ
-    Δ_ĉᵖΠ = Π * (Δĉᵖ + exponent_increment(κ̂, q, constants, Δqᵗ, ĉᵖ, Π))
+    Δ_ĉᵖΠ = Π * (Δĉᵖ + exponent_increment(κ̂, q, constants, Δqᵗ, ĉᵖ, lnΠ))
     return (ΔH - θ * Δ_ĉᵖΠ) / (ĉᵖ * Π)
 end
 
 # ĉᵖ ln Π Δln κ: the part of Δ(ĉᵖ Π) / Π due to the exponent changing along Δqᵗ
-@inline exponent_increment(::DryExponent, q, constants, Δqᵗ, ĉᵖ, Π) = 0
+@inline exponent_increment(::DryExponent, q, constants, Δqᵗ, ĉᵖ, lnΠ) = 0
 
-@inline function exponent_increment(::VaporEquivalentExponent, q, constants, Δqᵗ, ĉᵖ, Π)
+@inline function exponent_increment(::VaporEquivalentExponent, q, constants, Δqᵗ, ĉᵖ, lnΠ)
     R̂ = vapor_equivalent_gas_constant(q, constants)
     ΔR̂ = (vapor_gas_constant(constants) - dry_air_gas_constant(constants)) * Δqᵗ
     Δĉᵖ = (constants.vapor.heat_capacity - constants.dry_air.heat_capacity) * Δqᵗ
-    return ĉᵖ * log(Π) * (ΔR̂ / R̂ - Δĉᵖ / ĉᵖ)
+    return ĉᵖ * lnΠ * (ΔR̂ / R̂ - Δĉᵖ / ĉᵖ)
 end
 
 """

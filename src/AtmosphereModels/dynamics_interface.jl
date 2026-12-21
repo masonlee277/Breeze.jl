@@ -647,3 +647,4 @@ compute_auxiliary_dynamics_variables!(model) = nothing  # default: no-op
 @inline computes_pressure_with_thermodynamics(microphysics) = true
 @inline update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰, T, constants) = nothing
 @inline auxiliary_dynamics_halo_fields(dynamics) = ()
+@inline needs_total_density_diagnosis(dynamics) = false

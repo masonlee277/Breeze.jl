@@ -32,7 +32,8 @@ using Breeze.CompressibleEquations: ExplicitTimeStepping, SplitExplicitTimeDiscr
 using Breeze.CompressibleEquations: _build_predictors!, _build_predictors_without_mass_part!,
                                     _solve_implicit_advection_and_add_density!,
                                     _explicit_horizontal_step!,
-                                    _solve_vertical_momentum!,
+                                    _solve_vertical_momentum!, _solve_vertical_momentum_and_recover!,
+                                    _post_solve_recovery!,
                                     implicit_damping_factors, prepare_acoustic_cache!, acoustic_substep_loop!,
                                     factor_vertical_solver!, factor_implicit_advection!,
                                     solve_tridiagonal_columns_in_place!,
@@ -796,6 +797,7 @@ for arch in arches
         solve!(ρw′₀, substepper.vertical_solver, source_term)
 
         solver = substepper.vertical_solver
+        ρw′_before = Array(parent(substepper.momentum_perturbation.w))
         launch!(architecture(grid), grid, :xy,
                 _solve_vertical_momentum!,
                 substepper.momentum_perturbation.w,
@@ -816,6 +818,39 @@ for arch in arches
         else
             @test isapprox(solved, Array(interior(ρw′₀)); rtol=8eps(FT), atol=8eps(FT))
         end
+
+        # Fused Step C + Step D reproduces separate `_solve_vertical_momentum!` + `_post_solve_recovery!` bitwise.
+        ρ′_ref  = deepcopy(substepper.density_perturbation)
+        ρθ′_ref = deepcopy(substepper.density_potential_temperature_perturbation)
+        ρw′_fused = deepcopy(substepper.momentum_perturbation.w)
+        avg_w_ref = ZFaceField(grid); fill!(avg_w_ref, FT(-7))
+        avg_w_fused = ZFaceField(grid); fill!(avg_w_fused, FT(-7))
+        ρ′_fused = deepcopy(substepper.density_perturbation)
+        ρθ′_fused = deepcopy(substepper.density_potential_temperature_perturbation)
+
+        launch!(architecture(grid), grid, :xyz, _post_solve_recovery!,
+                ρ′_ref, ρθ′_ref, substepper.momentum_perturbation.w,
+                substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
+                substepper.density_predictor, substepper.density_potential_temperature_predictor,
+                avg_w_ref, grid, model.dynamics, δτᵐ⁺, substepper.linearization_potential_temperature, true)
+
+        # Reset ρw′ to its pre-solve values before running the fused kernel.
+        copyto!(parent(ρw′_fused), on_architecture(arch, ρw′_before))
+        launch!(architecture(grid), grid, :xy, _solve_vertical_momentum_and_recover!,
+                ρ′_fused, ρθ′_fused, ρw′_fused, avg_w_fused,
+                substepper.density_predictor, substepper.density_potential_temperature_predictor,
+                solver.factors.a, solver.factors.β, solver.t,
+                grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
+                substepper.linearization_potential_temperature,
+                substepper.linearization_pressure_coefficient, g, dˢ⁻,
+                substepper.vertical_momentum_tendency_factor,
+                substepper.slow_vertical_momentum_tendency,
+                substepper.sponge, true)
+
+        @test Array(interior(ρw′_fused)) == Array(interior(substepper.momentum_perturbation.w))
+        @test Array(interior(ρ′_fused))  == Array(interior(ρ′_ref))
+        @test Array(interior(ρθ′_fused)) == Array(interior(ρθ′_ref))
+        @test Array(interior(avg_w_fused))[:, :, 1:Nz] == Array(interior(avg_w_ref))[:, :, 1:Nz]
 
         # Independently verify the tridiagonal linear-system residual A * (ρw)′ ≈ rhs on an interior column
         i₀, j₀ = 3, 4
@@ -876,7 +911,7 @@ for arch in arches
         θᴸ = substepper.linearization_potential_temperature
 
         launch!(architecture(grid), grid, :xyz, _build_predictors!,
-                ρ′★₀, ρθ′★₀, ρθ′ˢ⁻₀,
+                ρ′★₀, ρθ′★₀, ρθ′ˢ⁻₀, nothing, nothing,
                 substepper.density_perturbation,
                 substepper.density_potential_temperature_perturbation,
                 substepper.momentum_perturbation.w,
@@ -885,7 +920,7 @@ for arch in arches
                 grid, model.dynamics, Δτ, δτˢ⁻,
                 model.timestepper.Gⁿ.ρᵈ,
                 substepper.scaled_thermodynamic_tendency,
-                substepper.thermodynamic_tendency_factor, θᴸ)
+                substepper.thermodynamic_tendency_factor, θᴸ, false)
         interior(ρθ′★₀) .-= interior(θᴸ) .* interior(ρ′★₀)
         solve!(ρθ′★₀, substepper.implicit_advection_solver, ρθ′★₀)
         interior(ρθ′★₀) .+= interior(θᴸ) .* interior(ρ′★₀)
@@ -894,6 +929,7 @@ for arch in arches
                 substepper.density_predictor,
                 substepper.density_potential_temperature_predictor,
                 substepper.previous_density_potential_temperature_perturbation,
+                nothing, nothing,
                 substepper.density_perturbation,
                 substepper.density_potential_temperature_perturbation,
                 substepper.momentum_perturbation.w,
@@ -902,7 +938,7 @@ for arch in arches
                 grid, model.dynamics, Δτ, δτˢ⁻,
                 model.timestepper.Gⁿ.ρᵈ,
                 substepper.scaled_thermodynamic_tendency,
-                substepper.thermodynamic_tendency_factor, θᴸ)
+                substepper.thermodynamic_tendency_factor, θᴸ, false)
         solver = substepper.implicit_advection_solver
         launch!(architecture(grid), grid, :xy, _solve_implicit_advection_and_add_density!,
                 substepper.density_potential_temperature_predictor,
@@ -1584,4 +1620,122 @@ end
     end
 
     Oceananigans.defaults.FloatType = old_FT
+end
+
+@testset "Stage prologue fusion, tracer halos, and closure velocity refresh [$(default_arch), $(FT)]" for FT in test_float_types()
+    old_FT = Oceananigans.defaults.FloatType
+    Oceananigans.defaults.FloatType = FT
+    try
+        grid = RectilinearGrid(default_arch, FT; size = (4, 4, 8), halo = (3, 3, 3),
+                               x = (0, 4e3), y = (0, 4e3), z = (0, 4e3),
+                               topology = (Periodic, Periodic, Bounded))
+        constants = ThermodynamicConstants(FT)
+
+        # 1. `linearization_temperature_and_sensitivity`: zero-θ cloudy cell has zero sensitivity
+        #    (never negative), loose Newton matches exact inversion, and cloudy cells are bitwise exact.
+        q_cloud = MoistureMassFractions(FT(0.01), FT(0.005), zero(FT))
+        q_dry   = MoistureMassFractions(FT(0.01), zero(FT), zero(FT))
+        for solver in (NewtonSolver(FT), NewtonSolver(FT; abstol = FT(1e-3), reltol = FT(1e-3), maxiter = 4))
+            𝒰_zero = LiquidIceDensityState(zero(FT), q_cloud, FT(1e5), FT(1.1), solver, VaporEquivalentExponent())
+            T_z, S_z = Breeze.CompressibleEquations.linearization_temperature_and_sensitivity(𝒰_zero, constants, zero(FT))
+            T_zr, S_zr = Breeze.Thermodynamics.temperature_and_sensitivity(𝒰_zero, constants)
+            @test S_z == 0
+            @test T_z == T_zr && S_z == S_zr
+
+            𝒰_cloud = LiquidIceDensityState(FT(300), q_cloud, FT(1e5), FT(1.1), solver, VaporEquivalentExponent())
+            T_c_ref, S_c_ref = Breeze.Thermodynamics.temperature_and_sensitivity(𝒰_cloud, constants)
+            T_c, S_c = Breeze.CompressibleEquations.linearization_temperature_and_sensitivity(𝒰_cloud, constants, T_c_ref)
+            @test T_c == T_c_ref && S_c == S_c_ref
+
+            𝒰_dry = LiquidIceDensityState(FT(300), q_dry, FT(1e5), FT(1.1), solver, VaporEquivalentExponent())
+            T_d_ref, S_d_ref = Breeze.Thermodynamics.temperature_and_sensitivity(𝒰_dry, constants)
+            T_d, S_d = Breeze.CompressibleEquations.linearization_temperature_and_sensitivity(𝒰_dry, constants, T_d_ref)
+            @test T_d == T_d_ref
+            @test S_d ≈ S_d_ref rtol = 2 * eps(FT)
+        end
+
+        # 2. `no_rewind = Val(true)` + folded `implicit_advection_base` matches separate
+        #    `add_implicit_advection_tendency!` + `no_rewind = Val(false)` bitwise.
+        aiva = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
+        adv = UpwindBiased(FT; order = 1, time_discretization = aiva)
+        build_stage_model() = begin
+            m = AtmosphereModel(grid;
+                                dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                reference_potential_temperature = 300),
+                                advection = adv, tracers = (:ρa, :ρb),
+                                microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()))
+            set!(m; θ = (x, y, z) -> FT(300) + FT(1) * sin(FT(π) * z / FT(4e3)),
+                 qᵗ = (x, y, z) -> FT(0.015),
+                 ρ = m.dynamics.reference_state.density,
+                 u = FT(2), w = (x, y, z) -> FT(1.5) * sin(FT(π) * z / FT(4e3)),
+                 ρa = FT(0.5), ρb = FT(0.25))
+            return m
+        end
+        m_ref = build_stage_model()
+        m_opt = build_stage_model()
+        for m in (m_ref, m_opt)
+            Breeze.TimeSteppers.store_initial_state!(m)
+            prepare_acoustic_cache!(m.timestepper.substepper, m)
+            Breeze.TimeSteppers.cache_advecting_state!(m)
+        end
+        forcing_interval = FT(1)
+        Breeze.TimeSteppers.add_implicit_advection_tendency!(m_ref)
+        Breeze.CompressibleEquations.initialize_stage_perturbations!(m_ref.timestepper.substepper, m_ref,
+                                                                     m_ref.timestepper.U⁰, forcing_interval;
+                                                                     no_rewind = Val(false), implicit_advection_base = nothing)
+        base = Breeze.TimeSteppers.folded_implicit_advection_base(m_opt.timestepper, m_opt, adv)
+        Breeze.CompressibleEquations.initialize_stage_perturbations!(m_opt.timestepper.substepper, m_opt,
+                                                                     m_opt.timestepper.U⁰, forcing_interval;
+                                                                     no_rewind = Val(true), implicit_advection_base = base)
+        s_ref, s_opt = m_ref.timestepper.substepper, m_opt.timestepper.substepper
+        for (a, b) in ((s_opt.density_perturbation, s_ref.density_perturbation),
+                       (s_opt.density_potential_temperature_perturbation, s_ref.density_potential_temperature_perturbation),
+                       (s_opt.previous_density_potential_temperature_perturbation, s_ref.previous_density_potential_temperature_perturbation),
+                       (s_opt.momentum_perturbation.u, s_ref.momentum_perturbation.u),
+                       (s_opt.momentum_perturbation.v, s_ref.momentum_perturbation.v),
+                       (s_opt.momentum_perturbation.w, s_ref.momentum_perturbation.w),
+                       (s_opt.scaled_thermodynamic_tendency, s_ref.scaled_thermodynamic_tendency),
+                       (s_opt.stage_end_moisture_content, s_ref.stage_end_moisture_content),
+                       (m_opt.timestepper.Gⁿ.ρθ, m_ref.timestepper.Gⁿ.ρθ))
+            @test Array(interior(a)) == Array(interior(b))
+        end
+
+        # 3. Fused full-parent tracer conversion preserves density units in periodic halos
+        #    (`c[0] == c[Nx]`), stays bounded over many steps, and broadcasts 1D anelastic density.
+        Nx, Ny, Nz = size(grid)
+        for _ in 1:5
+            time_step!(m_opt, FT(0.5))
+        end
+        @test Array(m_opt.tracers.ρa[0, 1:Ny, 1:Nz]) == Array(m_opt.tracers.ρa[Nx, 1:Ny, 1:Nz])
+        @test Array(m_opt.tracers.ρb[0, 1:Ny, 1:Nz]) == Array(m_opt.tracers.ρb[Nx, 1:Ny, 1:Nz])
+        @test maximum(abs, Array(parent(m_opt.tracers.ρa))) < FT(2)
+        @test maximum(abs, Array(parent(m_opt.tracers.ρb))) < FT(1)
+
+        m_ane = AtmosphereModel(grid; tracers = (:ρa, :ρb))
+        set!(m_ane; θ = FT(300), ρa = FT(0.5), ρb = FT(0.25))
+        time_step!(m_ane, FT(0.5))
+        @test Array(m_ane.tracers.ρa[0, 1:Ny, 1:Nz]) == Array(m_ane.tracers.ρa[Nx, 1:Ny, 1:Nz])
+        @test Array(m_ane.tracers.ρb[0, 1:Ny, 1:Nz]) == Array(m_ane.tracers.ρb[Nx, 1:Ny, 1:Nz])
+
+        # 4. Closures that step prognostics from `model.velocities` (`LagrangianAveragedDynamicSmagorinsky`)
+        #    refresh velocities after Stage 3 on `PreLoopScalarTendencies` and evolve `𝒥ᴸᴹ` / `𝒥ᴹᴹ`.
+        closure_dyn = Oceananigans.TurbulenceClosures.DynamicSmagorinsky(FT)
+        m_dyn = AtmosphereModel(grid;
+                                dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                reference_potential_temperature = 300),
+                                closure = closure_dyn)
+        set!(m_dyn; θ = (x, y, z) -> FT(300) + FT(0.5) * sin(FT(2π) * x / FT(4e3)),
+             ρ = m_dyn.dynamics.reference_state.density,
+             u = (x, y, z) -> FT(5) * sin(FT(π) * z / FT(4e3)),
+             v = (x, y, z) -> FT(3) * cos(FT(2π) * y / FT(4e3)))
+        initial_LM = copy(Array(interior(m_dyn.closure_fields.𝒥ᴸᴹ)))
+        initial_MM = copy(Array(interior(m_dyn.closure_fields.𝒥ᴹᴹ)))
+        time_step!(m_dyn, FT(0.5))
+        @test all(isfinite, Array(interior(m_dyn.velocities.u)))
+        @test all(isfinite, Array(interior(m_dyn.closure_fields.νₑ)))
+        @test Array(interior(m_dyn.closure_fields.𝒥ᴸᴹ)) != initial_LM
+        @test Array(interior(m_dyn.closure_fields.𝒥ᴹᴹ)) != initial_MM
+    finally
+        Oceananigans.defaults.FloatType = old_FT
+    end
 end

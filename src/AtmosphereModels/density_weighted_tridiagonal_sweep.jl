@@ -545,15 +545,21 @@ end
     return density_weighted_rows(i, j, k, load_spacings(i, j, k - 1, grid, Val(N + 2)), f, columns.p, args, state, Val(N), at_top)
 end
 
+# `x` as a value of its own. The compiler fuses a sum with the product that it sees next to it. In the loops of the other kernels it doesn't see that a flux
+# of the level below is one, in the rows of several levels it would. The choice is gone in the machine code.
+@inline rounded(x) = x
+@inline rounded(x::AbstractFloat) = ifelse(Base.compilerbarrier(:const, true), x, zero(x))
+@inline rounded(x::Tuple) = map(rounded, x)
+
 @inline density_weighted_rows(i, j, k, grid, f, p, args, state, ::Val{0}, at_top) = (), state
 
 @inline function density_weighted_rows(i, j, k, grid, f, p, args, state, ::Val{1}, ::Val{true})
-    cᴺ⁻¹, bᴺ, aᴺ⁻¹, cᴺ = finish_density_weighted_column(i, j, k, grid, args[6], args, state)
+    cᴺ⁻¹, bᴺ, aᴺ⁻¹, cᴺ = finish_density_weighted_column(i, j, k, grid, args[6], args, rounded(state))
     return ((cᴺ⁻¹, bᴺ, aᴺ⁻¹, read_all_rhs(i, j, k, grid, f, cᴺ, p, args)),), nothing
 end
 
 @inline function density_weighted_rows(i, j, k, grid, f, p, args, state, ::Val{N}, at_top) where N
-    cᵏ⁻¹, bᵏ, aᵏ⁻¹, state = advance_density_weighted_column(i, j, k, grid, args[6], args, state)
+    cᵏ⁻¹, bᵏ, aᵏ⁻¹, state = advance_density_weighted_column(i, j, k, grid, args[6], args, rounded(state))
     row = (cᵏ⁻¹, bᵏ, aᵏ⁻¹, read_all_rhs(i, j, k, grid, f, nothing, p, args))
     rows, state = density_weighted_rows(i, j, k + 1, grid, f, p, args, state, Val(N - 1), at_top)
     return (row, rows...), state

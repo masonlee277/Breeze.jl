@@ -71,6 +71,7 @@ using Breeze.Thermodynamics:
 
 using Breeze.Microphysics: thermodynamic_adjustment_factor
 
+using Adapt: Adapt
 using Oceananigans: CPU, RectilinearGrid
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Oceananigans.Fields: interior, ZeroField
@@ -99,6 +100,23 @@ function p3_process_rates_with(FT; kwargs...)
         FT(get(kwargs, field, zero(FT)))
     end, fieldcount(P3ProcessRates))
     return P3ProcessRates(values...)
+end
+
+# The interpolation in a table is a chain of `muladd`s. For ordinary floats the compiler decides whether to round the
+# product of each, and decides anew wherever the chain is inlined. With this entry a `muladd` rounds once, always, so
+# that two versions of a calculation can be compared bit by bit: `Adapt.adapt(FusedEntries(), p3)` has such tables.
+struct FusedEntry{FT} <: AbstractFloat
+    value :: FT
+end
+
+struct FusedEntries end
+
+Adapt.adapt_storage(::FusedEntries, table::Array{<:AbstractFloat}) = FusedEntry.(table)
+Base.promote_rule(::Type{FusedEntry{FT}}, ::Type{FT}) where FT <: AbstractFloat = FT
+
+for FT in (Float32, Float64)
+    @eval Base.$(Symbol(FT))(entry::FusedEntry{$FT}) = entry.value
+    @eval Base.muladd(weight::$FT, entry::FusedEntry{$FT}, sum::$FT) = fma(weight, entry.value, sum)
 end
 
 @testset "Stage number budgets follow the applied donor transfers" begin
@@ -749,6 +767,7 @@ end
         for p3 in configs
             μ = Breeze.AtmosphereModels.materialize_microphysical_fields(p3, grid, NamedTuple())
             bc = p3.precipitation_boundary_condition
+            p3 = Adapt.adapt(FusedEntries(), p3)
             for k in (1, 2), ℳ in states
                 q = MoistureMassFractions(qᵛ, ℳ.qᶜˡ + ℳ.qʳ + ℳ.qʷⁱ, ℳ.qⁱ)
                 𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, pˢᵗ, P), T, constants)

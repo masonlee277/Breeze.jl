@@ -1903,6 +1903,61 @@ end
     end
 end
 
+@testset "Linearization in the launch that initializes the perturbations [$(default_arch), $(FT)]" for FT in test_float_types()
+    old_FT = Oceananigans.defaults.FloatType
+    Oceananigans.defaults.FloatType = FT
+    try
+        grid = RectilinearGrid(default_arch, FT; size = (4, 4, 8), halo = (3, 3, 3),
+                               x = (0, 4e3), y = (0, 4e3), z = (0, 4e3),
+                               topology = (Periodic, Periodic, Bounded))
+
+        linearization(s) = (s.linearization_potential_temperature, s.linearization_pressure_coefficient,
+                            s.fixed_composition_sensitivity)
+        forget_linearization!(model) = foreach(c -> fill!(parent(c), NaN), linearization(model.timestepper.substepper))
+
+        # Cloud in one half of the domain. After a step, U⁰ differs from the state.
+        function step_cloudy_model(callbacks = ())
+            model = AtmosphereModel(grid;
+                                    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                    reference_potential_temperature = 300),
+                                    microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()))
+            set!(model; θ = (x, y, z) -> FT(300) + sin(FT(π) * z / FT(4e3)), qᵗ = (x, y, z) -> FT(0.03) * (x < 2e3),
+                 ρ = model.dynamics.reference_state.density, u = FT(2))
+            time_step!(model, FT(0.5); callbacks)
+            return model
+        end
+
+        joined, separate = step_cloudy_model(), step_cloudy_model()
+        qˡ = Array(interior(joined.microphysical_fields.qˡ))
+        @test any(>(0), qˡ) && any(==(0), qˡ)
+
+        for no_rewind in (Val(true), Val(false))
+            for (model, linearize) in ((joined, Val(true)), (separate, Val(false)))
+                (; substepper, U⁰) = model.timestepper
+                forget_linearization!(model)
+                linearize === Val(false) && prepare_acoustic_cache!(substepper, model)
+                Breeze.CompressibleEquations.initialize_stage_perturbations!(substepper, model, U⁰, FT(0.5); no_rewind, linearize)
+            end
+            written(s) = (linearization(s)..., s.density_perturbation, s.density_potential_temperature_perturbation,
+                          s.previous_density_potential_temperature_perturbation, s.momentum_perturbation...,
+                          s.time_averaged_velocities.w, s.scaled_thermodynamic_tendency, s.stage_end_moisture_content)
+            for (a, b) in zip(written(joined.timestepper.substepper), written(separate.timestepper.substepper))
+                @test all(isfinite, Array(interior(a)))
+                @test isequal(Array(parent(a)), Array(parent(b)))
+            end
+        end
+
+        # A stage reads no linearization of the stage before.
+        forgetful = step_cloudy_model((Callback(forget_linearization!; callsite = Oceananigans.UpdateStateCallsite()),))
+        expected = step_cloudy_model()
+        for (a, b) in zip(Oceananigans.prognostic_fields(forgetful), Oceananigans.prognostic_fields(expected))
+            @test Array(interior(a)) == Array(interior(b))
+        end
+    finally
+        Oceananigans.defaults.FloatType = old_FT
+    end
+end
+
 @testset "Fused adaptive-implicit Step B edge cases [$(default_arch), $(FT)]" for FT in test_float_types()
     old_FT = Oceananigans.defaults.FloatType
     Oceananigans.defaults.FloatType = FT

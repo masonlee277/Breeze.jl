@@ -1031,7 +1031,7 @@ end
     if cloud_fall_speed_active(p3, ℳ.qᶜˡ)
         cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
         T = temperature(𝒰, constants)
-        P = air_pressure(𝒰, constants)
+        P = air_pressure(𝒰, constants, T)
         ν = air_kinematic_viscosity(T, P, constants)
         cloud_speeds = cloud_terminal_velocities(p3, ℳ.qᶜˡ, ρ, ν, cloud.μᶜˡ, cloud.λᶜˡ, constants)
         𝕎ᶜˡ = cloud_speeds.mass_weighted
@@ -1182,7 +1182,7 @@ end
     ice = p3_core_ice_properties(p3, ρ, ℳ)
     cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
     T = temperature(𝒰, constants)
-    P = air_pressure(𝒰, constants)
+    P = air_pressure(𝒰, constants, T)
     ν = air_kinematic_viscosity(T, P, constants)
     return P3FallSpeedProps{FT}(ice.Fᶠ, ice.Fˡ, ice.ρᶠ, ice.qⁱ_total, ice.nⁱ,
                                 cloud.μᶜˡ, cloud.λᶜˡ, ν)

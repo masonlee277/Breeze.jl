@@ -66,6 +66,7 @@ const VerticalTridiagonalKernels = Union{
     typeof(CompressibleEquations._solve_density_weighted_columns_in_place_z!),
     typeof(CompressibleEquations._solve_tridiagonal_columns_in_place_z!),
     typeof(CompressibleEquations._build_and_solve_implicit_advection_predictors!),
+    typeof(CompressibleEquations._solve_vertical_momentum!),
     typeof(CompressibleEquations._solve_vertical_momentum_and_recover!),
 }
 
@@ -86,8 +87,26 @@ const P3HeavyKernels = Union{
     typeof(Microphysics.PredictedParticleProperties._p3_ice_tendencies_sparse_warp_kernel!),
 }
 
-@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::P3HeavyKernels)
-    backend = Oceananigans.Architectures.device(arch)
+const AcousticStageKernels = Union{
+    typeof(CompressibleEquations._compute_linearization_basic_state!),
+    typeof(CompressibleEquations._initialize_stage_perturbations!),
+    typeof(CompressibleEquations._initialize_stage_perturbations_no_rewind!),
+}
+
+# Options for the compiler. `Oceananigans.Utils.approximate_math!` chooses the accuracy of the divisions and functions in `math_hints`.
+@inline kernel_hints(::Union{Float32FastMathKernels, AcousticStageKernels}) = Oceananigans.Utils.math_hints()
+@inline kernel_hints(::P3HeavyKernels) = (; Oceananigans.Utils.math_hints()..., cold_outline = :body, maxregs = 128)
+@inline kernel_hints(::typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!)) = Oceananigans.Utils.math_hints()
+@inline kernel_hints(::VerticalTridiagonalKernels) = (; codegen = :llvmgpu, lsr = false, shared_recip = :rcp_2nr_markstein_all)
+# (this solve has always had the compiler's default division)
+@inline kernel_hints(::typeof(CompressibleEquations._solve_density_weighted_columns_in_place_z!)) = (;)
+
+@inline hinted_device(arch, kernel!) = Oceananigans.Utils.with_kernel_hints(Oceananigans.Architectures.device(arch); kernel_hints(kernel!)...)
+
+@inline Oceananigans.Utils.kernel_backend(arch, grid, kernel!::AcousticStageKernels) = hinted_device(arch, kernel!)
+
+@inline function Oceananigans.Utils.kernel_backend(arch, grid, kernel!::P3HeavyKernels)
+    backend = hinted_device(arch, kernel!)
     override_inline = kernel_compile_hints.override_p3_always_inline
     maxregs = kernel_compile_hints.p3_maxregs
     use_fastmath = kernel_compile_hints.fastmath && eltype(grid) === Float32
@@ -98,14 +117,7 @@ const P3HeavyKernels = Union{
     return backend
 end
 
-@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::VerticalTridiagonalKernels)
-    backend = Oceananigans.Architectures.device(arch)
-    use_fastmath = kernel_compile_hints.fastmath && eltype(grid) === Float32
-    use_fastmath && (backend = Oceananigans.Utils.with_kernel_hints(backend; fastmath=true))
-    return backend
-end
-
-@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::Float32FastMathKernels)
-    backend = Oceananigans.Architectures.device(arch)
+@inline function Oceananigans.Utils.kernel_backend(arch, grid, kernel!::Float32FastMathKernels)
+    backend = hinted_device(arch, kernel!)
     return (kernel_compile_hints.fastmath && eltype(grid) === Float32) ? Oceananigans.Utils.with_kernel_hints(backend; fastmath=true) : backend
 end

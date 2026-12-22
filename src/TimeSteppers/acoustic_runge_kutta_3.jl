@@ -17,7 +17,7 @@ using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: div_xyᶜᶜᶜ
 using Oceananigans.OutputReaders: has_field_time_series
 using Oceananigans: UpdateStateCallsite, TendencyCallsite
-using Oceananigans.Utils: GraphCache, execute_captured!, supports_graphs, is_capturing_graph,
+using Oceananigans.Utils: Utils as OceananigansUtils, GraphCache, execute_captured!, supports_graphs, is_capturing_graph,
                           without_graph_capture, ExplicitTimeDiscretization, IMEXTimeDiscretization,
                           time_difference_in_seconds, seconds_to_nanosecond
 
@@ -102,7 +102,7 @@ Fields
   autonomous full RK3 time step on supported serial GPU architectures; `nothing` when disabled
   or unsupported.
 """
-struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
+struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG, GC} <: AcousticTimeStepper
     β₁ :: FT
     β₂ :: FT
     β₃ :: FT
@@ -113,13 +113,28 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
     rounding :: R
     scalar_tendencies :: ST
     graph_cache :: CG
+    green_context :: GC
 
     function AcousticRungeKutta3(β₁::FT, β₂::FT, β₃::FT, U⁰::U0, Gⁿ::TG, implicit_solver::TI,
                                  substepper::AS, rounding::R, scalar_tendencies::ST,
-                                 graph_cache::CG = nothing) where {FT, U0, TG, TI, AS, R, ST, CG}
-        return new{FT, U0, TG, TI, AS, R, ST, CG}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
-                                                  substepper, rounding, scalar_tendencies, graph_cache)
+                                 graph_cache::CG = nothing,
+                                 green_context::GC = nothing) where {FT, U0, TG, TI, AS, R, ST, CG, GC}
+        return new{FT, U0, TG, TI, AS, R, ST, CG, GC}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
+                                                      substepper, rounding, scalar_tendencies,
+                                                      graph_cache, green_context)
     end
+end
+
+AtmosphereModels.green_context_handle(ts::AcousticRungeKutta3) = ts.green_context
+
+function allocate_acoustic_fields(prognostic_fields, microphysical_names)
+    names = keys(prognostic_fields)
+    return NamedTuple{names}(map(names) do name
+        use_vmm = AtmosphereModels.vmm_sel48_enabled() && (name in microphysical_names)
+        AtmosphereModels.with_gpu_field_layout(:default; compressed = use_vmm) do
+            similar(prognostic_fields[name])
+        end
+    end)
 end
 
 const CAPTURE_TIME_STEP = Ref(false)
@@ -160,19 +175,20 @@ function AcousticRungeKutta3(grid, prognostic_fields;
                              dynamics,
                              implicit_solver::TI = nothing,
                              cache_advecting_state = false,
-                             Gⁿ::TG = map(similar, prognostic_fields),
-                             U⁰::U0 = map(similar, prognostic_fields),
+                             Gⁿ = nothing,
+                             U⁰ = nothing,
                              rounding = RoundToNearest(),
                              post_loop_scalar_tendencies = false,
                              moisture_forcing_names = nothing,
-                             microphysical_names = ()) where {TI, TG, U0}
+                             microphysical_names = ()) where {TI}
 
     FT = eltype(grid)
     rounding = materialize_rounding(rounding, grid.architecture)
-    R = typeof(rounding)
     scalar_tendencies = scalar_tendency_timing(post_loop_scalar_tendencies, grid, prognostic_fields, dynamics,
                                                moisture_forcing_names)
-    ST = typeof(scalar_tendencies)
+
+    Gⁿ_fields = isnothing(Gⁿ) ? allocate_acoustic_fields(prognostic_fields, microphysical_names) : Gⁿ
+    U⁰_fields = isnothing(U⁰) ? allocate_acoustic_fields(prognostic_fields, microphysical_names) : U⁰
 
     # Stage fractions come from the outer-scheme interface. Today the only
     # supported subtype is WickerSkamarock3 with canonical (1/3, 1/2, 1).
@@ -183,9 +199,16 @@ function AcousticRungeKutta3(grid, prognostic_fields;
 
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
     graph_cache = time_step_graph_cache(grid)
+    green_context = if scalar_tendencies isa PreLoopScalarTendencies &&
+                       rounding isa RoundToNearest &&
+                       is_autonomous_grid(grid)
+        AtmosphereModels.create_green_context(architecture(grid))
+    else
+        nothing
+    end
 
-    return AcousticRungeKutta3(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver, substepper, rounding,
-                               scalar_tendencies, graph_cache)
+    return AcousticRungeKutta3(β₁, β₂, β₃, U⁰_fields, Gⁿ_fields, implicit_solver, substepper, rounding,
+                               scalar_tendencies, graph_cache, green_context)
 end
 
 @regional AcousticRungeKutta3
@@ -269,7 +292,7 @@ With `PostLoopScalarTendencies` the scalar tendencies are rebuilt between the lo
 scalar update, and `callbacks` with a `TendencyCallsite` fire again on them.
 """
 function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ();
-                               no_rewind = Val(false))
+                               no_rewind = Val(false), stage_prep_hoisted = Val(false))
     ts = model.timestepper
     substepper = ts.substepper
     U⁰ = stage_start_state(ts, model)
@@ -278,8 +301,10 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # to the current RK stage-entry state; the substep perturbations are
     # initialized with a rewind term inside the substep loop so the
     # WS-RK3 invariant still starts from Uⁿ.
-    @noinline refresh_stage_linearization!(ts, substepper, model)
-    @noinline cache_advecting_state!(model)
+    if stage_prep_hoisted === Val(false)
+        @noinline refresh_stage_linearization!(ts, substepper, model)
+        @noinline cache_advecting_state!(model)
+    end
 
     # `update_state!` built the slow tendencies (advection + Coriolis + diffusion; PGF and
     # buoyancy are excluded — those are handled inside the substep loop in linearized form
@@ -288,7 +313,9 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
-    @noinline compute_closure_tendencies!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
+    if stage_prep_hoisted === Val(false)
+        @noinline compute_closure_tendencies!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
+    end
 
     θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
     implicit_advection_base = folded_implicit_advection_base(ts, model, θ_advection)
@@ -588,6 +615,59 @@ end
 
 @inline update_all_adaptive_timesteps!(::Tuple{}, model) = nothing
 
+@inline is_cow_parent(arr) =
+    isdefined(OceananigansUtils, :CoWPointerSwapArray) && arr isa getfield(OceananigansUtils, :CoWPointerSwapArray)
+
+@inline has_cow_scalar_parents(::Tuple{}, prognostic) = false
+@inline has_cow_scalar_parents(names::Tuple, prognostic) =
+    is_cow_parent(parent(prognostic[first(names)])) || has_cow_scalar_parents(Base.tail(names), prognostic)
+
+@inline cow_parity_bits(::Tuple{}, prognostic, bit::UInt64) = zero(UInt64)
+
+@inline function cow_parity_bits(names::Tuple, prognostic, bit::UInt64)
+    p = AtmosphereModels.cow_parent_parity(parent(prognostic[first(names)]))
+    return (p ? bit : zero(UInt64)) | cow_parity_bits(Base.tail(names), prognostic, bit << 1)
+end
+
+function cow_parity(model)
+    names = scalar_prognostic_names(model)
+    return cow_parity_bits(names, prognostic_fields(model), one(UInt64))
+end
+
+function snapshot_cow_slots(model)
+    names = scalar_prognostic_names(model)
+    prognostic = prognostic_fields(model)
+    has_cow_scalar_parents(names, prognostic) || return nothing
+    isdefined(OceananigansUtils, :snapshot_cow_slots) || return nothing
+    U⁰ = model.timestepper.U⁰
+    live_parents = map(name -> parent(prognostic[name]), names)
+    initial_parents = map(name -> parent(U⁰[name]), names)
+    return getfield(OceananigansUtils, :snapshot_cow_slots)(live_parents, initial_parents)
+end
+
+restore_cow_slots!(model, ::Nothing) = nothing
+
+function restore_cow_slots!(model, snapshot)
+    isdefined(OceananigansUtils, :restore_cow_slots!) && getfield(OceananigansUtils, :restore_cow_slots!)(snapshot)
+    return nothing
+end
+
+function advance_cow_slots!(model)
+    names = scalar_prognostic_names(model)
+    prognostic = prognostic_fields(model)
+    has_cow_scalar_parents(names, prognostic) || return nothing
+    U⁰ = model.timestepper.U⁰
+    foreach_name(names) do name_val
+        name = unval(name_val)
+        field = prognostic[name]
+        if is_cow_parent(parent(field))
+            copy_parent!(U⁰[name], field)
+            prepare_cow_write!(field; overwrite_mode = :full_interior)
+        end
+    end
+    return nothing
+end
+
 function advance_autonomous_host_state!(model, timestep, next_clock_time)
     clock = model.clock
     ts = model.timestepper
@@ -596,6 +676,7 @@ function advance_autonomous_host_state!(model, timestep, next_clock_time)
     corrected_timestep = time_difference_in_seconds(next_clock_time, clock.time)
     tick_stage!(clock, corrected_timestep, timestep)
     update_all_adaptive_timesteps!(values(model.advection), model)
+    advance_cow_slots!(model)
     return nothing
 end
 
@@ -609,16 +690,19 @@ function next_step_stage_timestep(ts, clock, timestep, next_clock_time)
     return ifelse(isfinite(stage_timestep), stage_timestep, ts.β₁ * last_timestep)
 end
 
-function run_captured_step_body!(model, timestep, arch, entry_clock)
+function run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow = nothing)
     if is_capturing_graph(arch)
         clock = model.clock
         post_eager_clock = clock_snapshot(clock)
+        post_eager_cow = snapshot_cow_slots(model)
         restore_clock!(clock, entry_clock)
+        restore_cow_slots!(model, entry_cow)
         update_all_adaptive_timesteps!(values(model.advection), model)
         try
             eager_acoustic_time_step!(model, timestep, ())
         finally
             restore_clock!(clock, post_eager_clock)
+            restore_cow_slots!(model, post_eager_cow)
             update_all_adaptive_timesteps!(values(model.advection), model)
         end
     else
@@ -637,6 +721,7 @@ function captured_acoustic_time_step!(model, timestep)
     FT = eltype(grid)
 
     entry_clock = clock_snapshot(clock)
+    entry_cow = snapshot_cow_slots(model)
     entry_iteration = clock.iteration
     next_clock_time = next_time(clock, timestep)
 
@@ -648,10 +733,12 @@ function captured_acoustic_time_step!(model, timestep)
         final_stage_timestep = nothing
     end
 
-    key = (timestep, entry_stage_timestep, final_stage_timestep, model, ts.Gⁿ)
+    parity = cow_parity(model)
+    green_split = AtmosphereModels.active_green_context_split(arch, ts.green_context)
+    key = (timestep, entry_stage_timestep, final_stage_timestep, parity, green_split, model, ts.Gⁿ)
 
     execute_captured!(ts.graph_cache, arch, key) do
-        run_captured_step_body!(model, timestep, arch, entry_clock)
+        run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow)
     end
 
     if clock.iteration == entry_iteration
@@ -681,6 +768,21 @@ function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, �
     return nothing
 end
 
+function can_hoist_stage_prep(model, callbacks)
+    AtmosphereModels.use_green_context_update(model, callbacks, true) || return false
+    model.timestepper.scalar_tendencies isa PreLoopScalarTendencies || return false
+    any(field -> AtmosphereModels.has_flux_bc(field.boundary_conditions), values(model.tracers)) && return false
+    return true
+end
+
+function hoist_acoustic_stage_prep!(model)
+    ts = model.timestepper
+    refresh_stage_linearization!(ts, ts.substepper, model)
+    cache_advecting_state!(model)
+    compute_closure_tendencies!(model; overwrite = Val(false))
+    return nothing
+end
+
 function eager_acoustic_time_step!(model, Δt, callbacks)
     ts = model.timestepper
     β₁ = ts.β₁
@@ -697,23 +799,28 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
     # Stage 1: U* = Uⁿ + (Δt/3) R(Uⁿ); U⁰ was just snapshotted from the live state (`no_rewind`).
     acoustic_rk3_substep!(model, Δt, β₁, RoundToNearest(), callbacks; no_rewind = Val(true))
 
+    hoist = can_hoist_stage_prep(model, callbacks)
+    stage_prep! = hoist ? hoist_acoustic_stage_prep! : nothing
+    stage_prep_hoisted = hoist ? Val(true) : Val(false)
+
     tick_stage!(model.clock, β₁ * Δt)
-    update_state!(model, callbacks; compute_tendencies = true)
+    AtmosphereModels.update_atmosphere_state!(AtmosphereModels.update_radiation!, model, callbacks;
+                                              compute_tendencies = true, stage_prep!)
     # Freeze the transport velocity the scalar tendencies were just built with; the next
     # stage's acoustic loop overwrites the live field before `scalar_substep!` reads it.
     # (With `PostLoopScalarTendencies` the stage refreezes it after its own loop.)
     cache_transport_velocity!(model)
 
     # Stage 2: U** = Uⁿ + (Δt/2) R(U*)
-    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks)
+    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks; stage_prep_hoisted)
 
     tick_stage!(model.clock, (β₂ - β₁) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; stage_prep!)
     cache_transport_velocity!(model)
 
     # Stage 3: Uⁿ⁺¹ = Uⁿ + Δt R(U**). Every stage restarts from Uⁿ, so only this stage's
     # rounding reaches Uⁿ⁺¹, and only this stage takes the time stepper's round-off treatment.
-    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks)
+    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks; stage_prep_hoisted)
 
     complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
 

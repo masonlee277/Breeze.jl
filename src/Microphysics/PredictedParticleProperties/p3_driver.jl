@@ -342,6 +342,39 @@ end
     end
 end
 
+@kernel function _p3_warm_tendencies_sparse_warp_kernel!(ice_warp_mask,
+                                                         G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                                         ρ_field, temperature_field, velocities, condensation_fields)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = ρ_field[i, j, k]
+        T = temperature_field[i, j, k]
+        qᵛ = μ.qᵛ[i, j, k]
+    end
+    needs_ice = p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+    AM.mark_warp_active!(ice_warp_mask, i, j, k, grid.Nx, grid.Ny, needs_ice)
+    if !needs_ice
+        add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                         ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
+    end
+end
+
+@kernel function _p3_ice_tendencies_sparse_warp_kernel!(ice_warp_mask,
+                                                        G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                                        ρ_field, temperature_field, velocities, condensation_fields)
+    i, j, k = @index(Global, NTuple)
+    AM.warp_active(ice_warp_mask, i, j, k, grid.Nx, grid.Ny) || return nothing
+    @inbounds begin
+        ρ = ρ_field[i, j, k]
+        T = temperature_field[i, j, k]
+        qᵛ = μ.qᵛ[i, j, k]
+    end
+    if p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+        add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                ρ_field, temperature_field, velocities, condensation_fields)
+    end
+end
+
 @kernel function _p3_ice_tendencies_compacted_kernel!(ice_active_warps, ice_active_count,
                                                       G, stage, μ, formulation, dynamics, grid, constants, p3,
                                                       ρ_field, temperature_field, velocities, condensation_fields)
@@ -973,13 +1006,31 @@ end
 end
 
 const PIN_P3_L2 = Ref(false)
+const P3_FLOOR_FLUSH = Ref(false)
+const SPARSE_WARP_SEDIMENTATION = Ref(false)
+const P3_ICE_DISPATCH_MODE = Ref{Symbol}(:compacted)
+const P3_CLC_WORKSTEAL = Ref(false)
 
 pin_p3_l2() = PIN_P3_L2[]
+pin_p3_l2!(enabled::Bool) = (PIN_P3_L2[] = enabled)
 
-function pin_p3_l2!(enabled::Bool)
-    PIN_P3_L2[] = enabled
-    return enabled
+p3_floor_flush() = P3_FLOOR_FLUSH[]
+p3_floor_flush!(enabled::Bool) = (P3_FLOOR_FLUSH[] = enabled)
+
+sparse_warp_sedimentation() = SPARSE_WARP_SEDIMENTATION[]
+sparse_warp_sedimentation!(enabled::Bool) = (SPARSE_WARP_SEDIMENTATION[] = enabled)
+
+p3_ice_dispatch_mode() = P3_ICE_DISPATCH_MODE[]
+
+function p3_ice_dispatch_mode!(mode::Symbol)
+    mode in (:compacted, :sparse_warp, :dense) ||
+        throw(ArgumentError("`BREEZE_P3_ICE_DISPATCH` must be :compacted, :sparse_warp, or :dense, got $(repr(mode))"))
+    P3_ICE_DISPATCH_MODE[] = mode
+    return mode
 end
+
+p3_clc_worksteal() = P3_CLC_WORKSTEAL[]
+p3_clc_worksteal!(enabled::Bool) = (P3_CLC_WORKSTEAL[] = enabled)
 
 @inline function with_p3_l2_persistence(f::F, arch, kernel_p3) where F
     if pin_p3_l2()
@@ -987,6 +1038,20 @@ end
     else
         return f()
     end
+end
+
+function launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args)
+    if p3_clc_worksteal() && isdefined(Utils, :launch_clc_worksteal!)
+        getfield(Utils, :launch_clc_worksteal!)(arch, ice_dev, _p3_ice_tendencies_compacted_kernel!,
+                                                StaticSize((threads_per_block,)),
+                                                StaticSize((block_count * threads_per_block,)),
+                                                ice_args...)
+    else
+        ice_loop! = _p3_ice_tendencies_compacted_kernel!(ice_dev, StaticSize((threads_per_block,)),
+                                                         StaticSize((block_count * threads_per_block,)))
+        ice_loop!(ice_args...)
+    end
+    return nothing
 end
 
 function AM.compute_microphysical_tendencies!(p3::P3, model)
@@ -1010,8 +1075,9 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
         warm_tendencies = p3_warm_tendency_fields(model.timestepper.Gⁿ, p3)
         warm_stage = AM.StageStart(model, fields -> p3_warm_tendency_fields(fields, p3))
         warm_fields = p3_warm_microphysical_fields(p3, μ)
+        mode = p3_ice_dispatch_mode()
 
-        if haskey(μ, :ice_active_warps)
+        if mode === :compacted && haskey(μ, :ice_active_warps)
             fill!(μ.ice_active_count, Int32(0))
             warm_dev = Utils.kernel_backend(arch, grid, _p3_warm_tendencies_compact_kernel!)
             padded_x_size = P3_WARP_SIZE * cld(grid.Nx, P3_WARP_SIZE)
@@ -1028,14 +1094,28 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             threads_per_block = P3_WARP_SIZE * warps_per_block
             block_count = cld(maximum_warps, warps_per_block)
             ice_dev = Utils.kernel_backend(arch, grid, _p3_ice_tendencies_compacted_kernel!)
-            ice_loop! = _p3_ice_tendencies_compacted_kernel!(ice_dev, StaticSize((threads_per_block,)),
-                                                             StaticSize((block_count * threads_per_block,)))
+            ice_args = convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
+                                                tendency_fields, stage, microphysical_fields,
+                                                model.formulation, model.dynamics, grid,
+                                                model.thermodynamic_constants, kernel_p3, ρ_field,
+                                                temperature_field, vertical_velocity, condensation_fields))
             with_p3_l2_persistence(arch, kernel_p3) do
-                ice_loop!(convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
-                                                   tendency_fields, stage, microphysical_fields,
-                                                   model.formulation, model.dynamics, grid,
-                                                   model.thermodynamic_constants, kernel_p3, ρ_field,
-                                                   temperature_field, vertical_velocity, condensation_fields))...)
+                launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args)
+            end
+        elseif mode === :sparse_warp && haskey(μ, :ice_warp_mask)
+            AM.reset_warp_mask!(μ.ice_warp_mask)
+            launch!(arch, grid, :xyz, _p3_warm_tendencies_sparse_warp_kernel!,
+                    μ.ice_warp_mask, warm_tendencies, warm_stage, warm_fields,
+                    model.formulation, model.dynamics, grid, model.thermodynamic_constants,
+                    warm_only_p3(p3), ρ_field, temperature_field, vertical_velocity,
+                    condensation_fields; workgroup = Val((P3_WARP_SIZE, 4)))
+
+            with_p3_l2_persistence(arch, kernel_p3) do
+                launch!(arch, grid, :xyz, _p3_ice_tendencies_sparse_warp_kernel!,
+                        μ.ice_warp_mask, tendency_fields, stage, microphysical_fields,
+                        model.formulation, model.dynamics, grid, model.thermodynamic_constants,
+                        kernel_p3, ρ_field, temperature_field, vertical_velocity,
+                        condensation_fields; workgroup = Val((P3_WARP_SIZE, 4)))
             end
         else
             launch!(arch, grid, :xyz, _p3_warm_tendencies_kernel!,

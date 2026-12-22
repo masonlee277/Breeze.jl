@@ -256,54 +256,57 @@ unless `precipitation_boundary_condition = ImpenetrableBoundaryCondition()`; the
 is held at zero so nothing sediments in from above the model top.
 """
 function AM.materialize_microphysical_fields(p3::P3, grid, bcs)
-    # Create all prognostic fields
-    ρqᶜˡ = CenterField(grid)  # Cloud liquid
-    ρqʳ  = CenterField(grid)  # Rain mass
-    ρnʳ  = CenterField(grid)  # Rain number
-    ρqⁱ  = CenterField(grid)  # Ice mass
-    ρnⁱ  = CenterField(grid)  # Ice number
-    ρqᶠ  = CenterField(grid)  # Rime mass
-    ρbᶠ  = CenterField(grid)  # Rime volume
-    ρqʷⁱ = CenterField(grid)  # Liquid on ice
+    tier_b = AM.tier_b_field_layout()
+    use_vmm = AM.vmm_sel48_enabled()
 
-    # Diagnostic mixing ratio / number-concentration fields
-    # (updated each step in update_microphysical_auxiliaries!, matching the Kessler pattern)
-    qᶜˡ = CenterField(grid)  # Cloud liquid specific humidity [kg/kg]
-    qʳ  = CenterField(grid)  # Rain specific humidity [kg/kg]
-    nʳ  = CenterField(grid)  # Rain number concentration [kg⁻¹]
-    qⁱ  = CenterField(grid)  # Ice specific humidity [kg/kg]
-    nⁱ  = CenterField(grid)  # Ice number concentration [kg⁻¹]
-    qᶠ  = CenterField(grid)  # Rime mass mixing ratio [kg/kg]
-    bᶠ  = CenterField(grid)  # Rime volume [m³/kg]
-    qʷⁱ = CenterField(grid)  # Liquid water on ice [kg/kg]
+    # Prognostic microphysical densities (Selective Tier-B+ layout and Sel-48 VMM eligible)
+    prognostics = AM.with_gpu_field_layout(tier_b; compressed = use_vmm) do
+        (; ρqᶜˡ = CenterField(grid),  # Cloud liquid
+           ρqʳ  = CenterField(grid),  # Rain mass
+           ρnʳ  = CenterField(grid),  # Rain number
+           ρqⁱ  = CenterField(grid),  # Ice mass
+           ρnⁱ  = CenterField(grid),  # Ice number
+           ρqᶠ  = CenterField(grid),  # Rime mass
+           ρbᶠ  = CenterField(grid),  # Rime volume
+           ρqʷⁱ = CenterField(grid))  # Liquid on ice
+    end
+
+    # Diagnostic mixing ratios / number concentrations (keep default layout; Sel-48 VMM eligible)
+    diagnostics = AM.with_gpu_field_layout(:default; compressed = use_vmm) do
+        (; qᶜˡ = CenterField(grid),  # Cloud liquid specific humidity [kg/kg]
+           qʳ  = CenterField(grid),  # Rain specific humidity [kg/kg]
+           nʳ  = CenterField(grid),  # Rain number concentration [kg⁻¹]
+           qⁱ  = CenterField(grid),  # Ice specific humidity [kg/kg]
+           nⁱ  = CenterField(grid),  # Ice number concentration [kg⁻¹]
+           qᶠ  = CenterField(grid),  # Rime mass mixing ratio [kg/kg]
+           bᶠ  = CenterField(grid),  # Rime volume [m³/kg]
+           qʷⁱ = CenterField(grid))  # Liquid water on ice [kg/kg]
+    end
 
     # Diagnostic field for vapor
     qᵛ = CenterField(grid)
 
-    # Sedimentation velocity fields, diagnosed once per RK-stage tendency evaluation. The
-    # scalar flux divergence reads them at the cell's z-Face, so they live at (Center, Center,
-    # Face), with the bottom face written by the diagnosing kernel rather than by halo filling
-    # and an impenetrable top holding w = 0 so nothing falls in through the model top.
-    wᶜˡ = AM.sedimentation_velocity_field(grid)  # Cloud mass-weighted terminal velocity
-    wʳ = AM.sedimentation_velocity_field(grid)   # Rain mass-weighted terminal velocity
-    wⁿʳ = AM.sedimentation_velocity_field(grid)  # Rain number-weighted terminal velocity
-    wⁱ = AM.sedimentation_velocity_field(grid)   # Ice mass-weighted terminal velocity
-    wⁿⁱ = AM.sedimentation_velocity_field(grid)  # Ice number-weighted terminal velocity
+    # Sedimentation velocity fields (Selective Tier-B+ layout and Sel-48 VMM eligible)
+    fall_speeds = AM.with_gpu_field_layout(tier_b; compressed = use_vmm) do
+        (; wᶜˡ = AM.sedimentation_velocity_field(grid),  # Cloud mass-weighted terminal velocity
+           wʳ  = AM.sedimentation_velocity_field(grid),  # Rain mass-weighted terminal velocity
+           wⁿʳ = AM.sedimentation_velocity_field(grid),  # Rain number-weighted terminal velocity
+           wⁱ  = AM.sedimentation_velocity_field(grid),  # Ice mass-weighted terminal velocity
+           wⁿⁱ = AM.sedimentation_velocity_field(grid))  # Ice number-weighted terminal velocity
+    end
 
     # Hallett–Mossop uses the temperature at the lowest active atmospheric cell.
     # Store one value per column rather than assuming that local k=1 is active.
     surface_temperature = Field{Center, Center, Nothing}(grid)
 
-    fields = (; ρqᶜˡ, ρqʳ, ρnʳ, ρqⁱ, ρnⁱ, ρqᶠ, ρbᶠ, ρqʷⁱ,
-                qᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, qᵛ,
-                wᶜˡ, wʳ, wⁿʳ, wⁱ, wⁿⁱ,
-                surface_temperature)
+    fields = merge(prognostics, diagnostics, (; qᵛ), fall_speeds, (; surface_temperature))
 
     return merge(fields,
                  cloud_number_fields(p3.aerosol, grid),
                  aerosol_fields(p3.aerosol, grid),
                  vapor_excess_fields(p3.process_rates, grid),
-                 p3_ice_compaction_workspace(p3, grid))
+                 p3_ice_dispatch_workspace(p3, grid),
+                 p3_sedimentation_workspace(p3, grid))
 end
 
 const P3_WARP_SIZE = 32
@@ -326,41 +329,127 @@ function p3_supports_warp_compaction(grid)
            Int64(warps_x) * Int64(Ny) * Int64(Nz) <= typemax(Int32)
 end
 
-function p3_ice_compaction_workspace(p3::P3, grid)
-    if p3.process_rates isa ProcessRate{<:Any, DiagnosticVaporExcess} && p3_supports_warp_compaction(grid)
+function p3_supports_sparse_warp_mask(grid)
+    arch = child_architecture(grid.architecture)
+    arch isa ReactantState && return false
+    supports_warp_compaction(arch) && (grid.Nx % P3_WARP_SIZE != 0) && return false
+    isregional(grid) && return false
+    isnothing(get_active_cells_map(grid, Val(:xyz))) || return false
+    Utils.worksize(grid) == size(grid) || return false
+    return true
+end
+
+function p3_ice_dispatch_workspace(p3::P3, grid)
+    p3.process_rates isa ProcessRate{<:Any, DiagnosticVaporExcess} || return (;)
+    mode = p3_ice_dispatch_mode()
+    if mode === :compacted && p3_supports_warp_compaction(grid)
         Nx, Ny, Nz = size(grid)
         maximum_warps = cld(Nx, P3_WARP_SIZE) * Ny * Nz
         ArrayType = array_type(child_architecture(grid.architecture))
         ice_active_warps = ArrayType{Tuple{UInt32, UInt32}}(undef, maximum_warps)
         ice_active_count = fill!(ArrayType{Int32}(undef, 1), Int32(0))
         return (; ice_active_warps, ice_active_count)
+    elseif mode === :sparse_warp && p3_supports_sparse_warp_mask(grid)
+        return (; ice_warp_mask = AM.allocate_warp_mask(grid.architecture, grid))
     end
     return (;)
 end
 
-@inline AM.microphysical_model_fields(::P3, μ) = Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count)})
+function p3_sedimentation_workspace(p3::P3, grid)
+    if sparse_warp_sedimentation() && p3_supports_sparse_warp_mask(grid)
+        return (; sedimentation_active_warps = AM.allocate_warp_mask(grid.architecture, grid))
+    end
+    return (;)
+end
+
+@inline AM.microphysical_model_fields(::P3, μ) =
+    Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps)})
+
+@inline AM.sedimentation_active_warps(::P3, μ) = get(μ, :sedimentation_active_warps, nothing)
+@inline AM.supports_green_context_microphysics(::P3) = true
+@inline AM.should_flush_p3_subfloor(::P3) = p3_floor_flush()
+
+@inline flush_cloud_number!(μ, ::Nothing, i, j, k, zero_density) = nothing
+@inline flush_cloud_number!(μ, ::AerosolActivation, i, j, k, zero_density) = (@inbounds μ.ρnᶜˡ[i, j, k] = zero_density; nothing)
+
+@inline function AM.flush_p3_subfloor!(i, j, k, p3::P3, μ, ρqᵛ, ρ, ::Val{true})
+    zero_density = zero(ρ)
+    threshold = ρ * convert(typeof(ρ), p3.minimum_mass_mixing_ratio)
+    @inbounds begin
+        cloud_mass = μ.ρqᶜˡ[i, j, k]
+        flush_cloud = (cloud_mass > zero_density) & (cloud_mass < threshold)
+        rain_mass = μ.ρqʳ[i, j, k]
+        flush_rain = (rain_mass > zero_density) & (rain_mass < threshold)
+        ice_mass = μ.ρqⁱ[i, j, k] + μ.ρqʷⁱ[i, j, k]
+        flush_ice = (ice_mass > zero_density) & (ice_mass < threshold)
+        flushed_mass = ifelse(flush_cloud, cloud_mass, zero_density) +
+                       ifelse(flush_rain,  rain_mass,  zero_density) +
+                       ifelse(flush_ice,   ice_mass,   zero_density)
+        flushed_mass > zero_density && (ρqᵛ[i, j, k] += flushed_mass)
+        if flush_cloud
+            μ.ρqᶜˡ[i, j, k] = zero_density
+            flush_cloud_number!(μ, p3.aerosol, i, j, k, zero_density)
+        end
+        if flush_rain
+            μ.ρqʳ[i, j, k] = zero_density
+            μ.ρnʳ[i, j, k] = zero_density
+        end
+        if flush_ice
+            μ.ρqⁱ[i, j, k]  = zero_density
+            μ.ρqʷⁱ[i, j, k] = zero_density
+            μ.ρnⁱ[i, j, k]  = zero_density
+            μ.ρqᶠ[i, j, k]  = zero_density
+            μ.ρbᶠ[i, j, k]  = zero_density
+        end
+    end
+    return nothing
+end
 
 # Type dispatch fixes the optional field set at compile time for GPU kernels.
 @inline cloud_number_fields(::Nothing, grid) = (;)
 
-@inline cloud_number_fields(::AerosolActivation, grid) =
-    (; ρnᶜˡ = CenterField(grid),                   # Cloud number density [1/m³]
-     nᶜˡ = CenterField(grid),                      # Cloud number concentration [kg⁻¹]
-     wⁿᶜˡ = AM.sedimentation_velocity_field(grid)) # Cloud number-weighted terminal velocity
+function cloud_number_fields(::AerosolActivation, grid)
+    tier_b = AM.tier_b_field_layout()
+    use_vmm = AM.vmm_sel48_enabled()
+    ρnᶜˡ, wⁿᶜˡ = AM.with_gpu_field_layout(tier_b; compressed = use_vmm) do
+        CenterField(grid), AM.sedimentation_velocity_field(grid)
+    end
+    nᶜˡ = AM.with_gpu_field_layout(:default; compressed = use_vmm) do
+        CenterField(grid)
+    end
+    return (; ρnᶜˡ, nᶜˡ, wⁿᶜˡ)
+end
 
 @inline aerosol_fields(::Nothing, grid) = (;)
 @inline aerosol_fields(::AerosolActivation{<:Any, false}, grid) = (;)
 
-@inline aerosol_fields(::AerosolActivation{<:Any, true}, grid) =
-    (; ρnᵃ = CenterField(grid),         # Unactivated aerosol number density [1/m³]
-     nᵃ = CenterField(grid))            # Unactivated aerosol [kg⁻¹]
+function aerosol_fields(::AerosolActivation{<:Any, true}, grid)
+    tier_b = AM.tier_b_field_layout()
+    use_vmm = AM.vmm_sel48_enabled()
+    ρnᵃ = AM.with_gpu_field_layout(tier_b; compressed = use_vmm) do
+        CenterField(grid)
+    end
+    nᵃ = AM.with_gpu_field_layout(:default; compressed = use_vmm) do
+        CenterField(grid)
+    end
+    return (; ρnᵃ, nᵃ)
+end
 
 # Prognostic vapor excess, off by default. With the switch off every rate that
 # would touch `δqᵛ⁺ˡ` is gated to zero, so the prognostic carries no information.
 @inline vapor_excess_fields(::ProcessRate{FT, DiagnosticVaporExcess}, grid) where FT = (;)
 
-@inline vapor_excess_fields(::ProcessRate{FT, PrognosticVaporExcess}, grid) where FT =
-    (; ρδqᵛ⁺ˡ = CenterField(grid), δqᵛ⁺ˡ = CenterField(grid))
+function vapor_excess_fields(::ProcessRate{FT, PrognosticVaporExcess}, grid) where FT
+    tier_b = AM.tier_b_field_layout()
+    use_vmm = AM.vmm_sel48_enabled()
+    ρδqᵛ⁺ˡ = AM.with_gpu_field_layout(tier_b; compressed = use_vmm) do
+        CenterField(grid)
+    end
+    δqᵛ⁺ˡ = AM.with_gpu_field_layout(:default; compressed = use_vmm) do
+        CenterField(grid)
+    end
+    return (; ρδqᵛ⁺ˡ, δqᵛ⁺ˡ)
+end
 
 #####
 ##### Gridless MicrophysicalState construction
@@ -544,7 +633,8 @@ end
 # dispatch that GPU compilers cannot resolve. Instead, directly constructs
 # P3MicrophysicalState from @inbounds field access and delegates to
 # update_microphysical_auxiliaries!.
-@inline function AM.update_microphysical_fields!(μ, i, j, k, grid, p3::P3, ρ, 𝒰, constants)
+@inline function AM.update_microphysical_fields!(μ, i, j, k, grid, p3::P3, ρ, 𝒰, constants,
+                                                 sedimentation_mask = nothing)
     @inbounds begin
         # TODO: thread real velocities here once AM.update_microphysical_fields!
         # signature carries them. ℳ.w == 0 is acceptable in this auxiliary path because
@@ -554,7 +644,7 @@ end
         # in the tendency kernel.
         velocities = (u = ZeroField(), v = ZeroField(), w = ZeroField())
         ℳ = AM.grid_microphysical_state(i, j, k, grid, p3, μ, ρ, 𝒰, velocities)
-        AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, p3, ℳ, ρ, 𝒰, constants)
+        AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, p3, ℳ, ρ, 𝒰, constants, sedimentation_mask)
     end
     return nothing
 end
@@ -585,7 +675,8 @@ The diagnostic `qᵛ` field is updated from the thermodynamic state.
 # `compute_microphysical_tendencies!` evaluates them from the current state with an
 # adiabatic-only driver, which also keeps ~1000 lines of P3 process physics out of this
 # kernel. The fall-speed path is small by comparison.
-@inline function AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, p3::P3, ℳ::P3MicrophysicalState, ρ, 𝒰, constants)
+@inline function AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, p3::P3, ℳ::P3MicrophysicalState, ρ, 𝒰, constants,
+                                                      sedimentation_mask = nothing)
     @inbounds μ.qᵛ[i, j, k]  = 𝒰.moisture_mass_fractions.vapor
     @inbounds μ.qᶜˡ[i, j, k] = ℳ.qᶜˡ
     @inbounds μ.qʳ[i, j, k]  = ℳ.qʳ
@@ -600,7 +691,7 @@ The diagnostic `qᵛ` field is updated from the thermodynamic state.
     write_cloud_number_diagnostic!(μ, i, j, k, grid, p3.aerosol, ℳ)
     write_aerosol_diagnostic!(μ, i, j, k, grid, p3.aerosol, ℳ)
     write_vapor_excess_diagnostic!(μ, i, j, k, grid, p3.process_rates, ℳ)
-    p3_compute_fall_speeds!(μ, i, j, k, p3, ρ, ℳ, 𝒰, constants)
+    p3_compute_fall_speeds!(μ, i, j, k, grid, p3, ρ, ℳ, 𝒰, constants, sedimentation_mask)
 
     return nothing
 end
@@ -910,10 +1001,24 @@ end
     return nothing
 end
 
+@inline mark_p3_sedimentation_warps!(::Nothing, i, j, k, grid, p3, result) = nothing
+
+@inline function mark_p3_sedimentation_warps!(sedimentation_mask, i, j, k, grid, p3, result)
+    has_fall_speed = (result.𝕎ᶜˡ != 0) | (result.𝕎ʳ != 0) | (result.𝕎ⁱ != 0)
+    open_bottom = AM.bottom_sedimentation_velocity(p3.precipitation_boundary_condition, one(result.𝕎ᶜˡ)) != 0
+    active_here = ifelse(k == 1, open_bottom & has_fall_speed, has_fall_speed)
+    AM.mark_warp_active!(sedimentation_mask, i, j, k, grid.Nx, grid.Ny, active_here)
+    if k > 1
+        AM.mark_warp_active!(sedimentation_mask, i, j, k - 1, grid.Nx, grid.Ny, has_fall_speed)
+    end
+    return nothing
+end
+
 # The caller supplies `ℳ` rather than a grid and velocities: `update_microphysical_auxiliaries!`
 # has already built the state for this cell, so rebuilding it here would repeat the whole
 # `grid_microphysical_state` read for nothing.
-@inline function p3_compute_fall_speeds!(μ, i, j, k, p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)
+@inline function p3_compute_fall_speeds!(μ, i, j, k, grid, p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants,
+                                         sedimentation_mask = nothing)
     FT = typeof(ρ)
     if !(FT <: Base.IEEEFloat)
         properties = p3_fall_speed_properties(p3, ρ, ℳ, 𝒰, constants)
@@ -954,7 +1059,9 @@ end
     end
 
     result = P3FallSpeedResult{FT}(𝕎ᶜˡ, 𝕎ⁿᶜˡ, 𝕎ʳ, 𝕎ⁿʳ, 𝕎ⁱ, 𝕎ⁿⁱ)
-    return write_p3_fall_speeds!(μ, i, j, k, p3, result)
+    write_p3_fall_speeds!(μ, i, j, k, p3, result)
+    mark_p3_sedimentation_warps!(sedimentation_mask, i, j, k, grid, p3, result)
+    return nothing
 end
 
 #####

@@ -391,13 +391,22 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
 
     # Factored once per stage; the substeps solve by substitution. The column solvers are sized by the
     # region they solve on, so one is built per region.
-    vertical_solver = construct_regionally(acoustic_vertical_solver, grid)
+    tier_a_layout = AtmosphereModels.tier_a_field_layout()
+    vertical_solver = AtmosphereModels.with_gpu_field_layout(tier_a_layout; compressed = false) do
+        construct_regionally(acoustic_vertical_solver, grid)
+    end
 
     vertical_velocity_cache = cache_advecting_state ? ZFaceField(grid) : nothing
     density_cache = cache_advecting_state ? CenterField(grid) : nothing
     time_averaged_vertical_velocity_cache = ZFaceField(grid)
     # The coefficients of the model's implicit solver (`implicit_diffusion_solver`), in a factorized solver of its own
-    implicit_advection_solver = cache_advecting_state ? construct_regionally(factorized_implicit_solver, grid) : nothing
+    implicit_advection_solver = if cache_advecting_state
+        AtmosphereModels.with_gpu_field_layout(tier_a_layout; compressed = false) do
+            construct_regionally(factorized_implicit_solver, grid)
+        end
+    else
+        nothing
+    end
     seam_face_velocities = seam_face_velocity_storage(grid)
     graph_cache = acoustic_graph_cache(grid)
 

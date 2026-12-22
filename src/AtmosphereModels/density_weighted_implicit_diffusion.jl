@@ -439,16 +439,20 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     grid = model.grid
     microphysics = sedimentation_microphysics(model.microphysics)
     microphysical_fields = sedimentation_microphysical_fields(model.microphysics, model.microphysical_fields)
+    sedimentation_mask = sedimentation_active_warps(model.microphysics, model.microphysical_fields)
+    workgroup = isnothing(sedimentation_mask) ? nothing : Val((32, 4))
     launch!(grid.architecture, grid, :xyz, _add_sedimentation_tendency!,
             G, grid, condensates, tracer_transport_velocity, model.formulation, model.dynamics,
             model.thermodynamic_constants, microphysics, microphysical_fields,
-            specific_prognostic_moisture(model), model.temperature)
+            specific_prognostic_moisture(model), model.temperature, sedimentation_mask; workgroup)
     return nothing
 end
 
 @kernel function _add_sedimentation_tendency!(G, grid, condensates, wᵗ, formulation, dynamics, constants,
-                                              microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
+                                              microphysics, microphysical_fields, specific_prognostic_moisture,
+                                              temperature, sedimentation_mask)
     i, j, k = @index(Global, NTuple)
+    warp_active(sedimentation_mask, i, j, k, grid.Nx, grid.Ny) || return nothing
     if !allow_sparse_branches(eltype(G)) || has_sedimentation_velocity(i, j, k, condensates)
         @inbounds G[i, j, k] += sedimentation_tendency(i, j, k, grid, condensates, wᵗ, formulation, dynamics, constants,
                                                        microphysics, microphysical_fields, specific_prognostic_moisture,

@@ -173,7 +173,7 @@ end
 # Copy `src` into `dst`, halos included. `set!` would not do: under Reactant it copies interiors only.
 # TODO: replace with `copyto!(dst, src)` once CliMA/Oceananigans.jl#6439 is released, which copies
 # multi-region fields region by region.
-copy_parent!(dst, src) = @apply_regionally copyto!(parent(dst), parent(src))
+copy_parent!(dst, src) = @apply_regionally cow_copy_parent_array!(parent(dst), parent(src))
 
 #####
 ##### The conservation of mass on a Yin-Yang grid

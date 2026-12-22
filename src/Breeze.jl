@@ -341,12 +341,35 @@ using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
 include("kernel_compile_hints.jl")
 
-function parse_p3_l2_pin_env()
-    raw = get(ENV, "BREEZE_PIN_P3_L2", "")
+function parse_toggle_env(name::String, default::Bool = false)
+    raw = get(ENV, name, "")
     normalized = lowercase(strip(raw))
-    normalized in ("", "0", "false", "no", "off") && return false
+    isempty(normalized) && return default
+    normalized in ("0", "false", "no", "off") && return false
     normalized in ("1", "true", "yes", "on") && return true
-    throw(ArgumentError("BREEZE_PIN_P3_L2 must be a boolean value, got $(repr(raw))"))
+    throw(ArgumentError("$name must be a boolean value, got $(repr(raw))"))
+end
+
+function parse_p3_ice_dispatch_env()
+    raw = lowercase(strip(get(ENV, "BREEZE_P3_ICE_DISPATCH", "compacted")))
+    isempty(raw) && return :compacted
+    mode = Symbol(raw)
+    mode in (:compacted, :sparse_warp, :dense) && return mode
+    throw(ArgumentError("BREEZE_P3_ICE_DISPATCH must be compacted, sparse_warp, or dense, got $(repr(raw))"))
+end
+
+function parse_colblk_layout_env()
+    raw = lowercase(strip(get(ENV, "BREEZE_COLBLK_LAYOUT", "off")))
+    isempty(raw) && return :off
+    mode = Symbol(raw)
+    mode in (:off, :tier_a, :tier_b) && return mode
+    throw(ArgumentError("BREEZE_COLBLK_LAYOUT must be off, tier_a, or tier_b, got $(repr(raw))"))
+end
+
+function parse_vmm_sel48_env()
+    default = isdefined(Oceananigans.Grids, :vmm_compress_mode) &&
+              (getfield(Oceananigans.Grids, :vmm_compress_mode)() in (:sel48, :sel72, :all))
+    return parse_toggle_env("BREEZE_VMM_SEL48", default)
 end
 
 function __init__()
@@ -357,7 +380,18 @@ function __init__()
     time_step_enabled = CompressibleEquations.parse_capture_env(
         get(ENV, "BREEZE_CAPTURE_TIME_STEP", "false"), "BREEZE_CAPTURE_TIME_STEP")
     TimeSteppers.capture_time_step!(time_step_enabled)
-    Microphysics.PredictedParticleProperties.pin_p3_l2!(parse_p3_l2_pin_env())
+
+    p3_mod = Microphysics.PredictedParticleProperties
+    p3_mod.pin_p3_l2!(parse_toggle_env("BREEZE_PIN_P3_L2", false))
+    p3_mod.p3_floor_flush!(parse_toggle_env("BREEZE_P3_FLOOR_FLUSH", false))
+    p3_mod.sparse_warp_sedimentation!(parse_toggle_env("BREEZE_SPARSE_WARP_SED", false))
+    p3_mod.p3_ice_dispatch_mode!(parse_p3_ice_dispatch_env())
+    p3_mod.p3_clc_worksteal!(parse_toggle_env("BREEZE_P3_CLC_WORKSTEAL", false))
+
+    AtmosphereModels.green_context_enabled!(parse_toggle_env("BREEZE_GREEN_CTX", false))
+    AtmosphereModels.cow_scalar_swap!(parse_toggle_env("BREEZE_COW_SCALAR_SWAP", false))
+    AtmosphereModels.colblk_layout_mode!(parse_colblk_layout_env())
+    AtmosphereModels.vmm_sel48_enabled!(parse_vmm_sel48_env())
     return nothing
 end
 

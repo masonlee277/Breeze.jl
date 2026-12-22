@@ -50,10 +50,141 @@ TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendenc
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies)
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, stage_prep! = nothing) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, stage_prep!)
 
-function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
+function use_green_context_update(model, callbacks, compute_tendencies)
+    compute_tendencies || return false
+    green_context_enabled() || return false
+    supports_green_context_microphysics(model.microphysics) || return false
+    scalar_tendencies_in_update_state(model.timestepper) || return false
+    isregional(model.grid) && return false
+    child_architecture(model.grid.architecture) isa ReactantState && return false
+    any(callback -> callback.callsite isa TendencyCallsite, callbacks) && return false
+    return true
+end
+
+function can_defer_closure_fields(model)
+    (model.closure isa AbstractArray && isnothing(model.closure_fields)) && return false
+    isnothing(model.closure) && return false
+    has_zero_explicit_scalar_diffusion(model.closure, model.moisture_density) || return false
+    return all(name -> has_zero_explicit_scalar_diffusion(model.closure, model.microphysical_fields[name]),
+               prognostic_field_names(model.microphysics))
+end
+
+function update_subset_limiters!(advection::NamedTuple{names}, model::AtmosphereModel) where names
+    isempty(names) && return nothing
+    reconstructed = reconstructed_fields(model, advection)
+    return update_grouped_bounds_preserving_limiters!(map(Val, names), values(advection), values(reconstructed), model)
+end
+
+function specific_microphysical_scalar_fields(model)
+    density_names = prognostic_field_names(model.microphysics)
+    specific_names = map(specific_field_name, density_names)
+    specific_fields = map(name -> model.microphysical_fields[name], specific_names)
+    return NamedTuple{density_names}(specific_fields)
+end
+
+function compute_non_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
+    moist_name = moisture_prognostic_name(model.microphysics)
+    micro_scalars = specific_microphysical_scalar_fields(model)
+    all_names = (map(Val, keys(micro_scalars))..., Val(moist_name))
+    all_fields = (values(micro_scalars)..., specific_prognostic_moisture(model))
+    launch_grouped_scalar_tendencies!(all_names, all_fields, compute_scalar_tendency!, Val(false),
+                                      model, model_fields, advecting_velocities)
+    return nothing
+end
+
+@inline launch_each_tracer_tendency!(::Tuple{}, ::Tuple{}, ::Val, model, model_fields, advecting_velocities) = nothing
+
+@inline function launch_each_tracer_tendency!(names::Tuple, fields::Tuple, ::Val{id}, model, model_fields, advecting_velocities) where id
+    launch_single_scalar_tendency!(first(names), Val(id), first(fields), compute_scalar_tendency!, Val(false),
+                                   model, model_fields, advecting_velocities)
+    return launch_each_tracer_tendency!(Base.tail(names), Base.tail(fields), Val(id + 1), model, model_fields, advecting_velocities)
+end
+
+function compute_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
+    isempty(model.tracers) && return nothing
+    start_id = Val(3 + length(prognostic_field_names(model.microphysics)))
+    launch_each_tracer_tendency!(map(Val, keys(model.tracers)), values(model.tracers), start_id,
+                                 model, model_fields, advecting_velocities)
+    return nothing
+end
+
+function compute_closure_fields_and_halos!(model)
+    if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
+        @apply_regionally compute_horizontally_extended_closure_fields!(model)
+        fill_halo_regions!(model.closure_fields; only_local_halos=true)
+    end
+    return nothing
+end
+
+function run_green_context_hbm_branch!(model, model_fields, advecting_velocities, thermodynamic_args,
+                                       tracer_vertical_velocity, defer_closure, stage_prep!)
+    defer_closure && compute_closure_fields_and_halos!(model)
+    if !isempty(model.tracers)
+        tracer_advection = NamedTuple{keys(model.tracers)}(model.advection)
+        update_subset_limiters!(tracer_advection, model)
+        compute_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
+        tracer_specific_to_density!(model)
+    end
+    compute_thermodynamic_tendency!(model, thermodynamic_args, tracer_vertical_velocity)
+    compute_dynamics_tendency!(model)
+    isnothing(stage_prep!) || stage_prep!(model)
+    return nothing
+end
+
+function update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!)
+    fix_negative_moisture!(model)
+    Oceananigans.Models.update_model_field_time_series!(model, model.clock)
+
+    compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true)
+    tracer_density_to_specific!(model)
+
+    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    fill_density = !continuity_density_is_prognostic(model.dynamics)
+    defer_closure = can_defer_closure_fields(model)
+    compute_auxiliary_variables!(model; fill_momentum = false, fill_density,
+                                 compute_thermodynamics = false, compute_closure = !defer_closure)
+    update_boundary_conditions!(prognostic_fields(model), model)
+    update_radiation_fluxes!(model.radiation, model)
+    compute_forcings!(model)
+
+    for callback in callbacks
+        callback.callsite isa UpdateStateCallsite && callback(model)
+    end
+
+    # Pre-fork: adaptive timesteps, non-tracer limiters, and P3 scalar advection
+    update_each_adaptive_timestep!(values(model.advection), model)
+    non_tracer_advection = Base.structdiff(model.advection, typeof(model.tracers))
+    update_subset_limiters!(non_tracer_advection, model)
+
+    model_fields = fields(model)
+    advecting_velocities = transport_velocities(model)
+    compute_non_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
+
+    arch = model.grid.architecture
+    green_context = green_context_handle(model.timestepper)
+    thermodynamic_args = scalar_tendency_arguments(model, model_fields, thermodynamic_transport_velocities(model))
+    tracer_vertical_velocity = advecting_velocities.w
+
+    compute_branch = () -> compute_microphysical_tendencies!(model)
+    hbm_branch = () -> run_green_context_hbm_branch!(model, model_fields, advecting_velocities,
+                                                     thermodynamic_args, tracer_vertical_velocity,
+                                                     defer_closure, stage_prep!)
+    fork_join_green_context!(compute_branch, hbm_branch, arch, green_context)
+
+    # Post-join: tail-release momentum tendencies on all SMs
+    compute_momentum_tendencies!(model, model_fields)
+    return nothing
+end
+
+function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
+                                  compute_tendencies, stage_prep! = nothing)
+    if use_green_context_update(model, callbacks, compute_tendencies)
+        return update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!)
+    end
+
     fix_negative_moisture!(model)  # fix negative moisture from advection
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -83,6 +214,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
     compute_tendencies && compute_tendencies!(model, callbacks)
 
     tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
+    isnothing(stage_prep!) || stage_prep!(model)
 
     return nothing
 end
@@ -462,7 +594,7 @@ Compute auxiliary model variables:
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
 function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true,
-                                      compute_thermodynamics = true)
+                                      compute_thermodynamics = true, compute_closure = true)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
     compute_velocities!(model; fill_momentum, fill_density)
 
@@ -476,11 +608,7 @@ function compute_auxiliary_variables!(model; fill_momentum = true, fill_density 
     # field-less closures (a per-column ensemble of e.g. `VerticalScalarDiffusivity`, for which
     # `closure_fields === nothing`); there is nothing to compute or fill, so skip it. Field-carrying
     # closure arrays (e.g. CATKE) have non-`nothing` closure fields and are handled as usual.
-    if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
-        # Oceananigans closures launch on `model.grid`, so a multi-region model computes them region by region
-        @apply_regionally compute_horizontally_extended_closure_fields!(model)
-        fill_halo_regions!(model.closure_fields; only_local_halos=true)
-    end
+    compute_closure && compute_closure_fields_and_halos!(model)
 
     # TODO: should we mask the auxiliary variables? They can also be masked in the kernel
 
@@ -500,27 +628,43 @@ end
 
 function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel; compute_total_density = false)
     diagnose_ρ = (compute_total_density && needs_total_density_diagnosis(model.dynamics)) ? Val(true) : Val(false)
-    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ)
+    flush = should_flush_p3_subfloor(model.microphysics) ? Val(true) : Val(false)
+    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ, flush)
 end
 
-function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val)
+function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, specific_moisture,
+                                                   formulation, dynamics, constants, microphysics,
+                                                   μ_fields, moisture_density, diagnose_ρ, flush,
+                                                   sedimentation_mask, workgroup)
+    launch!(arch, grid, :xyz, _compute_auxiliary_thermodynamic_variables!,
+            temperature, specific_moisture, formulation, dynamics, grid, constants,
+            microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask;
+            workgroup)
+    return nothing
+end
+
+function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val, flush::Val = Val(false))
     grid = model.grid
     arch = grid.architecture
 
     μ_fields = microphysical_model_fields(model.microphysics, model.microphysical_fields)
+    sedimentation_mask = sedimentation_active_warps(model.microphysics, model.microphysical_fields)
+    reset_warp_mask!(sedimentation_mask)
+    workgroup = isnothing(sedimentation_mask) ? nothing : Val((32, 4))
 
-    @apply_regionally launch!(arch, grid, :xyz,
-                              _compute_auxiliary_thermodynamic_variables!,
-                              model.temperature,
-                              specific_prognostic_moisture(model),
-                              model.formulation,
-                              model.dynamics,
-                              grid,
-                              model.thermodynamic_constants,
-                              model.microphysics,
-                              μ_fields,
-                              model.moisture_density,
-                              diagnose_ρ)
+    @apply_regionally launch_auxiliary_thermodynamic_variables!(arch, grid,
+                                                              model.temperature,
+                                                              specific_prognostic_moisture(model),
+                                                              model.formulation,
+                                                              model.dynamics,
+                                                              model.thermodynamic_constants,
+                                                              model.microphysics,
+                                                              μ_fields,
+                                                              model.moisture_density,
+                                                              diagnose_ρ,
+                                                              flush,
+                                                              sedimentation_mask,
+                                                              workgroup)
 
     # Batch newly-written diagnostic and auxiliary fields (including total_density when diagnosed here).
     diagnostic_microphysical_fields = Base.structdiff(μ_fields,
@@ -564,10 +708,13 @@ end
                                                              microphysics,
                                                              microphysical_fields,
                                                              moisture_density,
-                                                             diagnose_ρ)
+                                                             diagnose_ρ,
+                                                             flush,
+                                                             sedimentation_mask)
     i, j, k = @index(Global, NTuple)
 
     ρ = diagnose_total_density!(i, j, k, diagnose_ρ, dynamics, microphysics, moisture_density, microphysical_fields)
+    flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush)
     compute_auxiliary_thermodynamic_variables!(formulation, dynamics, i, j, k, grid)
 
     @inbounds begin
@@ -588,7 +735,7 @@ end
     𝒰₁ = maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ)
 
     update_microphysical_fields!(microphysical_fields, i, j, k, grid,
-                                 microphysics, ρ, 𝒰₁, constants)
+                                 microphysics, ρ, 𝒰₁, constants, sedimentation_mask)
 
     T = Thermodynamics.temperature(𝒰₁, constants)
     @inbounds temperature[i, j, k] = T

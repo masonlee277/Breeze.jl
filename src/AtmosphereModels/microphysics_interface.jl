@@ -967,6 +967,9 @@ end
     return nothing
 end
 
+@inline update_microphysical_fields!(μ, i, j, k, grid, microphysics, ρ, 𝒰, constants, sedimentation_mask) =
+    update_microphysical_fields!(μ, i, j, k, grid, microphysics, ρ, 𝒰, constants)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

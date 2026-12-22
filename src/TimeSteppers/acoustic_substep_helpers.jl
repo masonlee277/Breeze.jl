@@ -27,7 +27,8 @@ using Breeze.AtmosphereModels:
     add_scalar_tendency!,
     preloop_scalar_sources,
     tracer_density_to_specific!,
-    tracer_specific_to_density!
+    tracer_specific_to_density!,
+    prepare_cow_write!
 
 using Breeze.CompressibleEquations: CompressibleDynamics, RK3RHS, implicit_steps_in_place!,
                                      implicit_step_closures, implicit_step_scratch, needs_implicit_step,
@@ -167,6 +168,7 @@ function fused_scalar_substeps!(model, names, U⁰, velocities, implicit_solver,
         scheme = implicit_step_scheme(field_advection_scheme(model.advection, name))
         w = implicit_advection_velocities(model.dynamics, velocities, name,
                                           model.microphysics, model.microphysical_fields)
+        prepare_cow_write!(field; overwrite_mode = :full_interior)
         if can_fuse_rk3_rhs(rounding, u⁰, implicit_closure, field, tracer_index, scheme, w)
             return (field, tracer_index, scheme, w, RK3RHS(u⁰, Gⁿ[name], kernel_Δt))
         else
@@ -194,8 +196,10 @@ function explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
 
     foreach_name(names) do name_val
         name = unval(name_val)
+        field = prognostic[name]
+        prepare_cow_write!(field; overwrite_mode = :full_interior)
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, name_position(name, keys(prognostic)))
-        launch_rk3_substep!(rounding, arch, grid, prognostic[name], U⁰[name], Gⁿ[name], kernel_Δt, key)
+        launch_rk3_substep!(rounding, arch, grid, field, U⁰[name], Gⁿ[name], kernel_Δt, key)
     end
 
     return nothing

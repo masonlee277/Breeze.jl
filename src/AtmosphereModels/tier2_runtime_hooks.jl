@@ -1,0 +1,188 @@
+#####
+##### Opt-in runtime hooks for GPU field layouts, VMM tagging, sparse warp masks, CoW swaps, and green contexts
+#####
+
+using Oceananigans: instantiated_location
+using Oceananigans.Architectures: ReactantState, array_type, child_architecture
+using Oceananigans.Fields: Field
+using Oceananigans.Grids: Grids, offset_data
+using Oceananigans.Utils: Utils, StaticStridesOffsetArray, isregional, rewrap
+
+#####
+##### Scoped field layout and VMM compression hints
+#####
+
+const COLBLK_LAYOUT_MODE = Ref{Symbol}(:off)
+const VMM_SEL48_ENABLED = Ref{Bool}(false)
+
+colblk_layout_mode() = COLBLK_LAYOUT_MODE[]
+vmm_sel48_enabled() = VMM_SEL48_ENABLED[]
+
+function colblk_layout_mode!(mode::Symbol)
+    mode in (:off, :tier_a, :tier_b) || throw(ArgumentError("`BREEZE_COLBLK_LAYOUT` must be :off, :tier_a, or :tier_b, got $(repr(mode))"))
+    COLBLK_LAYOUT_MODE[] = mode
+    return mode
+end
+
+vmm_sel48_enabled!(enabled::Bool) = (VMM_SEL48_ENABLED[] = enabled)
+
+tier_a_field_layout() = COLBLK_LAYOUT_MODE[] in (:tier_a, :tier_b) ? :column_blocked : :default
+tier_b_field_layout() = COLBLK_LAYOUT_MODE[] === :tier_b ? :column_blocked : :default
+
+function with_gpu_field_layout(f::F, layout::Symbol; compressed::Bool = false) where F
+    if (layout !== :default || compressed) && isdefined(Grids, :with_field_layout)
+        return getfield(Grids, :with_field_layout)(f, layout; compressed)
+    end
+    return f()
+end
+
+#####
+##### Sparse warp activity masks (1 bit per 32-cell x-warp)
+#####
+
+@inline sparse_warp_index(i, j, k, Nx, Ny) = ((i - 1) >>> 5) + cld(Nx, 32) * ((j - 1) + Ny * (k - 1))
+
+function allocate_warp_mask(arch, grid)
+    Nx, Ny, Nz = size(grid)
+    warps_x = cld(Nx, 32)
+    if isdefined(Utils, :allocate_sparse_warp_mask)
+        return getfield(Utils, :allocate_sparse_warp_mask)(arch, (32 * warps_x, Ny, Nz); block_size = 128)
+    end
+    nwarps = max(1, warps_x * Ny * Nz)
+    ArrayType = array_type(child_architecture(arch))
+    return fill!(ArrayType{UInt8}(undef, nwarps), zero(UInt8))
+end
+
+reset_warp_mask!(::Nothing) = nothing
+
+function reset_warp_mask!(mask)
+    if isdefined(Utils, :zero_sparse_warp_mask!)
+        return getfield(Utils, :zero_sparse_warp_mask!)(mask)
+    end
+    fill!(mask, zero(eltype(mask)))
+    return mask
+end
+
+@inline mark_warp_active!(::Nothing, i, j, k, Nx, Ny, active::Bool) = nothing
+
+@inline function mark_warp_active!(mask::AbstractVector{UInt8}, i, j, k, Nx, Ny, active::Bool)
+    if active
+        wid = sparse_warp_index(i, j, k, Nx, Ny)
+        @inbounds mask[wid + 1] = one(UInt8)
+    end
+    return nothing
+end
+
+@inline function mark_warp_active!(mask, i, j, k, Nx, Ny, active::Bool)
+    if isdefined(Utils, :mark_active_warp!)
+        wid = sparse_warp_index(i, j, k, Nx, Ny)
+        getfield(Utils, :mark_active_warp!)(mask, wid, active)
+    end
+    return nothing
+end
+
+@inline warp_active(::Nothing, i, j, k, Nx, Ny) = true
+
+@inline function warp_active(mask::AbstractVector{UInt8}, i, j, k, Nx, Ny)
+    wid = sparse_warp_index(i, j, k, Nx, Ny)
+    return (@inbounds mask[wid + 1]) != zero(UInt8)
+end
+
+@inline function warp_active(mask, i, j, k, Nx, Ny)
+    if isdefined(Utils, :warp_is_active)
+        wid = sparse_warp_index(i, j, k, Nx, Ny)
+        return getfield(Utils, :warp_is_active)(mask, wid)
+    end
+    return true
+end
+
+#####
+##### Copy-on-Write scalar prognostic swap hooks
+#####
+
+const COW_SCALAR_SWAP = Ref{Bool}(false)
+
+cow_scalar_swap() = COW_SCALAR_SWAP[]
+cow_scalar_swap!(enabled::Bool) = (COW_SCALAR_SWAP[] = enabled)
+cow_scalar_swap_available() = COW_SCALAR_SWAP[] && isdefined(Utils, :cow_pair)
+
+function cow_copy_parent_array!(dst, src)
+    if isdefined(Utils, :cow_copy_parent!)
+        return getfield(Utils, :cow_copy_parent!)(dst, src)
+    end
+    return copyto!(dst, src)
+end
+
+function prepare_cow_write!(field; overwrite_mode::Symbol = :full_interior)
+    if isdefined(Utils, :prepare_write!)
+        getfield(Utils, :prepare_write!)(parent(field); overwrite_mode)
+    end
+    return nothing
+end
+
+@inline cow_parent_parity(arr) = isdefined(Utils, :cow_parity) ? Bool(getfield(Utils, :cow_parity)(arr)) : false
+
+function rewrap_field_data(field::Field, new_parent)
+    data = field.data
+    if data isa StaticStridesOffsetArray
+        return rewrap(data, new_parent)
+    end
+    return offset_data(new_parent, field.grid, instantiated_location(field), field.indices)
+end
+
+function cow_pair_scalar_field(field::Field)
+    primary_parent = parent(field)
+    snapshot_parent = similar(primary_parent)
+    fill!(snapshot_parent, zero(eltype(snapshot_parent)))
+    cow_primary, cow_snapshot = getfield(Utils, :cow_pair)(primary_parent, snapshot_parent)
+    loc = instantiated_location(field)
+    live_field = Field(loc, field.grid;
+                       data = rewrap_field_data(field, cow_primary),
+                       boundary_conditions = field.boundary_conditions,
+                       indices = field.indices)
+    initial_field = Field(loc, field.grid;
+                          data = rewrap_field_data(field, cow_snapshot),
+                          boundary_conditions = field.boundary_conditions,
+                          indices = field.indices)
+    return live_field, initial_field
+end
+
+#####
+##### Green context fork-join hooks
+#####
+
+const USE_GREEN_CTX = Ref{Bool}(false)
+
+green_context_enabled() = USE_GREEN_CTX[]
+green_context_enabled!(enabled::Bool) = (USE_GREEN_CTX[] = enabled)
+
+function create_green_context(arch)
+    if USE_GREEN_CTX[] && isdefined(Utils, :green_ctx_create)
+        return getfield(Utils, :green_ctx_create)(arch)
+    end
+    return nothing
+end
+
+function active_green_context_split(arch, green_context)
+    if !isnothing(green_context) && isdefined(Utils, :green_ctx_active_split)
+        return getfield(Utils, :green_ctx_active_split)(arch, green_context)
+    end
+    return nothing
+end
+
+function fork_join_green_context!(branch_a::FA, branch_b::FB, arch, green_context) where {FA, FB}
+    if !isnothing(green_context) && isdefined(Utils, :green_ctx_fork_join!)
+        return getfield(Utils, :green_ctx_fork_join!)(arch, green_context, branch_a, branch_b)
+    end
+    return (branch_a(), branch_b())
+end
+
+#####
+##### Microphysics and time-stepper dispatch hooks (extended by concrete modules)
+#####
+
+@inline should_flush_p3_subfloor(microphysics) = false
+@inline flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush) = nothing
+@inline sedimentation_active_warps(microphysics, microphysical_fields) = nothing
+@inline supports_green_context_microphysics(microphysics) = false
+@inline green_context_handle(timestepper) = nothing

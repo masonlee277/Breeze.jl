@@ -1,3 +1,4 @@
+using ..RoundingTreatments: RoundToNearest
 using ..Thermodynamics: Thermodynamics, ThermodynamicConstants
 
 using Oceananigans: Oceananigans, AbstractModel, Center, CenterField, Clock, Field,
@@ -301,7 +302,8 @@ function AtmosphereModel(grid;
     scalar_advection_tuple = with_tracers(scalar_names, scalar_advection, default_generator, with_velocities=false)
     momentum_advection_tuple = (; momentum = momentum_advection)
     advection = merge(momentum_advection_tuple, scalar_advection_tuple)
-    materialized_advection = NamedTuple(name => adapt_advection_order(materialize_advection(scheme, grid), grid) for (name, scheme) in pairs(advection))
+    thermodynamic_name = thermodynamic_density_name(formulation)
+    materialized_advection = NamedTuple(name => materialize_advection_scheme(name, scheme, grid, thermodynamic_name) for (name, scheme) in pairs(advection))
 
     # Microphysical fields, including a prognostic aerosol reservoir `ρnᵃ`, start at zero. `ρnᵃ`
     # holds a ρ-weighted count, so it is filled in by `set_default_aerosol_number!` at the end of
@@ -311,14 +313,19 @@ function AtmosphereModel(grid;
     microphysical_fields = materialize_microphysical_fields(microphysics, grid, regularized_boundary_conditions)
     prognostic_microphysical_fields = NamedTuple{prognostic_field_names(microphysics)}(microphysical_fields)
     prognostic_microphysical_fields = TracerFields(prognostic_microphysical_fields, grid, regularized_boundary_conditions)
-    microphysical_fields = merge(microphysical_fields, prognostic_microphysical_fields)
-    sedimentation = materialize_sedimentation(dynamics, microphysics, microphysical_fields, materialized_advection)
 
-    tracers = NamedTuple(name => CenterField(grid, boundary_conditions=regularized_boundary_conditions[name]) for name in tracer_names)
+    tracers = NamedTuple(name => build_tier_b_center_field(grid, regularized_boundary_conditions[name]) for name in tracer_names)
 
     if moisture_density isa DefaultValue
-        moisture_density = CenterField(grid, boundary_conditions=regularized_boundary_conditions[moisture_name])
+        moisture_density = build_tier_b_center_field(grid, regularized_boundary_conditions[moisture_name])
     end
+
+    moisture_density, prognostic_microphysical_fields, tracers, u0_scalar_fields =
+        maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, moisture_name,
+                                          prognostic_microphysical_fields, tracers, timestepper_kwargs)
+
+    microphysical_fields = merge(microphysical_fields, prognostic_microphysical_fields)
+    sedimentation = materialize_sedimentation(dynamics, microphysics, microphysical_fields, materialized_advection)
 
     prognostic_model_fields = collect_prognostic_fields(formulation,
                                                         dynamics,
@@ -328,14 +335,16 @@ function AtmosphereModel(grid;
                                                         prognostic_microphysical_fields,
                                                         tracers)
 
-    implicit_solver = implicit_diffusion_solver(time_discretization(closure), grid)
+    effective_timestepper_kwargs = build_cow_timestepper_kwargs(prognostic_model_fields, u0_scalar_fields, timestepper_kwargs)
+
+    implicit_solver = build_tier_a_implicit_solver(time_discretization(closure), grid)
 
     # Build a vertical tridiagonal solver for adaptive implicit vertical advection even when the
     # closure is explicit. When both are present, the diffusion and advection diagonals are summed
     # into a single system (see mass_weighted_implicit_diffusion.jl for the z-Center prognostics
     # and implicit_vertical_advection.jl for `ρw`).
     if implicit_solver === nothing && advection_needs_solver
-        implicit_solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
+        implicit_solver = build_tier_a_implicit_solver(VerticallyImplicitTimeDiscretization(), grid)
     end
 
     # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
@@ -345,9 +354,9 @@ function AtmosphereModel(grid;
                                               cache_advecting_state = advection_needs_solver,
                                               moisture_forcing_names = moisture_forcing_names(microphysics),
                                               microphysical_names = prognostic_field_names(microphysics),
-                                              timestepper_kwargs...)
+                                              effective_timestepper_kwargs...)
     else
-        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
+        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, effective_timestepper_kwargs...)
     end
     pressure_solver = dynamics_pressure_solver(dynamics, grid)
 
@@ -433,6 +442,66 @@ timestepper_uses_dynamics(::Val{:SSPRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:AcousticRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:MultirateInfinitesimalStep}) = true
 timestepper_uses_dynamics(s::Symbol) = timestepper_uses_dynamics(Val(s))
+
+cow_eligible_timestepper(timestepper) = false
+cow_eligible_timestepper(name::Symbol) = cow_eligible_timestepper(Val(name))
+cow_eligible_timestepper(::Val{:AcousticRungeKutta3}) = true
+
+is_default_rounding_option(timestepper_kwargs) =
+    !haskey(timestepper_kwargs, :rounding) || timestepper_kwargs.rounding isa RoundToNearest
+
+function materialize_advection_scheme(name, scheme, grid, thermodynamic_name)
+    use_vmm = vmm_sel48_enabled() && name !== :momentum && name !== thermodynamic_name
+    return with_gpu_field_layout(:default; compressed = use_vmm) do
+        adapt_advection_order(materialize_advection(scheme, grid), grid)
+    end
+end
+
+function build_tier_b_center_field(grid, boundary_conditions)
+    return with_gpu_field_layout(tier_b_field_layout(); compressed = false) do
+        CenterField(grid; boundary_conditions)
+    end
+end
+
+function build_tier_a_implicit_solver(time_disc, grid)
+    return with_gpu_field_layout(tier_a_field_layout(); compressed = false) do
+        implicit_diffusion_solver(time_disc, grid)
+    end
+end
+
+function maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, moisture_name,
+                                           prognostic_microphysical_fields, tracers, timestepper_kwargs)
+    if !cow_scalar_swap_available() ||
+       !cow_eligible_timestepper(timestepper) ||
+       get(timestepper_kwargs, :post_loop_scalar_tendencies, false) ||
+       !is_default_rounding_option(timestepper_kwargs) ||
+       haskey(timestepper_kwargs, :U⁰) ||
+       isregional(grid) ||
+       child_architecture(grid.architecture) isa ReactantState ||
+       !(moisture_density isa Field)
+        return moisture_density, prognostic_microphysical_fields, tracers, nothing
+    end
+
+    cow_moisture, u0_moisture = cow_pair_scalar_field(moisture_density)
+    micro_pairs = map(cow_pair_scalar_field, prognostic_microphysical_fields)
+    cow_micro = map(first, micro_pairs)
+    u0_micro = map(last, micro_pairs)
+    tracer_pairs = map(cow_pair_scalar_field, tracers)
+    cow_tracers = map(first, tracer_pairs)
+    u0_tracers = map(last, tracer_pairs)
+
+    u0_scalars = merge(NamedTuple{(moisture_name,)}((u0_moisture,)), u0_micro, u0_tracers)
+    return cow_moisture, cow_micro, cow_tracers, u0_scalars
+end
+
+build_cow_timestepper_kwargs(prognostic_model_fields, ::Nothing, timestepper_kwargs) = timestepper_kwargs
+
+function build_cow_timestepper_kwargs(prognostic_model_fields, u0_scalars::NamedTuple, timestepper_kwargs)
+    names = keys(prognostic_model_fields)
+    # Dynamical fields (ρᵈ, ρθ, ρu, ρv, ρw) are excluded from `u0_scalars` and keep independent `U⁰` copies.
+    U⁰ = NamedTuple{names}(map(name -> haskey(u0_scalars, name) ? u0_scalars[name] : similar(prognostic_model_fields[name]), names))
+    return merge(timestepper_kwargs, (; U⁰))
+end
 
 function Base.summary(model::AtmosphereModel)
     A = nameof(typeof(model.grid.architecture))

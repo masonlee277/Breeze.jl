@@ -200,6 +200,7 @@ using Oceananigans.Utils: prettysummary, launch!, @apply_regionally
 
 include("forcing_interface.jl")
 include("microphysics_interface.jl")
+include("tier2_runtime_hooks.jl")
 include("supersaturation_statistics.jl")
 include("dynamics_interface.jl")
 include("formulation_interface.jl")

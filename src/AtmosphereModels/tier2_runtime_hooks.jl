@@ -131,6 +131,12 @@ function rewrap_field_data(field::Field, new_parent)
 end
 
 function cow_pair_scalar_field(field::Field)
+    if !(field.data isa StaticStridesOffsetArray)
+        initial_field = with_gpu_field_layout(:default; compressed = false) do
+            similar(field)
+        end
+        return field, initial_field
+    end
     primary_parent = parent(field)
     snapshot_parent = similar(primary_parent)
     fill!(snapshot_parent, zero(eltype(snapshot_parent)))

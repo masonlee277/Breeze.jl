@@ -332,7 +332,7 @@ end
 function p3_supports_sparse_warp_mask(grid)
     arch = child_architecture(grid.architecture)
     arch isa ReactantState && return false
-    supports_warp_compaction(arch) && (grid.Nx % P3_WARP_SIZE != 0) && return false
+    supports_warp_compaction(arch) && (grid.Nx % P3_WARP_SIZE != 0 || grid.Ny < 4) && return false
     isregional(grid) && return false
     isnothing(get_active_cells_map(grid, Val(:xyz))) || return false
     Utils.worksize(grid) == size(grid) || return false
@@ -366,7 +366,7 @@ end
     Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps)})
 
 @inline AM.sedimentation_active_warps(::P3, μ) = get(μ, :sedimentation_active_warps, nothing)
-@inline AM.supports_green_context_microphysics(::P3) = true
+@inline AM.supports_green_context_microphysics(p3::P3) = p3.condensation isa GridMeanCondensation
 @inline AM.should_flush_p3_subfloor(::P3) = p3_floor_flush()
 
 @inline flush_cloud_number!(μ, ::Nothing, i, j, k, zero_density) = nothing

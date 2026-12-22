@@ -61,6 +61,10 @@ function use_green_context_update(model, callbacks, compute_tendencies)
     isregional(model.grid) && return false
     child_architecture(model.grid.architecture) isa ReactantState && return false
     any(callback -> callback.callsite isa TendencyCallsite, callbacks) && return false
+    if !isempty(model.tracers) &&
+       any(name -> !is_default_atmosphere_model_forcing(model.forcing[name]), keys(model.momentum))
+        return false
+    end
     return true
 end
 
@@ -126,10 +130,10 @@ function run_green_context_hbm_branch!(model, model_fields, advecting_velocities
         tracer_advection = NamedTuple{keys(model.tracers)}(model.advection)
         update_subset_limiters!(tracer_advection, model)
         compute_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
-        tracer_specific_to_density!(model)
     end
     compute_thermodynamic_tendency!(model, thermodynamic_args, tracer_vertical_velocity)
     compute_dynamics_tendency!(model)
+    !isempty(model.tracers) && tracer_specific_to_density!(model)
     isnothing(stage_prep!) || stage_prep!(model)
     return nothing
 end

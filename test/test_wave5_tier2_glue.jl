@@ -24,7 +24,7 @@ function build_compressible_tracer_model(grid; post_loop_scalar_tendencies = fal
                            timestepper_kwargs = (; post_loop_scalar_tendencies))
 end
 
-@testset "Wave 5C-2 Breeze Tier-2 Glue" begin
+@testset "Breeze runtime hooks and sparse dispatch" begin
     @testset "Coupled P3 floor flush conservation and stratospheric threshold" begin
         constants = ThermodynamicConstants(Float64)
 

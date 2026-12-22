@@ -314,10 +314,10 @@ function AtmosphereModel(grid;
     prognostic_microphysical_fields = NamedTuple{prognostic_field_names(microphysics)}(microphysical_fields)
     prognostic_microphysical_fields = TracerFields(prognostic_microphysical_fields, grid, regularized_boundary_conditions)
 
-    tracers = NamedTuple(name => build_tier_b_center_field(grid, regularized_boundary_conditions[name]) for name in tracer_names)
+    tracers = NamedTuple(name => CenterField(grid; boundary_conditions = regularized_boundary_conditions[name]) for name in tracer_names)
 
     if moisture_density isa DefaultValue
-        moisture_density = build_tier_b_center_field(grid, regularized_boundary_conditions[moisture_name])
+        moisture_density = CenterField(grid; boundary_conditions = regularized_boundary_conditions[moisture_name])
     end
 
     moisture_density, prognostic_microphysical_fields, tracers, u0_scalar_fields =
@@ -454,12 +454,6 @@ function materialize_advection_scheme(name, scheme, grid, thermodynamic_name)
     use_vmm = vmm_sel48_enabled() && name !== :momentum && name !== thermodynamic_name
     return with_gpu_field_layout(:default; compressed = use_vmm) do
         adapt_advection_order(materialize_advection(scheme, grid), grid)
-    end
-end
-
-function build_tier_b_center_field(grid, boundary_conditions)
-    return with_gpu_field_layout(tier_b_field_layout(); compressed = false) do
-        CenterField(grid; boundary_conditions)
     end
 end
 

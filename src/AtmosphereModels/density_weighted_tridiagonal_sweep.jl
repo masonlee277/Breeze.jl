@@ -533,9 +533,9 @@ Solvers.computes_rows_ahead(columns::DensityWeightedColumns) =
 @inline read_all_rhs(i, j, k, grid, f, cᴺ, p, args) = read_rhs(i, j, k, grid, f, args[6], cᴺ, p, args)
 @inline read_all_rhs(i, j, k, grid, f::Tuple, cᴺ, p, args) = map(f -> read_all_rhs(i, j, k, grid, f, cᴺ, p, args), f)
 
-@inline function Solvers.first_row(i, j, grid, columns::DensityWeightedColumns, ::Val{Nz}) where Nz
+@inline function Solvers.first_row(i, j, grid, columns::DensityWeightedColumns)
     args = columns.args
-    b¹, _, state = init_density_weighted_column(i, j, grid, Nz, args[6], args)
+    b¹, _, state = init_density_weighted_column(i, j, grid, size(grid, 3), args[6], args)
     return (b¹, read_all_rhs(i, j, 1, grid, columns.f, nothing, columns.p, args)), state
 end
 

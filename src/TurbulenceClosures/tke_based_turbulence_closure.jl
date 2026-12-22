@@ -509,6 +509,9 @@ end
 
 AtmosphereModels.needs_post_loop_velocities(::FlavorOfTKEClosure) = false
 
+# Its closure fields are computed before the implicit step
+Oceananigans.TurbulenceClosures.may_read_solution(::FlavorOfTKEClosure) = false
+
 @inline Oceananigans.TurbulenceClosures.diffusivity(::FlavorOfTKEClosure, fields, ::Val{id}) where id =
     fields.tupled_tracer_diffusivities[id]
 

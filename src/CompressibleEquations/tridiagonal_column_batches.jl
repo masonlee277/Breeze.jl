@@ -13,9 +13,10 @@
 
 using Oceananigans.Architectures: architecture as architecture_of
 using Oceananigans.Grids: ZDirection, ZFlatGrid
-using Oceananigans.Solvers: Solvers, BatchedTridiagonalSolver, float_eltype, get_coefficient, masked_multiply
+using Oceananigans.Solvers: Solvers, BatchedTridiagonalSolver, float_eltype, get_coefficient, masked_multiply, solve_columns_locally!
 
 using Breeze.AtmosphereModels:
+    DensityWeightedColumns,
     DensityWeightedImplicitOperator,
     DensityWeightedImplicitSolver,
     supports_face_sliding,
@@ -55,6 +56,21 @@ Adapt.adapt_structure(to, rhs::RK3RHS) = RK3RHS(adapt(to, rhs.u⁰), adapt(to, r
     return @inbounds convert(eltype(rhs.u⁰), rhs.u⁰[i, j, k] + rhs.Δt * rhs.G[i, j, k])
 end
 
+# The systems of `solve_tridiagonal_columns_in_place!` for Oceananigans' sweep in local memory
+struct ColumnBatch{U, F, P, R, S, C}
+    ϕ :: U
+    f :: F
+    p :: P
+    arguments :: R
+    shared :: S
+    specific :: C
+end
+
+Adapt.@adapt_structure ColumnBatch
+
+@inline Solvers.tuple_of_systems(batch::ColumnBatch) =
+    map((ϕ, f, specific) -> DensityWeightedColumns(f, batch.p, batch.arguments(batch.shared, specific, ϕ)), batch.ϕ, batch.f, batch.specific)
+
 # Solve the z-direction tridiagonal systems of `solver` for the tuple of fields `ϕ` in one kernel
 # sweeping all of them per column thread; `rhs[n]` (defaulting to `ϕ[n]`) is the right-hand side
 # on entry and `ϕ[n]` is the solution on return. The coefficient arguments of system `n` are
@@ -74,6 +90,7 @@ function solve_tridiagonal_columns_in_place!(ϕ::Tuple, solver::BatchedTridiagon
     if solver isa DensityWeightedImplicitSolver &&
        !(grid isa ZFlatGrid) &&
        all_face_sliding_columns(ϕ, arguments, shared, specific)
+        solve_columns_locally!(ϕ, ColumnBatch(ϕ, rhs, solver.parameters, arguments, shared, specific), grid) && return nothing
         launch!(arch, grid, :xy, _solve_density_weighted_columns_in_place_z!,
                 ϕ, rhs_argument, t, grid, solver.parameters, arguments, shared, specific)
     else

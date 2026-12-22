@@ -10,7 +10,7 @@ using Oceananigans.Architectures: CPU, GPU
 using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.Grids: AbstractGrid, ZFlatGrid, TwoSided, Closed, peripheral_node, topology
 using Oceananigans.Operators: Δz⁻¹, V⁻¹
-using Oceananigans.Solvers: BatchedTridiagonalSolver, float_eltype, get_coefficient, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, LoadLevels, float_eltype, get_coefficient, load_arguments, load_spacings, masked_multiply
 using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, getclosure, ivd_diffusivity
 
 const NativeArchitecture = Union{CPU, GPU, Distributed{<:Union{CPU, GPU}}}
@@ -508,6 +508,54 @@ end
             ϕ⁺ = substitute_level!(i, j, k, ϕ, ϕ⁺, tᵏ⁺¹)
         end
     end
+end
+
+#####
+##### The same rows for the sweep of Oceananigans in local memory
+#####
+
+# The systems of a `DensityWeightedImplicitSolver` for `solve_columns_locally!`; `f` is a right-hand side or a tuple of them
+struct DensityWeightedColumns{F, P, A}
+    f :: F
+    p :: P
+    args :: A
+end
+
+Adapt.@adapt_structure DensityWeightedColumns
+
+# The arguments are those of Oceananigans' implicit diffusion, with a `DensityWeightedImplicitOperator` as the advection scheme
+const lower_diagonal = VerticallyImplicitDiffusionLowerDiagonal()
+
+Solvers.computes_rows_ahead(columns::DensityWeightedColumns) =
+    Solvers.computes_rows_ahead(lower_diagonal, VerticallyImplicitDiffusionDiagonal(), VerticallyImplicitDiffusionUpperDiagonal(), columns.args...)
+
+@inline read_all_rhs(i, j, k, grid, f, cᴺ, p, args) = read_rhs(i, j, k, grid, f, args[6], cᴺ, p, args)
+@inline read_all_rhs(i, j, k, grid, f::Tuple, cᴺ, p, args) = map(f -> read_all_rhs(i, j, k, grid, f, cᴺ, p, args), f)
+
+@inline function Solvers.first_row(i, j, grid, columns::DensityWeightedColumns, ::Val{Nz}) where Nz
+    args = columns.args
+    b¹, _, state = init_density_weighted_column(i, j, grid, Nz, args[6], args)
+    return (b¹, read_all_rhs(i, j, 1, grid, columns.f, nothing, columns.p, args)), state
+end
+
+@inline function Solvers.next_rows(i, j, k, grid, columns::DensityWeightedColumns, state, ::Val{N}, at_top) where N
+    f = adapt(LoadLevels{N + 1}(i, j, k), columns.f)
+    args = load_arguments(i, j, k - 1, lower_diagonal, columns.args, Val(N + 2))
+    return density_weighted_rows(i, j, k, load_spacings(i, j, k - 1, grid, Val(N + 2)), f, columns.p, args, state, Val(N), at_top)
+end
+
+@inline density_weighted_rows(i, j, k, grid, f, p, args, state, ::Val{0}, at_top) = (), state
+
+@inline function density_weighted_rows(i, j, k, grid, f, p, args, state, ::Val{1}, ::Val{true})
+    cᴺ⁻¹, bᴺ, aᴺ⁻¹, cᴺ = finish_density_weighted_column(i, j, k, grid, args[6], args, state)
+    return ((cᴺ⁻¹, bᴺ, aᴺ⁻¹, read_all_rhs(i, j, k, grid, f, cᴺ, p, args)),), nothing
+end
+
+@inline function density_weighted_rows(i, j, k, grid, f, p, args, state, ::Val{N}, at_top) where N
+    cᵏ⁻¹, bᵏ, aᵏ⁻¹, state = advance_density_weighted_column(i, j, k, grid, args[6], args, state)
+    row = (cᵏ⁻¹, bᵏ, aᵏ⁻¹, read_all_rhs(i, j, k, grid, f, nothing, p, args))
+    rows, state = density_weighted_rows(i, j, k + 1, grid, f, p, args, state, Val(N - 1), at_top)
+    return (row, rows...), state
 end
 
 function Solvers.solve!(ϕ, solver::DensityWeightedImplicitSolver, rhs,

@@ -1,0 +1,304 @@
+include("setup.jl")
+
+using Test: @testset, @test, @test_throws
+using Oceananigans: Oceananigans, RectilinearGrid, Periodic, Bounded, CPU, Centered,
+                    fields, prognostic_fields, interior, set!, time_step!
+using Breeze: Breeze, AtmosphereModel, CompressibleDynamics, SplitExplicitTimeDiscretization,
+              P3Microphysics, ThermodynamicConstants
+using Breeze.AtmosphereModels: AtmosphereModels as AM
+using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties as P3Mod,
+                                                       AerosolActivation, AerosolMode, P3FallSpeedResult
+using Breeze.TimeSteppers: TimeSteppers as TS
+
+function build_compressible_tracer_model(grid; post_loop_scalar_tendencies = false)
+    FT = eltype(grid)
+    constants = ThermodynamicConstants(FT)
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps = 2))
+    return AtmosphereModel(grid;
+                           dynamics,
+                           thermodynamic_constants = constants,
+                           tracers = (:c1, :c2),
+                           momentum_advection = Centered(order = 2),
+                           scalar_advection = Centered(order = 2),
+                           timestepper = :AcousticRungeKutta3,
+                           timestepper_kwargs = (; post_loop_scalar_tendencies))
+end
+
+@testset "Wave 5C-2 Breeze Tier-2 Glue" begin
+    @testset "Coupled P3 floor flush conservation and stratospheric threshold" begin
+        constants = ThermodynamicConstants(Float64)
+
+        for with_aerosol in (false, true)
+            aerosol = with_aerosol ? AerosolActivation(AerosolMode(Float64)) : nothing
+            p3 = P3Microphysics(Float64; thermodynamic_constants = constants, aerosol)
+            q_floor = p3.minimum_mass_mixing_ratio
+
+            # Test both tropospheric (ρ = 1.0 kg/m³) and stratospheric (ρ = 0.025 kg/m³) air
+            for ρ in (1.0, 0.025)
+                # 3 cells along x: (1) above q_floor, (2) below q_floor (all species), (3) clear air
+                ρqᵛ  = fill(ρ * 1e-4, 3, 1, 1)
+                ρqᶜˡ = zeros(3, 1, 1)
+                ρnᶜˡ = zeros(3, 1, 1)
+                ρqʳ  = zeros(3, 1, 1)
+                ρnʳ  = zeros(3, 1, 1)
+                ρqⁱ  = zeros(3, 1, 1)
+                ρqʷⁱ = zeros(3, 1, 1)
+                ρnⁱ  = zeros(3, 1, 1)
+                ρqᶠ  = zeros(3, 1, 1)
+                ρbᶠ  = zeros(3, 1, 1)
+
+                # Cell 1: q = 2e-14 > 1e-14 kg/kg (at ρ = 0.025, ρq = 5e-16 < 1e-14 kg/m³ -> MUST NOT flush!)
+                ρqᶜˡ[1, 1, 1] = ρ * (2.0 * q_floor)
+                ρnᶜˡ[1, 1, 1] = 1e6
+                ρqʳ[1, 1, 1]  = ρ * (2.0 * q_floor)
+                ρnʳ[1, 1, 1]  = 1e3
+                ρqⁱ[1, 1, 1]  = ρ * (1.2 * q_floor)
+                ρqʷⁱ[1, 1, 1] = ρ * (1.0 * q_floor)
+                ρnⁱ[1, 1, 1]  = 2e4
+                ρqᶠ[1, 1, 1]  = ρ * (0.5 * q_floor)
+                ρbᶠ[1, 1, 1]  = 1e-17
+
+                # Cell 2: all species strictly below q_floor -> MUST flush to ρqᵛ and zero coupled moments
+                ρqᶜˡ[2, 1, 1] = ρ * (0.5 * q_floor)
+                ρnᶜˡ[2, 1, 1] = 5e5
+                ρqʳ[2, 1, 1]  = ρ * (0.4 * q_floor)
+                ρnʳ[2, 1, 1]  = 1e2
+                ρqⁱ[2, 1, 1]  = ρ * (0.3 * q_floor)
+                ρqʷⁱ[2, 1, 1] = ρ * (0.2 * q_floor)
+                ρnⁱ[2, 1, 1]  = 2e3
+                ρqᶠ[2, 1, 1]  = ρ * (0.1 * q_floor)
+                ρbᶠ[2, 1, 1]  = 1e-18
+
+                μ = with_aerosol ?
+                    (; ρqᶜˡ, ρnᶜˡ, ρqʳ, ρnʳ, ρqⁱ, ρqʷⁱ, ρnⁱ, ρqᶠ, ρbᶠ) :
+                    (; ρqᶜˡ, ρqʳ, ρnʳ, ρqⁱ, ρqʷⁱ, ρnⁱ, ρqᶠ, ρbᶠ)
+
+                flushed_expected = ρqᶜˡ[2, 1, 1] + ρqʳ[2, 1, 1] + (ρqⁱ[2, 1, 1] + ρqʷⁱ[2, 1, 1])
+                ρᵈ_cell2 = ρ - (ρqᵛ[2, 1, 1] + flushed_expected)
+                total_before = ρᵈ_cell2 + ρqᵛ[2, 1, 1] + ρqᶜˡ[2, 1, 1] + ρqʳ[2, 1, 1] + ρqⁱ[2, 1, 1] + ρqʷⁱ[2, 1, 1]
+                vapor_before = ρqᵛ[2, 1, 1]
+
+                # Val(false) is a compile-time no-op
+                AM.flush_p3_subfloor!(2, 1, 1, p3, μ, ρqᵛ, ρ, Val(false))
+                @test ρqᶜˡ[2, 1, 1] == ρ * (0.5 * q_floor)
+                @test ρqᵛ[2, 1, 1] == vapor_before
+
+                # Val(true) flushes cell 2, preserves cell 1 (even when ρq < 1e-14 at ρ = 0.025!), and skips cell 3
+                for i in 1:3
+                    AM.flush_p3_subfloor!(i, 1, 1, p3, μ, ρqᵛ, ρ, Val(true))
+                end
+
+                # Cell 1 untouched (proves mixing-ratio threshold q < 1e-14, NOT ρq < 1e-14)
+                @test ρqᶜˡ[1, 1, 1] == ρ * (2.0 * q_floor)
+                @test ρqʳ[1, 1, 1]  == ρ * (2.0 * q_floor)
+                @test ρnʳ[1, 1, 1]  == 1e3
+                @test ρqⁱ[1, 1, 1]  == ρ * (1.2 * q_floor)
+                @test ρqʷⁱ[1, 1, 1] == ρ * (1.0 * q_floor)
+                @test ρnⁱ[1, 1, 1]  == 2e4
+                with_aerosol && @test ρnᶜˡ[1, 1, 1] == 1e6
+
+                # Cell 2 condensates and coupled moments zeroed
+                @test ρqᶜˡ[2, 1, 1] == 0.0
+                with_aerosol && @test ρnᶜˡ[2, 1, 1] == 0.0
+                @test ρqʳ[2, 1, 1]  == 0.0
+                @test ρnʳ[2, 1, 1]  == 0.0
+                @test ρqⁱ[2, 1, 1]  == 0.0
+                @test ρqʷⁱ[2, 1, 1] == 0.0
+                @test ρnⁱ[2, 1, 1]  == 0.0
+                @test ρqᶠ[2, 1, 1]  == 0.0
+                @test ρbᶠ[2, 1, 1]  == 0.0
+
+                # Exact 0-ULP total mass conservation (ρᵈ + ρqᵛ + Σρqᶜ)
+                total_after = ρᵈ_cell2 + ρqᵛ[2, 1, 1] + ρqᶜˡ[2, 1, 1] + ρqʳ[2, 1, 1] + ρqⁱ[2, 1, 1] + ρqʷⁱ[2, 1, 1]
+                @test total_after == total_before
+                @test ρqᵛ[2, 1, 1] == vapor_before + flushed_expected
+
+                # Cell 3 clear air untouched
+                @test ρqᵛ[3, 1, 1] == ρ * 1e-4
+            end
+        end
+    end
+
+    @testset "VerticalTridiagonalKernels and compile hints" begin
+        @test typeof(AM._solve_density_weighted_tridiagonal_z!) <: Breeze.VerticalTridiagonalKernels
+        @test typeof(Breeze.CompressibleEquations._solve_density_weighted_columns_in_place_z!) <: Breeze.VerticalTridiagonalKernels
+        @test typeof(Breeze.CompressibleEquations._solve_tridiagonal_columns_in_place_z!) <: Breeze.VerticalTridiagonalKernels
+        @test typeof(Breeze.CompressibleEquations._build_and_solve_implicit_advection_predictors!) <: Breeze.VerticalTridiagonalKernels
+        @test typeof(Breeze.CompressibleEquations._solve_vertical_momentum_and_recover!) <: Breeze.VerticalTridiagonalKernels
+        @test Breeze.VerticalTridiagonalKernels <: Breeze.Float32FastMathKernels
+        @test typeof(P3Mod._p3_warm_tendencies_sparse_warp_kernel!) <: Breeze.Float32FastMathKernels
+        @test typeof(P3Mod._p3_ice_tendencies_compacted_kernel!) <: Breeze.P3HeavyKernels
+        @test typeof(P3Mod._p3_ice_tendencies_sparse_warp_kernel!) <: Breeze.P3HeavyKernels
+        @test string(Breeze.KernelCompileHints()) == "Breeze.KernelCompileHints(false, false, 0, false)"
+
+        @test_throws ArgumentError Breeze.tridiag_codegen!(:invalid)
+        @test_throws ArgumentError Breeze.p3_codegen!(:invalid)
+        Breeze.tridiag_codegen!(:llvmgpu)
+        @test Breeze.tridiag_codegen() === :llvmgpu
+        Breeze.tridiag_codegen!(nothing)
+    end
+
+    grid = RectilinearGrid(CPU(), Float32; size = (4, 4, 6), extent = (4e3, 4e3, 6e3),
+                           topology = (Periodic, Periodic, Bounded))
+
+    @testset "Sparse warp mask, P3 ice dispatch, and CLC worksteal hooks" begin
+        @test_throws ArgumentError P3Mod.p3_ice_dispatch_mode!(:invalid)
+        for mode in (:compacted, :sparse_warp, :dense)
+            P3Mod.p3_ice_dispatch_mode!(mode)
+            @test P3Mod.p3_ice_dispatch_mode() === mode
+        end
+        P3Mod.p3_ice_dispatch_mode!(:compacted)
+
+        P3Mod.p3_clc_worksteal!(true)
+        @test P3Mod.p3_clc_worksteal()
+        P3Mod.p3_clc_worksteal!(false)
+
+        # Verify workspace allocation and microphysical_model_fields stripping
+        p3 = P3Microphysics(Float32; thermodynamic_constants = ThermodynamicConstants(Float32))
+        P3Mod.sparse_warp_sedimentation!(true)
+        P3Mod.p3_ice_dispatch_mode!(:sparse_warp)
+        μ = try
+            AM.materialize_microphysical_fields(p3, grid, NamedTuple())
+        finally
+            P3Mod.sparse_warp_sedimentation!(false)
+            P3Mod.p3_ice_dispatch_mode!(:compacted)
+        end
+
+        @test haskey(μ, :sedimentation_active_warps)
+        @test haskey(μ, :ice_warp_mask)
+        model_μ = AM.microphysical_model_fields(p3, μ)
+        @test !haskey(model_μ, :sedimentation_active_warps)
+        @test !haskey(model_μ, :ice_warp_mask)
+
+        # Verify mark_p3_sedimentation_warps! marks BOTH k and k - 1 faces accurately
+        sed_mask = μ.sedimentation_active_warps
+        AM.reset_warp_mask!(sed_mask)
+        nonzero_fall = P3FallSpeedResult{Float32}(0.0f0, 0.0f0, 2.5f0, 2.5f0, 0.0f0, 0.0f0)
+        zero_fall = P3FallSpeedResult{Float32}(0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0)
+        P3Mod.mark_p3_sedimentation_warps!(sed_mask, 1, 1, 3, grid, p3, nonzero_fall)
+        P3Mod.mark_p3_sedimentation_warps!(sed_mask, 1, 1, 5, grid, p3, zero_fall)
+        @test AM.warp_active(sed_mask, 1, 1, 3, 4, 4)
+        @test AM.warp_active(sed_mask, 1, 1, 2, 4, 4)
+        @test !AM.warp_active(sed_mask, 1, 1, 4, 4, 4)
+        @test !AM.warp_active(sed_mask, 1, 1, 5, 4, 4)
+        AM.reset_warp_mask!(sed_mask)
+        @test !AM.warp_active(sed_mask, 1, 1, 3, 4, 4)
+    end
+
+    @testset "GreenContext CPU fallback and GraphCache key hooks" begin
+        AM.green_context_enabled!(true)
+        try
+            @test AM.green_context_enabled()
+            @test isnothing(AM.create_green_context(CPU()))
+            @test isnothing(AM.active_green_context_split(CPU(), nothing))
+            ran = Symbol[]
+            res = AM.fork_join_green_context!(() -> (push!(ran, :a); 1), () -> (push!(ran, :b); 2), CPU(), nothing)
+            @test res == (1, 2)
+            @test ran == [:a, :b]
+        finally
+            AM.green_context_enabled!(false)
+        end
+
+        @test AM.supports_green_context_microphysics(P3Microphysics(Float32; thermodynamic_constants = ThermodynamicConstants(Float32)))
+        @test !AM.supports_green_context_microphysics(nothing)
+    end
+
+    @testset "CoW scalar swap 2-step parity, exclusion, and snapshot/restore" begin
+        AM.cow_scalar_swap!(false)
+        model_ref = build_compressible_tracer_model(grid)
+        set_discrete_reference_state!(model_ref)
+        c1₀(x, y, z) = 0.2f0 + 0.05f0 * sin(2.0f0 * Float32(π) * x / 4.0f3)
+        set!(model_ref, θ = 295.0f0, qᵛ = 8.0f-3, u = 2.0f0, v = -1.0f0, c1 = c1₀, c2 = 0.5f0)
+        for _ in 1:3
+            time_step!(model_ref, 1.0f0)
+        end
+
+        AM.cow_scalar_swap!(true)
+        model_cow = try
+            build_compressible_tracer_model(grid)
+        finally
+            AM.cow_scalar_swap!(false)
+        end
+
+        dynamical_names = TS.acoustic_prognostic_names(model_cow)
+        scalar_names = TS.scalar_prognostic_names(model_cow)
+
+        # Dynamical fields (ρᵈ, ρθ, ρu, ρv, ρw) are NEVER wrapped in CoWPointerSwapArray
+        for name in dynamical_names
+            @test !TS.is_cow_parent(parent(prognostic_fields(model_cow)[name]))
+            @test !TS.is_cow_parent(parent(model_cow.timestepper.U⁰[name]))
+        end
+
+        if isdefined(Oceananigans.Utils, :cow_pair)
+            for name in scalar_names
+                @test TS.is_cow_parent(parent(prognostic_fields(model_cow)[name]))
+                @test TS.is_cow_parent(parent(model_cow.timestepper.U⁰[name]))
+            end
+
+            # PostLoopScalarTendencies auto-disables CoW
+            AM.cow_scalar_swap!(true)
+            model_post = try
+                build_compressible_tracer_model(grid; post_loop_scalar_tendencies = true)
+            finally
+                AM.cow_scalar_swap!(false)
+            end
+            for name in scalar_names
+                @test !TS.is_cow_parent(parent(prognostic_fields(model_post)[name]))
+            end
+
+            set_discrete_reference_state!(model_cow)
+            set!(model_cow, θ = 295.0f0, qᵛ = 8.0f-3, u = 2.0f0, v = -1.0f0, c1 = c1₀, c2 = 0.5f0)
+            all_ones = (one(UInt64) << length(scalar_names)) - one(UInt64)
+            @test TS.cow_parity(model_cow) === zero(UInt64)
+
+            # Verify 2-step alternating parity and capture snapshot/restore + replay advance
+            snap0 = TS.snapshot_cow_slots(model_cow)
+            time_step!(model_cow, 1.0f0)
+            @test TS.cow_parity(model_cow) === all_ones
+            snap1 = TS.snapshot_cow_slots(model_cow)
+
+            TS.restore_cow_slots!(model_cow, snap0)
+            @test TS.cow_parity(model_cow) === zero(UInt64)
+            TS.advance_cow_slots!(model_cow)
+            @test TS.cow_parity(model_cow) === all_ones
+            TS.restore_cow_slots!(model_cow, snap1)
+            @test TS.cow_parity(model_cow) === all_ones
+
+            time_step!(model_cow, 1.0f0)
+            @test TS.cow_parity(model_cow) === zero(UInt64)
+            time_step!(model_cow, 1.0f0)
+            @test TS.cow_parity(model_cow) === all_ones
+
+            # Exact 0-ULP bit-for-bit equivalence across all prognostic fields
+            for name in keys(prognostic_fields(model_ref))
+                arr_cow = Array(interior(prognostic_fields(model_cow)[name]))
+                arr_ref = Array(interior(prognostic_fields(model_ref)[name]))
+                @test all(isfinite, arr_cow)
+                @test arr_cow == arr_ref
+            end
+        else
+            @test TS.cow_parity(model_cow) === zero(UInt64)
+            @test isnothing(TS.snapshot_cow_slots(model_cow))
+        end
+    end
+
+    @testset "Scoped field layout and VMM Sel-48 tagging" begin
+        @test_throws ArgumentError AM.colblk_layout_mode!(:invalid)
+        AM.colblk_layout_mode!(:tier_b)
+        AM.vmm_sel48_enabled!(true)
+        try
+            @test AM.tier_a_field_layout() === :column_blocked
+            @test AM.tier_b_field_layout() === :column_blocked
+            observed = AM.with_gpu_field_layout(:column_blocked; compressed = true) do
+                isdefined(Oceananigans.Grids, :current_field_layout) ?
+                    getfield(Oceananigans.Grids, :current_field_layout)() : nothing
+            end
+            if isdefined(Oceananigans.Grids, :current_field_layout)
+                @test observed == (; layout = :column_blocked, compressed = true)
+            end
+        finally
+            AM.colblk_layout_mode!(:off)
+            AM.vmm_sel48_enabled!(false)
+        end
+    end
+end

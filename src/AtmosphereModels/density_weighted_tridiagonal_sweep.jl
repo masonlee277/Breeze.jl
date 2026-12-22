@@ -10,7 +10,8 @@ using Oceananigans.Architectures: CPU, GPU
 using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.Grids: AbstractGrid, ZFlatGrid, TwoSided, Closed, peripheral_node, topology
 using Oceananigans.Operators: Δz⁻¹, V⁻¹
-using Oceananigans.Solvers: BatchedTridiagonalSolver, LoadLevels, float_eltype, get_coefficient, load_arguments, load_spacings, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, LoadLevels, float_eltype, get_coefficient, load_arguments, load_spacings, masked_multiply,
+                            solve_columns_locally!
 using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, getclosure, ivd_diffusivity
 
 const NativeArchitecture = Union{CPU, GPU, Distributed{<:Union{CPU, GPU}}}
@@ -579,6 +580,8 @@ function Solvers.solve!(ϕ, solver::DensityWeightedImplicitSolver, rhs,
     rhs_argument = rhs === ϕ ? nothing : rhs
     solver_arguments = (clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, operator, w, ρ,
                         top_bc, bottom_bc, immersed_bc, ϕ_bc, args...)
+    solve_columns_locally!((ϕ,), (DensityWeightedColumns(rhs, solver.parameters, solver_arguments),), grid) && return nothing
+
     launch!(architecture(solver), grid, :xy, _solve_density_weighted_tridiagonal_z!,
             ϕ, rhs_argument, solver.t, grid, solver.parameters, ℓz, solver_arguments)
     return nothing

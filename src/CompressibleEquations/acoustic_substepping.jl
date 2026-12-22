@@ -2313,18 +2313,18 @@ end
         if Nz >= 2
             ρw⁰ = ρw′[i, j, 2]
             C⁻ = Cᴸ[i, j, 1]
-            p′★⁻ = C⁻ * ρθ′★[i, j, 1]
-            p′⁻ = C⁻ * ρθ′[i, j, 1]
+            ρθ′★⁻ = ρθ′★[i, j, 1]
+            ρθ′⁻ = ρθ′[i, j, 1]
             ρ′★⁻ = ρ′★[i, j, 1]
             ρ′⁻ = ρ′[i, j, 1]
 
             for k = 2:Nz
                 ρw⁺ = (dˢ⁻ != 0 || k < Nz) ? ρw′[i, j, k + 1] : zero(Φ)
 
-                Gρwᵖ, Gρwᵇ, p′★⁻, p′⁻, ρ′★⁻, ρ′⁻ =
+                Gρwᵖ, Gρwᵇ, C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻ =
                     vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
                                                        ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
-                                                       p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, FT)
+                                                       C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻, FT)
 
                 Gρwᵈ = vertical_damping_rhs(i, j, k, grid, dˢ⁻, ρw⁻, ρw⁰, ρw⁺)
                 Gρwˢ = sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw⁰)
@@ -2351,13 +2351,15 @@ end
     end
 end
 
+# The caller carries the factors of the pressure `Cᴸ ρθ′` of the level below, not the product. Then both products of
+# the difference are rounded, and a cell's pressure is the same number for the faces above and below it.
 @inline function vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
                                                     ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
-                                                    p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, ::Type{FT}) where FT
+                                                    C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻, ::Type{FT}) where FT
     @inbounds begin
         C⁰ = Cᴸ[i, j, k]
-        p′★⁰ = C⁰ * ρθ′★[i, j, k]
-        p′⁰ = C⁰ * ρθ′[i, j, k]
+        ρθ′★⁰ = ρθ′★[i, j, k]
+        ρθ′⁰ = ρθ′[i, j, k]
         ρ′★⁰ = ρ′★[i, j, k]
         ρ′⁰ = ρ′[i, j, k]
     end
@@ -2365,8 +2367,8 @@ end
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
     Δz⁻¹ᶠ = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
 
-    ∂r_p′★ = qᵈ * ((p′★⁰ - p′★⁻) * Δz⁻¹ᶠ)
-    ∂r_p′ˢ⁻ = qᵈ * ((p′⁰ - p′⁻) * Δz⁻¹ᶠ)
+    ∂r_p′★ = qᵈ * ((C⁰ * ρθ′★⁰ - C⁻ * ρθ′★⁻) * Δz⁻¹ᶠ)
+    ∂r_p′ˢ⁻ = qᵈ * ((C⁰ * ρθ′⁰ - C⁻ * ρθ′⁻) * Δz⁻¹ᶠ)
     Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★
 
     half = one(FT) / 2
@@ -2374,7 +2376,7 @@ end
     ρ′ᶜᶜᶠˢ⁻ = half * (ρ′⁻ + ρ′⁰)
     Gρwᵇ = qᵈ * g * (δτˢ⁻ * ρ′ᶜᶜᶠˢ⁻ + δτᵐ⁺ * ρ′ᶜᶜᶠ★)
 
-    return Gρwᵖ, Gρwᵇ, p′★⁰, p′⁰, ρ′★⁰, ρ′⁰
+    return Gρwᵖ, Gρwᵇ, C⁰, ρθ′★⁰, ρθ′⁰, ρ′★⁰, ρ′⁰
 end
 
 # θᴸ · (ρu)′ at an x-face. Used in the area-weighted horizontal
@@ -2422,18 +2424,18 @@ end
         if Nz >= 2
             ρw⁰ = ρw′[i, j, 2]
             C⁻ = Cᴸ[i, j, 1]
-            p′★⁻ = C⁻ * ρθ′★[i, j, 1]
-            p′⁻ = C⁻ * ρθ′[i, j, 1]
+            ρθ′★⁻ = ρθ′★[i, j, 1]
+            ρθ′⁻ = ρθ′[i, j, 1]
             ρ′★⁻ = ρ′★[i, j, 1]
             ρ′⁻ = ρ′[i, j, 1]
 
             for k = 2:Nz
                 ρw⁺ = (dˢ⁻ != 0 || k < Nz) ? ρw′[i, j, k + 1] : zero(Φ)
 
-                Gρwᵖ, Gρwᵇ, p′★⁻, p′⁻, ρ′★⁻, ρ′⁻ =
+                Gρwᵖ, Gρwᵇ, C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻ =
                     vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
                                                        ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
-                                                       p′★⁻, p′⁻, ρ′★⁻, ρ′⁻, FT)
+                                                       C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻, FT)
 
                 Gρwᵈ = vertical_damping_rhs(i, j, k, grid, dˢ⁻, ρw⁻, ρw⁰, ρw⁺)
                 Gρwˢ = sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw⁰)

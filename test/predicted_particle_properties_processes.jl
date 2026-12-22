@@ -736,7 +736,7 @@ end
                 𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, pˢᵗ, P), T, constants)
                 props = PPP.p3_fall_speed_properties(p3, ρ, ℳ, 𝒰, constants)
                 ref = PPP.p3_fall_speed_compute(p3, ρ, ℳ, props, constants)
-                PPP.p3_compute_fall_speeds!(μ, 1, 1, k, p3, ρ, ℳ, 𝒰, constants)
+                PPP.p3_compute_fall_speeds!(μ, 1, 1, k, grid, p3, ρ, ℳ, 𝒰, constants)
                 expected(𝕎) = k == 1 ? Breeze.AtmosphereModels.bottom_sedimentation_velocity(bc, -𝕎) : -𝕎
                 @test μ.wᶜˡ[1, 1, k] === expected(ref.𝕎ᶜˡ)
                 @test μ.wʳ[1, 1, k] === expected(ref.𝕎ʳ)
@@ -752,7 +752,7 @@ end
             q_nan = MoistureMassFractions(qᵛ, FT(NaN), FT(NaN))
             𝒰_nan = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q_nan, pˢᵗ, P), T, constants)
             for k in (1, 2)
-                PPP.p3_compute_fall_speeds!(μ, 1, 1, k, p3, ρ, nan_state, 𝒰_nan, constants)
+                PPP.p3_compute_fall_speeds!(μ, 1, 1, k, grid, p3, ρ, nan_state, 𝒰_nan, constants)
                 zeroed_at_bottom = k == 1 && !isnothing(bc)
                 for name in (:wᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
                     @test zeroed_at_bottom ? (μ[name][1, 1, k] === zero(FT)) : isnan(μ[name][1, 1, k])

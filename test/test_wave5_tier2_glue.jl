@@ -130,12 +130,6 @@ end
         @test typeof(P3Mod._p3_ice_tendencies_compacted_kernel!) <: Breeze.P3HeavyKernels
         @test typeof(P3Mod._p3_ice_tendencies_sparse_warp_kernel!) <: Breeze.P3HeavyKernels
         @test string(Breeze.KernelCompileHints()) == "Breeze.KernelCompileHints(false, false, 0, false)"
-
-        @test_throws ArgumentError Breeze.tridiag_codegen!(:invalid)
-        @test_throws ArgumentError Breeze.p3_codegen!(:invalid)
-        Breeze.tridiag_codegen!(:llvmgpu)
-        @test Breeze.tridiag_codegen() === :llvmgpu
-        Breeze.tridiag_codegen!(nothing)
     end
 
     grid = RectilinearGrid(CPU(), Float32; size = (4, 4, 6), extent = (4e3, 4e3, 6e3),

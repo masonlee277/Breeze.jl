@@ -49,44 +49,6 @@ function parse_optional_bool_env(name::String)
     throw(ArgumentError("Environment variable $name must be a boolean, got $(repr(raw))"))
 end
 
-const TRIDIAG_CODEGEN = Ref{Union{Nothing, Symbol}}(nothing)
-const P3_CODEGEN = Ref{Union{Nothing, Symbol}}(nothing)
-
-tridiag_codegen() = TRIDIAG_CODEGEN[]
-p3_codegen() = P3_CODEGEN[]
-
-function parse_optional_codegen_env(name::String)
-    raw = strip(lowercase(get(ENV, name, "")))
-    isempty(raw) && return nothing
-    mode = Symbol(raw)
-    mode in (:nvptx, :nvvm, :llvmgpu) ||
-        throw(ArgumentError("Environment variable $name must be nvptx, nvvm, or llvmgpu, got $(repr(raw))"))
-    return mode
-end
-
-function tridiag_codegen!(mode::Union{Nothing, Symbol})
-    (isnothing(mode) || mode in (:nvptx, :nvvm, :llvmgpu)) ||
-        throw(ArgumentError("`tridiag_codegen` must be nothing, :nvptx, :nvvm, or :llvmgpu, got $(repr(mode))"))
-    TRIDIAG_CODEGEN[] = mode
-    return mode
-end
-
-function p3_codegen!(mode::Union{Nothing, Symbol})
-    (isnothing(mode) || mode in (:nvptx, :nvvm, :llvmgpu)) ||
-        throw(ArgumentError("`p3_codegen` must be nothing, :nvptx, :nvvm, or :llvmgpu, got $(repr(mode))"))
-    P3_CODEGEN[] = mode
-    return mode
-end
-
-const HAS_WITH_KERNEL_HINTS_CODEGEN = hasmethod(Oceananigans.Utils.with_kernel_hints, Tuple{Any}, (:codegen,))
-
-@inline function apply_codegen_hint(backend, codegen)
-    if HAS_WITH_KERNEL_HINTS_CODEGEN && !isnothing(codegen)
-        return Oceananigans.Utils.with_kernel_hints(backend; codegen)
-    end
-    return backend
-end
-
 function load_kernel_compile_hints_from_env!(hints::KernelCompileHints = kernel_compile_hints)
     raw_maxregs = strip(get(ENV, "BREEZE_P3_MAXREGS", ""))
     parsed = KernelCompileHints(
@@ -96,8 +58,6 @@ function load_kernel_compile_hints_from_env!(hints::KernelCompileHints = kernel_
     )
     hints.override_p3_always_inline, hints.p3_always_inline, hints.p3_maxregs, hints.fastmath =
         parsed.override_p3_always_inline, parsed.p3_always_inline, parsed.p3_maxregs, parsed.fastmath
-    tridiag_codegen!(parse_optional_codegen_env("BREEZE_TRIDIAG_CODEGEN"))
-    p3_codegen!(parse_optional_codegen_env("BREEZE_P3_CODEGEN"))
     return hints
 end
 
@@ -106,6 +66,7 @@ const VerticalTridiagonalKernels = Union{
     typeof(CompressibleEquations._solve_density_weighted_columns_in_place_z!),
     typeof(CompressibleEquations._solve_tridiagonal_columns_in_place_z!),
     typeof(CompressibleEquations._build_and_solve_implicit_advection_predictors!),
+    typeof(CompressibleEquations._solve_vertical_momentum!),
     typeof(CompressibleEquations._solve_vertical_momentum_and_recover!),
 }
 
@@ -126,27 +87,37 @@ const P3HeavyKernels = Union{
     typeof(Microphysics.PredictedParticleProperties._p3_ice_tendencies_sparse_warp_kernel!),
 }
 
-@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::P3HeavyKernels)
-    backend = Oceananigans.Architectures.device(arch)
+const AcousticStageKernels = Union{
+    typeof(CompressibleEquations._compute_linearization_basic_state!),
+    typeof(CompressibleEquations._initialize_stage_perturbations!),
+    typeof(CompressibleEquations._initialize_stage_perturbations_no_rewind!),
+}
+
+# Options for the compiler. `Oceananigans.Utils.approximate_math!` chooses the accuracy of the divisions and functions in `math_hints`.
+@inline kernel_hints(::Union{Float32FastMathKernels, AcousticStageKernels}) = Oceananigans.Utils.math_hints()
+@inline kernel_hints(::P3HeavyKernels) = (; Oceananigans.Utils.math_hints()..., cold_outline = :body, maxregs = 128)
+@inline kernel_hints(::typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!)) = Oceananigans.Utils.math_hints()
+@inline kernel_hints(::VerticalTridiagonalKernels) = (; codegen = :llvmgpu, lsr = false, shared_recip = :rcp_2nr_markstein_all)
+# (this solve has always had the compiler's default division)
+@inline kernel_hints(::typeof(CompressibleEquations._solve_density_weighted_columns_in_place_z!)) = (;)
+
+@inline hinted_device(arch, kernel!) = Oceananigans.Utils.with_kernel_hints(Oceananigans.Architectures.device(arch); kernel_hints(kernel!)...)
+
+@inline Oceananigans.Utils.kernel_backend(arch, grid, kernel!::AcousticStageKernels) = hinted_device(arch, kernel!)
+
+@inline function Oceananigans.Utils.kernel_backend(arch, grid, kernel!::P3HeavyKernels)
+    backend = hinted_device(arch, kernel!)
     override_inline = kernel_compile_hints.override_p3_always_inline
     maxregs = kernel_compile_hints.p3_maxregs
     use_fastmath = kernel_compile_hints.fastmath && eltype(grid) === Float32
-    codegen = P3_CODEGEN[]
-    (!override_inline && maxregs == 0 && !use_fastmath && isnothing(codegen)) && return backend
+    (!override_inline && maxregs == 0 && !use_fastmath) && return backend
     override_inline && (backend = Oceananigans.Utils.with_kernel_hints(backend; always_inline=kernel_compile_hints.p3_always_inline))
     use_fastmath    && (backend = Oceananigans.Utils.with_kernel_hints(backend; fastmath=true))
     maxregs > 0     && (backend = Oceananigans.Utils.with_kernel_hints(backend; maxregs))
-    return apply_codegen_hint(backend, codegen)
+    return backend
 end
 
-@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::VerticalTridiagonalKernels)
-    backend = Oceananigans.Architectures.device(arch)
-    use_fastmath = kernel_compile_hints.fastmath && eltype(grid) === Float32
-    use_fastmath && (backend = Oceananigans.Utils.with_kernel_hints(backend; fastmath=true))
-    return apply_codegen_hint(backend, TRIDIAG_CODEGEN[])
-end
-
-@inline function Oceananigans.Utils.kernel_backend(arch, grid, ::Float32FastMathKernels)
-    backend = Oceananigans.Architectures.device(arch)
+@inline function Oceananigans.Utils.kernel_backend(arch, grid, kernel!::Float32FastMathKernels)
+    backend = hinted_device(arch, kernel!)
     return (kernel_compile_hints.fastmath && eltype(grid) === Float32) ? Oceananigans.Utils.with_kernel_hints(backend; fastmath=true) : backend
 end

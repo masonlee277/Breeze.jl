@@ -55,7 +55,9 @@ using Breeze.Thermodynamics:
     MoistureMassFractions,
     LiquidIceDensityState,
     LiquidIcePotentialTemperatureState,
+    VaporEquivalentExponent,
     StaticEnergyState,
+    air_pressure,
     adjustment_saturation_specific_humidity,
     saturation_specific_humidity,
     density,
@@ -700,6 +702,22 @@ end
                                     g_constants, transport_rime, cloud.μᶜˡ, cloud.λᶜˡ)
             @test ρᶠ_above ≈ ρᶠ_below rtol=FT(1e-12)
             @test p3.process_rates.minimum_rime_density < ρᶠ_above < p3.process_rates.maximum_rime_density
+        end
+    end
+
+    @testset "The pressure at a known temperature has the bits of the pressure without it [$FT]" for FT in test_float_types()
+        constants = ThermodynamicConstants(FT)
+        default_solver = Breeze.NewtonSolver(FT)
+        loose_solver = Breeze.NewtonSolver(FT; abstol=FT(1e-3), reltol=FT(1e-3), maxiter=4)
+
+        for solver in (default_solver, loose_solver, Breeze.FixedIterations(2)),
+            θ in FT.((240, 273, 300, 330)), ρ in FT.((0.2, 0.7, 1.2)), qˡ in FT.((0, 1e-6, 4e-3)), qⁱ in FT.((0, 1e-5, 3e-3))
+
+            q = MoistureMassFractions(FT(1e-2), qˡ, qⁱ)
+            𝒰 = LiquidIceDensityState(θ, q, FT(1e5), ρ, solver, VaporEquivalentExponent())
+            T = temperature(𝒰, constants)
+            @test isfinite(T)
+            @test air_pressure(𝒰, constants, T) === air_pressure(𝒰, constants)
         end
     end
 

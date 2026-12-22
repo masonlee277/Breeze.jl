@@ -265,8 +265,11 @@ end
 assemble_stage_forcing!(::AcousticRungeKutta3, model, Δt) = nothing
 assemble_post_loop_stage_forcing!(::AcousticRungeKutta3, model, Δt) = nothing
 
-# Wicker–Skamarock re-linearizes the fast operator about each stage's entry state.
-refresh_stage_linearization!(::AcousticRungeKutta3, substepper, model) = prepare_acoustic_cache!(substepper, model)
+# Wicker–Skamarock re-linearizes the fast operator about each stage's entry state. Nothing reads the
+# linearization before the acoustic loop initializes its perturbations, whose launch evaluates it.
+# Other steppers launch it separately (`refresh_stage_linearization!`).
+folds_stage_linearization(ts) = Val(false)
+folds_stage_linearization(::AcousticRungeKutta3) = Val(true)
 
 # The round-off treatment of the acoustic loop's recovery of the full state, given the stage's.
 acoustic_loop_rounding(timestepper, rounding) = rounding
@@ -301,10 +304,9 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # to the current RK stage-entry state; the substep perturbations are
     # initialized with a rewind term inside the substep loop so the
     # WS-RK3 invariant still starts from Uⁿ.
-    if stage_prep_hoisted === Val(false)
-        @noinline refresh_stage_linearization!(ts, substepper, model)
-        @noinline cache_advecting_state!(model)
-    end
+    linearize = folds_stage_linearization(ts)
+    linearize === Val(false) && @noinline refresh_stage_linearization!(ts, substepper, model)
+    stage_prep_hoisted === Val(false) && @noinline cache_advecting_state!(model)
 
     # `update_state!` built the slow tendencies (advection + Coriolis + diffusion; PGF and
     # buoyancy are excluded — those are handled inside the substep loop in linearized form
@@ -335,7 +337,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
                                    AtmosphereModels.needs_post_loop_velocities(model.closure) ||
                                    any(field -> needs_implicit_solver(field.boundary_conditions), prognostic_fields(model))
     acoustic_rk3_substep_loop!(model, substepper, Δt, β, U⁰, θ_advection, acoustic_loop_rounding(ts, rounding);
-                               refresh_velocities_and_halos, no_rewind, implicit_advection_base)
+                               refresh_velocities_and_halos, no_rewind, implicit_advection_base, linearize)
 
     # With `PostLoopScalarTendencies`, build the scalar tendencies now, with the transport
     # velocity this loop just averaged, and assemble the scalars' stage forcing from them
@@ -776,8 +778,6 @@ function can_hoist_stage_prep(model, callbacks)
 end
 
 function hoist_acoustic_stage_prep!(model)
-    ts = model.timestepper
-    refresh_stage_linearization!(ts, ts.substepper, model)
     cache_advecting_state!(model)
     compute_closure_tendencies!(model; overwrite = Val(false))
     return nothing

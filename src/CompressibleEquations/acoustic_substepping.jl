@@ -509,8 +509,9 @@ end
 outer_step_start_transport_velocities(model) = model.velocities
 
 # Refresh the cached linearization quantities (θᴸ, Cᴸ) from the live model state. Called at
-# outer-step start by `freeze_linearization_state!` and at every RK stage by
-# `prepare_acoustic_cache!`. The base-state fields ρᴸ, ρθᴸ, pᴸ are `model.dynamics.dry_density`,
+# outer-step start by `freeze_linearization_state!` and at a stage by `prepare_acoustic_cache!`,
+# unless the launch that initializes the perturbations refreshes them (`linearize` in
+# `initialize_stage_perturbations!`). The base-state fields ρᴸ, ρθᴸ, pᴸ are `model.dynamics.dry_density`,
 # the formulation's ρθ field, and `model.dynamics.pressure` — read directly by the substep kernels.
 #
 # The loop's pressure perturbation is p′ = Cᴸ (ρθ)′, so Cᴸ is the slope ∂p/∂(ρθ), at fixed dry
@@ -528,33 +529,22 @@ outer_step_start_transport_velocities(model) = model.velocities
 # acoustic inertia is ρ and the loop's sound speed is (qᵈ Cᴸ θ)^½ = (γᵉ Rᵐ T)^½.
 function refresh_linearization_basic_state!(substepper::AcousticSubstepper, model)
     @apply_regionally launch_linearization_basic_state!(substepper, model)
+    fill_linearization_halos!(substepper)
+    return nothing
+end
 
-    # One tuple fill: fields that share a location and halo-filling kernels fill in one launch per side.
+# One tuple fill: fields that share a location and halo-filling kernels fill in one launch per side.
+fill_linearization_halos!(substepper) =
     fill_halo_regions!((substepper.linearization_potential_temperature,
                         substepper.linearization_pressure_coefficient,
                         substepper.fixed_composition_sensitivity))
-
-    return nothing
-end
 
 function launch_linearization_basic_state!(substepper, model)
     grid = model.grid
     arch = architecture(grid)
 
     launch!(arch, grid, :xyz, _compute_linearization_basic_state!,
-            substepper.linearization_potential_temperature,
-            substepper.linearization_pressure_coefficient,
-            substepper.fixed_composition_sensitivity,
-            grid,
-            model.formulation,
-            model.dynamics,
-            model.dynamics.dry_density,
-            model.dynamics.total_density,
-            model.temperature,
-            specific_prognostic_moisture(model),
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+            grid, linearization_coefficients(substepper), moisture_content_state(substepper, model))
 
     # The horizontal pressure-gradient force in `_explicit_horizontal_step!`
     # uses ∂x(pᴸ) directly. With `ExnerReferenceState` the reference depends
@@ -589,16 +579,24 @@ end
 # that adjusts the partition of its moisture, Cᴸ is the slope of the adjusted pressure along the
 # loop's flux instead. The divisors are zero only before `set!`; there they are replaced by one,
 # and θ = 0 has zero sensitivity.
-@kernel function _compute_linearization_basic_state!(θᴸ, Cᴸ, Λᴴ, grid, formulation, dynamics, dry_density,
-                                                     total_density, temperature_field,
-                                                     specific_prognostic_moisture,
-                                                     microphysics, microphysical_fields, constants)
+@kernel function _compute_linearization_basic_state!(grid, coefficients, state)
     i, j, k = @index(Global, NTuple)
+    linearize_basic_state!(i, j, k, grid, coefficients, state)
+end
+
+linearization_coefficients(substepper) =
+    (substepper.linearization_potential_temperature, substepper.linearization_pressure_coefficient)
+
+# Without coefficients, they are up to date.
+@inline linearize_basic_state!(i, j, k, grid, ::Nothing, state) = nothing
+
+@inline function linearize_basic_state!(i, j, k, grid, (θᴸ, Cᴸ)::Tuple, state)
+    (; formulation, dynamics, microphysics, microphysical_fields, constants, Λᴴ) = state
     @inbounds begin
-        ρᵈ  = dry_density[i, j, k]
-        ρ   = total_density[i, j, k]
-        T₀  = temperature_field[i, j, k]
-        qᵛᵉ = specific_prognostic_moisture[i, j, k]
+        ρᵈ  = state.ρᵈ[i, j, k]
+        ρ   = state.ρ[i, j, k]
+        T₀  = state.temperature[i, j, k]
+        qᵛᵉ = state.qᵛᵉ[i, j, k]
     end
 
     q  = grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛᵉ, microphysical_fields)
@@ -627,6 +625,7 @@ end
         Λᴴ[i, j, k] = λᴴ
         Cᴸ[i, j, k] = ζ * C * (1 + E / θ̂⁺)
     end
+    return nothing
 end
 
 """
@@ -636,7 +635,7 @@ Stage-start cache preparation. Refreshes the cached linearization
 quantities (θᴸ, Cᴸ) to the **stage-entry state** ``Uᴸ_\\mathrm{stage}``
 (per [Skamarock & Klemp 2008](@cite SkamarockKlemp2008) above eq. 16),
 recomputing them from the live `model.dynamics.*`. The rewind-perturbation
-initialization (`initialize_stage_perturbations!`, called next) handles
+initialization (`initialize_stage_perturbations!`) handles
 the stage start state by setting ``(ρ)′_\\mathrm{init} = U⁰ − Uᴸ_\\mathrm{stage}`` (zero for stage 1),
 where ``U⁰`` is the state the stage starts from (``Uⁿ`` under Wicker–Skamarock RK3).
 """
@@ -1545,7 +1544,7 @@ end
 
 # Initialize perturbation prognostics at each outer stage start (Skamarock
 # & Klemp 2008, above eq. 16): substep variables are deviations from the
-# linearization base Uᴸ (refreshed by `prepare_acoustic_cache!` just before).
+# linearization base Uᴸ, the state at the entry of the stage.
 # Each stage integrates from its start state U⁰: Uⁿ under WS-RK3, whose invariant is
 # ``U^{(k)} = Uⁿ + β_k Δt R(U^{(k-1)})``, and ``Uⁿ + Σⱼ αᵢⱼ (Yⱼ − Uⁿ)`` under a multirate
 # infinitesimal step. The WRF/MPAS trick: init the perturbations to the rewind
@@ -1565,10 +1564,14 @@ function fill_initial_perturbation_halos!(dynamics, substepper, model)
     return nothing
 end
 
+# With `linearize = Val(true)`, the same launch first refreshes θᴸ, Cᴸ and Λᴴ in each cell, from the state
+# it reads for the moisture content anyway (`moisture_content_state`).
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing;
-                                         no_rewind = Val(false), implicit_advection_base = nothing)
+                                         no_rewind = Val(false), implicit_advection_base = nothing,
+                                         linearize = Val(false))
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
-                                                  no_rewind, implicit_advection_base)
+                                                  no_rewind, implicit_advection_base, linearize)
+    linearize === Val(true) && fill_linearization_halos!(substepper)
     fill_initial_perturbation_halos!(model.dynamics, substepper, model)
     return nothing
 end
@@ -1594,12 +1597,14 @@ end
 end
 
 function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
-                                     no_rewind = Val(false), implicit_advection_base = nothing)
+                                     no_rewind = Val(false), implicit_advection_base = nothing,
+                                     linearize = Val(false))
+    coefficients = linearize === Val(true) ? linearization_coefficients(substepper) : nothing
     if no_rewind isa Val{true} && isnothing(residual)
         state = moisture_content_state(substepper, model)
         densities = moisture_tendency_densities_no_rewind(substepper, model)
         launch_initialize_stage_perturbations_no_rewind!(substepper, model, state, densities,
-                                                         forcing_interval, implicit_advection_base)
+                                                         forcing_interval, implicit_advection_base, coefficients)
     else
         # Prognostic perturbations: rewind init (`launch_initialize_stage_perturbations!`).
         # The loop integrates the pressure, so the thermodynamic perturbation (and the copy the divergence
@@ -1609,7 +1614,7 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
         # `forcing_interval` (`remove_moisture_content!`).
         state, densities = moisture_content_arguments(substepper, model, Uᴸ_outer)
         launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                               forcing_interval, residual, implicit_advection_base)
+                                               forcing_interval, residual, implicit_advection_base, coefficients)
         # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
         initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual)
     end
@@ -1618,7 +1623,7 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
 end
 
 function launch_initialize_stage_perturbations_no_rewind!(substepper, model, state, densities,
-                                                          forcing_interval, implicit_advection_base)
+                                                          forcing_interval, implicit_advection_base, coefficients)
     grid = model.grid
     _, _, TZ = topology(grid)
     _, top = closed_sides(TZ)
@@ -1636,15 +1641,16 @@ function launch_initialize_stage_perturbations_no_rewind!(substepper, model, sta
             substepper.stage_end_moisture_content,
             model.timestepper.Gⁿ[ρᵡ_name],
             model.dynamics.dry_density, ρᵡ,
-            grid, state, densities, forcing_interval, implicit_advection_base, size(grid, 3), top)
+            grid, state, densities, forcing_interval, implicit_advection_base, coefficients, size(grid, 3), top)
     return nothing
 end
 
 @kernel function _initialize_stage_perturbations_no_rewind!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, ρw′, w̄,
                                                             Gˢρᵡ, content, Gρᵡ, ρᴸ, ρθᴸ,
                                                             grid, state, densities, forcing_interval,
-                                                            implicit_advection_base, Nz, zero_top)
+                                                            implicit_advection_base, coefficients, Nz, zero_top)
     i, j, k = @index(Global, NTuple)
+    linearize_basic_state!(i, j, k, grid, coefficients, state)
     Gᵂ, ς = moisture_tendency_no_rewind(i, j, k, grid, state, densities)
     G = apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθᴸ, ρᴸ, implicit_advection_base)
     @inbounds begin
@@ -1669,7 +1675,7 @@ end
 # multirate step (`moisture_forcing`), so their type is not known in the caller. Behind the barrier
 # it is, and the launch is compiled for it rather than dispatched argument by argument.
 function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                                forcing_interval, residual, implicit_advection_base = nothing)
+                                                forcing_interval, residual, implicit_advection_base, coefficients)
     grid = model.grid
     # The per-stage Uᴸ for ρ and ρθ is held in `model.dynamics.dry_density` and the formulation's ρθ
     # field — untouched by the substep loop, so they equal the per-stage linearization base.
@@ -1689,7 +1695,8 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
             model.timestepper.Gⁿ[ρᵡ_name],
             Uᴸ_outer.ρᵈ, Uᴸ_outer[ρᵡ_name], Uᴸ_outer.ρu, Uᴸ_outer.ρv,
             model.dynamics.dry_density, ρᵡ, model.momentum.ρu, model.momentum.ρv,
-            grid, state, densities, forcing_interval, residual_fields(residual), implicit_advection_base)
+            grid, state, densities, forcing_interval, residual_fields(residual), implicit_advection_base,
+            coefficients)
     return nothing
 end
 
@@ -1720,8 +1727,9 @@ end
                                                   ρ_outer, ρθ_outer, ρu_outer, ρv_outer,
                                                   ρ_stage, ρθ_stage, ρu_stage, ρv_stage,
                                                   grid, state, densities, forcing_interval, residual,
-                                                  implicit_advection_base)
+                                                  implicit_advection_base, coefficients)
     i, j, k = @index(Global, NTuple)
+    linearize_basic_state!(i, j, k, grid, coefficients, state)
     W⁰, Gᵂ, ς = moisture_content_and_tendency(i, j, k, grid, state, densities)
     G = apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ_stage, ρ_stage, implicit_advection_base)
     @inbounds begin
@@ -3729,7 +3737,8 @@ the accumulated perturbations is rounded with the round-off treatment `rounding`
 function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stage, Uᴸ, advection, rounding;
                                     refresh_velocities_and_halos = true,
                                     no_rewind = Val(false),
-                                    implicit_advection_base = nothing)
+                                    implicit_advection_base = nothing,
+                                    linearize = Val(false))
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -3764,7 +3773,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     forcing_interval = Nτ * Δτ * substepper.thermodynamic_tendency_factor
     initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval,
                                     start_state_residual(model.timestepper, model);
-                                    no_rewind, implicit_advection_base)
+                                    no_rewind, implicit_advection_base, linearize)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval)

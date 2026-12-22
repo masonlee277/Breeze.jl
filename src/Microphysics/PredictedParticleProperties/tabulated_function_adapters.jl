@@ -136,6 +136,10 @@ end
         nothing, pack.range, pack.inverse_Δ)
 end
 
+@inline table_axes(pack::RimeDensityTablePack) = (pack.range, pack.inverse_Δ)
+@inline with_table_axes(pack::RimeDensityTablePack{N, Dims, C, A, R, D}, (range, inverse_Δ)) where {N, Dims, C, A, R, D} =
+    RimeDensityTablePack{N, Dims, C, A, R, D}(pack.data, range, inverse_Δ)
+
 struct TableTupleSlice{T, N, Dims, M, Offset, A} <: AbstractArray{T, N}
     data :: A
 end

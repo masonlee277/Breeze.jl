@@ -376,9 +376,10 @@ end
 end
 
 @kernel function _p3_ice_tendencies_compacted_kernel!(ice_active_warps, ice_active_count,
-                                                      G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                                      G, stage, μ, formulation, dynamics, grid, numbers, p3,
                                                       ρ_field, temperature_field, velocities, condensation_fields)
     thread_index = @index(Global, Linear) - 1
+    constants, p3 = with_known_numbers(p3, numbers)
     lane_offset = thread_index & 31
     warp_index = thread_index >>> 5
     active_warps = @inbounds Int(ice_active_count[1])
@@ -988,6 +989,23 @@ function p3_kernel_microphysics(p3::P3)
         p3.aerosol, p3.warm_rain_scheme, p3.condensation)
 end
 
+# Numbers that stay the same during a run, as a type: the ice kernel is compiled with their values.
+# It uses about 130 of them, and otherwise loads each one.
+known_numbers(p3::P3, constants) = Val((constants, p3.process_rates, table_axes(p3.ice.table_1), table_axes(p3.ice.table_2)))
+
+@inline function with_known_numbers(p3::P3, ::Val{numbers}) where numbers
+    constants, process_rates, table_1, table_2 = numbers
+    ice = p3.ice
+    known_ice = IceParticles(ice.minimum_rime_density, ice.maximum_rime_density, ice.maximum_shape_parameter,
+                             ice.reference_air_density, ice.maximum_mean_diameter, ice.minimum_mean_diameter,
+                             with_table_axes(ice.table_1, table_1), with_table_axes(ice.table_2, table_2), ice.packed_slab)
+    known_p3 = PredictedParticlePropertiesMicrophysics(p3.minimum_mass_mixing_ratio, p3.minimum_number_mixing_ratio,
+                                                       known_ice, p3.rain, p3.cloud, process_rates,
+                                                       p3.precipitation_boundary_condition, p3.negative_moisture_correction,
+                                                       p3.aerosol, p3.warm_rain_scheme, p3.condensation)
+    return constants, known_p3
+end
+
 @inline function p3_warm_tendency_fields(G, p3::P3)
     return merge((; G.ρqᵛ, G.ρqᶜˡ, G.ρqʳ, G.ρnʳ, G.ρqⁱ, G.ρnⁱ, G.ρqʷⁱ),
                  p3_aerosol_tendency_fields(G, p3.aerosol))
@@ -1097,7 +1115,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             ice_args = convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
                                                 tendency_fields, stage, microphysical_fields,
                                                 model.formulation, model.dynamics, grid,
-                                                model.thermodynamic_constants, kernel_p3, ρ_field,
+                                                known_numbers(p3, model.thermodynamic_constants), kernel_p3, ρ_field,
                                                 temperature_field, vertical_velocity, condensation_fields))
             with_p3_l2_persistence(arch, kernel_p3) do
                 launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args)

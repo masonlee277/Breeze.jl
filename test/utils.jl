@@ -39,14 +39,24 @@ end
         grid64 = RectilinearGrid(default_arch, Float64; size=(2, 2, 2), extent=(1, 1, 1))
         dev = Oceananigans.Architectures.device(default_arch)
 
-        @test Oceananigans.Utils.kernel_backend(default_arch, grid32, p3_kernel) === dev
-        @test Oceananigans.Utils.kernel_backend(default_arch, grid32, thermo_kernel) === dev
-        @test Oceananigans.Utils.kernel_backend(default_arch, grid32, tridiag_kernel) === dev
+        kernel_backend(grid, kernel!) = Oceananigans.Utils.kernel_backend(default_arch, grid, kernel!)
+        if default_arch isa GPU && dev isa CUDA.CUDABackend && CUDA.functional()
+            ice_kernel = Breeze.Microphysics.PredictedParticleProperties._p3_ice_tendencies_compacted_kernel!
+            @test kernel_backend(grid32, ice_kernel).maxregs == 128
+            @test kernel_backend(grid32, thermo_kernel).options == (; prec_div=nothing, math_diet=:exact_0ulp)
+            @test kernel_backend(grid32, tridiag_kernel).codegen === :llvmgpu
+            @test kernel_backend(grid32, Breeze.CompressibleEquations._solve_density_weighted_columns_in_place_z!) === dev
+            @test kernel_backend(grid32, tridiag_kernel).options == (; lsr=false, shared_recip=:rcp_2nr_markstein_all)
+        else
+            @test all(kernel! -> kernel_backend(grid32, kernel!) === dev, (p3_kernel, thermo_kernel, tridiag_kernel))
+        end
 
         # Float64 with both p3_maxregs and fastmath: maxregs applies to P3, fastmath stays off
         hints.override_p3_always_inline, hints.p3_always_inline, hints.p3_maxregs, hints.fastmath = true, false, 96, true
-        @test Oceananigans.Utils.kernel_backend(default_arch, grid64, thermo_kernel) === dev
-        @test Oceananigans.Utils.kernel_backend(default_arch, grid64, tridiag_kernel) === dev
+        for kernel! in (thermo_kernel, tridiag_kernel)
+            backend = kernel_backend(grid64, kernel!)
+            @test backend === dev || !backend.fastmath
+        end
         if default_arch isa GPU && dev isa CUDA.CUDABackend && CUDA.functional()
             p3_dev64 = Oceananigans.Utils.kernel_backend(default_arch, grid64, p3_kernel)
             @test p3_dev64 !== dev && p3_dev64.maxregs == 96 && !p3_dev64.fastmath

@@ -13,7 +13,7 @@ using Breeze.RoundingTreatments: rounding_error
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
 using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Grids: topology, Periodic, Flat
-using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
+using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index

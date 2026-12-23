@@ -731,9 +731,10 @@ end
     Γ = cloud_condensation_correlation(p3.condensation, subgrid_statistics, qᵛ, qᵛ⁺ˡ,
                                        ℳ_adjusted.qᶜˡ, T, P, ρ, constants)
 
+    # Whether implicit rates take the place of the explicit exchange, so that it is only computed where it is read
+    replaced = asks(ask_first, ρ) && liquid_relaxation_is_active(liquid_stage)
     phase1 = p3_phase1_rates(p3, ρ, ℳ_adjusted, constants, state,
-                             temperature_tendency, pressure_tendency, Γ,
-                             asks(ask_first, ρ) && liquid_relaxation_is_active(liquid_stage))
+                             temperature_tendency, pressure_tendency, Γ, replaced)
     phase2 = p3_phase2_rates(p3, ρ, ℳ_adjusted, constants, state, phase1)
 
     # === EXTRACT RATES INTO LOCAL VARIABLES FOR SINK LIMITING ===
@@ -851,11 +852,15 @@ end
     # budgets, so the cloud/rain/ice budgets below must see the final vapor-limited
     # rates.
     qᵗ = q.vapor + q.liquid + q.ice
-    liquid_rates = limit_liquid_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
-                                            rain_condensation, rain_evaporation, coating_condensation,
-                                            coating_evaporation,
-                                            qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
-                                            temperature_tendency, pressure_tendency, Γ)
+    liquid_rates = if replaced && !explicit_exchange_is_read(p3, total_ice_mass(qⁱ, qʷⁱ), phase1.ice_relaxation)
+        (; cond = condensation, ccn_activation_mass, ccn_activation_number, rain_cond = rain_condensation,
+         rain_evap = rain_evaporation, coat_cond = coating_condensation, coat_evap = coating_evaporation)
+    else
+        limit_liquid_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                 rain_condensation, rain_evaporation, coating_condensation, coating_evaporation,
+                                 qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
+                                 temperature_tendency, pressure_tendency, Γ)
+    end
     # On the grid, the liquid vapor exchange and activation are instead advanced implicitly over
     # the coming stage (see `implicit_liquid_relaxation.jl`); the explicit caps above stay the
     # gridless path and the fallback before the first time step.

@@ -1,5 +1,5 @@
 #####
-##### Opt-in runtime hooks for GPU field layouts, VMM tagging, sparse warp masks, CoW swaps, and green contexts
+##### Opt-in runtime hooks for GPU field layouts, VMM tagging, sparse warp masks, CoW swaps, and company for the microphysics
 #####
 
 using Oceananigans: instantiated_location
@@ -164,41 +164,12 @@ function cow_pair_scalar_field(field::Field)
 end
 
 #####
-##### Green context fork-join hooks
-#####
-
-const USE_GREEN_CTX = Ref{Bool}(false)
-
-green_context_enabled() = USE_GREEN_CTX[]
-green_context_enabled!(enabled::Bool) = (USE_GREEN_CTX[] = enabled)
-
-function create_green_context(arch)
-    if USE_GREEN_CTX[] && isdefined(Utils, :green_ctx_create)
-        return getfield(Utils, :green_ctx_create)(arch)
-    end
-    return nothing
-end
-
-function active_green_context_split(arch, green_context)
-    if !isnothing(green_context) && isdefined(Utils, :green_ctx_active_split)
-        return getfield(Utils, :green_ctx_active_split)(arch, green_context)
-    end
-    return nothing
-end
-
-function fork_join_green_context!(branch_a::FA, branch_b::FB, arch, green_context) where {FA, FB}
-    if !isnothing(green_context) && isdefined(Utils, :green_ctx_fork_join!)
-        return getfield(Utils, :green_ctx_fork_join!)(arch, green_context, branch_a, branch_b)
-    end
-    return (branch_a(), branch_b())
-end
-
-#####
 ##### Microphysics and time-stepper dispatch hooks (extended by concrete modules)
 #####
 
 @inline should_flush_p3_subfloor(microphysics) = false
 @inline flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush) = nothing
 @inline sedimentation_active_warps(microphysics, microphysical_fields) = nothing
-@inline supports_green_context_microphysics(microphysics) = false
-@inline green_context_handle(timestepper) = nothing
+
+# Whether `compute_microphysical_tendencies!(microphysics, model, others!)` runs the launches of `others!()` beside its own, and reads neither a tracer nor a closure field
+@inline takes_company(microphysics, microphysical_fields) = false

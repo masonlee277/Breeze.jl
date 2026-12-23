@@ -2,7 +2,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Fields: Center, ZeroField
 using Oceananigans.Grids: inactive_cell
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
-using Oceananigans.Utils: launch!, with_l2_persistence
+using Oceananigans.Utils: launch!, launch_beside!, take_entries!, with_l2_persistence
 
 using Breeze.AtmosphereModels: AtmosphereModels as AM
 using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, patankar_sink_fraction,
@@ -10,7 +10,7 @@ using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, pa
 
 using Breeze: Microphysics
 
-using KernelAbstractions: @kernel, @index, @localmem, @synchronize
+using KernelAbstractions: @kernel, @index, @groupsize, @localmem, @synchronize
 using KernelAbstractions.NDIteration: StaticSize
 
 const P3 = PredictedParticlePropertiesMicrophysics
@@ -386,9 +386,16 @@ end
 @kernel function _p3_ice_tendencies_compacted_kernel!(ice_active_warps, ice_active_count,
                                                       G, stage, μ, formulation, dynamics, grid, constants, p3,
                                                       ρ_field, temperature_field, velocities, condensation_fields)
-    thread_index = @index(Global, Linear) - 1
+    # Each workgroup takes the next warps of the list, so several launches can work through it together
+    first_warp = @localmem Int32 (1,)
+    if @index(Local, Linear) == 1
+        @inbounds first_warp[1] = take_entries!(ice_active_count, @groupsize()[1] ÷ P3_WARP_SIZE)
+    end
+    @synchronize()
+
+    thread_index = @index(Local, Linear) - 1
     lane_offset = thread_index & 31
-    warp_index = thread_index >>> 5
+    warp_index = @inbounds Int(first_warp[1]) + thread_index >>> 5
     active_warps = @inbounds Int(ice_active_count[1])
 
     if warp_index < active_warps
@@ -1062,10 +1069,14 @@ function launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count,
     return nothing
 end
 
-function AM.compute_microphysical_tendencies!(p3::P3, model)
+AM.compute_microphysical_tendencies!(p3::P3, model) = AM.compute_microphysical_tendencies!(p3, model, nothing)
+
+# `others` launches what may run beside the ice, which computes long and needs little of the memory
+function AM.compute_microphysical_tendencies!(p3::P3, model, others)
     grid = model.grid
     arch = grid.architecture
     μ = model.microphysical_fields
+    isnothing(others) || AM.takes_company(p3, μ) || others()
     ρ_field = AM.total_density(model.dynamics)
     temperature_field = model.temperature
     condensation_fields = subgrid_supersaturation_fields(p3.condensation, model)
@@ -1108,9 +1119,11 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
                                                 model.formulation, model.dynamics, grid,
                                                 model.thermodynamic_constants, kernel_p3, ρ_field,
                                                 temperature_field, vertical_velocity, condensation_fields))
-            with_p3_l2_persistence(arch, kernel_p3) do
+            launch_ice! = () -> with_p3_l2_persistence(arch, kernel_p3) do
                 launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args)
             end
+            isnothing(others) ? launch_ice!() : launch_beside!(launch_ice!, others, arch, length(grid))
+            return nothing
         elseif mode === :sparse_warp && haskey(μ, :ice_warp_mask)
             AM.reset_warp_mask!(μ.ice_warp_mask)
             launch!(arch, grid, :xyz, _p3_warm_tendencies_sparse_warp_kernel!,

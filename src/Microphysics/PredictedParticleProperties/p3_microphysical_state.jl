@@ -347,7 +347,8 @@ function p3_ice_dispatch_workspace(p3::P3, grid)
         maximum_warps = cld(Nx, P3_WARP_SIZE) * Ny * Nz
         ArrayType = array_type(child_architecture(grid.architecture))
         ice_active_warps = ArrayType{Tuple{UInt32, UInt32}}(undef, maximum_warps)
-        ice_active_count = fill!(ArrayType{Int32}(undef, 1), Int32(0))
+        # the length of the list, and how many of its warps a workgroup has taken
+        ice_active_count = fill!(ArrayType{Int32}(undef, 2), Int32(0))
         return (; ice_active_warps, ice_active_count)
     elseif mode === :sparse_warp && p3_supports_sparse_warp_mask(grid)
         return (; ice_warp_mask = AM.allocate_warp_mask(grid.architecture, grid))
@@ -366,7 +367,7 @@ end
     Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps)})
 
 @inline AM.sedimentation_active_warps(::P3, μ) = get(μ, :sedimentation_active_warps, nothing)
-@inline AM.supports_green_context_microphysics(p3::P3) = p3.condensation isa GridMeanCondensation
+AM.takes_company(p3::P3, μ) = p3_ice_dispatch_mode() === :compacted && haskey(μ, :ice_active_warps) && p3.condensation isa GridMeanCondensation
 @inline AM.should_flush_p3_subfloor(::P3) = p3_floor_flush()
 
 @inline flush_cloud_number!(μ, ::Nothing, i, j, k, zero_density) = nothing

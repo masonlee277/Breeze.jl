@@ -179,24 +179,6 @@ end
         @test !AM.warp_active(sed_mask, 1, 1, 3, 4, 4)
     end
 
-    @testset "GreenContext CPU fallback and GraphCache key hooks" begin
-        AM.green_context_enabled!(true)
-        try
-            @test AM.green_context_enabled()
-            @test isnothing(AM.create_green_context(CPU()))
-            @test isnothing(AM.active_green_context_split(CPU(), nothing))
-            ran = Symbol[]
-            res = AM.fork_join_green_context!(() -> (push!(ran, :a); 1), () -> (push!(ran, :b); 2), CPU(), nothing)
-            @test res == (1, 2)
-            @test ran == [:a, :b]
-        finally
-            AM.green_context_enabled!(false)
-        end
-
-        @test AM.supports_green_context_microphysics(P3Microphysics(Float32; thermodynamic_constants = ThermodynamicConstants(Float32)))
-        @test !AM.supports_green_context_microphysics(nothing)
-    end
-
     @testset "Vertical velocities share memory with their copies" begin
         implicit = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(Float32; cfl = 1.0f-4)
         advection = Oceananigans.UpwindBiased(Float32; order = 1, time_discretization = implicit)

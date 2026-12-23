@@ -11,7 +11,8 @@ using Oceananigans.BoundaryConditions: BoundaryConditions as OceananigansBC,
 using Oceananigans.Fields: AbstractField, ConstantField, Field, ZeroField
 using Oceananigans.Forcings: DirectionalMask, LinearTarget, MultipleForcings, Relaxation,
                              onefunction, zerofunction
-using Oceananigans.Grids: Center
+using Oceananigans.Architectures: ReactantState, child_architecture
+using Oceananigans.Grids: AbstractGrid, Center
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: div_xyᶜᶜᶜ
@@ -29,11 +30,11 @@ using Oceananigans.TimeSteppers:
     compute_flux_bc_tendencies!,
     step_lagrangian_particles!
 
-using Oceananigans.TurbulenceClosures: step_closure_prognostics!, AnisotropicMinimumDissipation, ScalarDiffusivity
+using Oceananigans.TurbulenceClosures: step_closure_prognostics!, may_read_solution, AnisotropicMinimumDissipation, ScalarDiffusivity
 using Oceananigans.TurbulenceClosures.Smagorinskys: Smagorinsky, LillyCoefficient
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
-                                compute_closure_tendencies!, refreshes_state_after_update, invalid_time_step,
+                                compute_closure_tendencies!, closure_tendencies_read_tracers, refreshes_state_after_update, invalid_time_step,
                                 continuity_density, thermodynamic_density
 
 using Breeze.BoundaryConditions: BulkDragFunction, BulkSensibleHeatFluxFunction, BulkVaporFluxFunction,
@@ -52,6 +53,7 @@ using Breeze.CompressibleEquations:
     WickerSkamarock3,
     stage_fractions,
     acoustic_rk3_substep_loop!,
+    starts_in_one_launch,
     prepare_acoustic_cache!,
     freeze_linearization_state!,
     seed_time_averaged_velocities!,
@@ -273,6 +275,7 @@ folds_stage_linearization(ts) = Val(false)
 folds_stage_linearization(::AcousticRungeKutta3) = Val(true)
 
 CompressibleEquations.spends_tendencies(::AcousticRungeKutta3) = true
+CompressibleEquations.builds_scalar_tendencies_before_loop(ts::AcousticRungeKutta3) = ts.scalar_tendencies isa PreLoopScalarTendencies
 
 # The round-off treatment of the acoustic loop's recovery of the full state, given the stage's.
 acoustic_loop_rounding(timestepper, rounding) = rounding
@@ -806,6 +809,30 @@ function hoist_acoustic_stage_prep!(model)
     return nothing
 end
 
+# Whether the next stage computes every tracer from `U⁰` and its tendency before anybody reads it, so that the tracers needn't be turned
+# back into densities. In between, only flux boundary conditions, the closure's own tendencies and the coefficients
+# of the implicit solves could read them: conditions other than the known ones may, and of those a gustiness that is computed from the
+# TKE does. Listing `F129a` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
+function stage_replaces_tracers(model)
+    model.timestepper isa AcousticRungeKutta3 && model.timestepper.scalar_tendencies isa PreLoopScalarTendencies || return false
+    child_architecture(architecture(model.grid)) isa ReactantState && return false
+    (closure_tendencies_read_tracers(model.closure) || may_read_solution(model.closure)) && return false
+    conditions_read_tracers(field) = !is_autonomous_field_bcs(field) || may_contain(TKEGustiness, typeof(field.boundary_conditions))
+    return !any(conditions_read_tracers, values(prognostic_fields(model))) && !OceananigansUtils.switched_off("F129a")
+end
+
+# Whether something of type `T` has a part of type `S`, or may have one because the type of a part isn't known
+function may_contain(S, T, seen)
+    (T === Union{} || T in seen) && return false
+    push!(seen, T)
+    T isa Union && return may_contain(S, T.a, seen) || may_contain(S, T.b, seen)
+    T <: S && return true
+    T <: Union{Number, Symbol, Function, AbstractArray, AbstractGrid} && return false
+    return !isconcretetype(T) || any(part -> may_contain(S, part, seen), fieldtypes(T))
+end
+
+@generated may_contain(::Type{S}, ::Type{T}) where {S, T} = may_contain(S, T, Base.IdSet{Any}())
+
 function eager_acoustic_time_step!(model, Δt, callbacks)
     ts = model.timestepper
     β₁ = ts.β₁
@@ -825,21 +852,23 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
     hoist = can_hoist_stage_prep(model, callbacks)
     stage_prep! = hoist ? hoist_acoustic_stage_prep! : nothing
     stage_prep_hoisted = hoist ? Val(true) : Val(false)
+    left_to_stage = ((stage_replaces_tracers(model) ? (:tracer_density,) : ())...,
+                     (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...)
 
     tick_stage!(model.clock, β₁ * Δt)
     AtmosphereModels.update_atmosphere_state!(AtmosphereModels.update_radiation!, model, callbacks;
-                                              compute_tendencies = true, stage_prep!)
+                                              compute_tendencies = true, stage_prep!, left_to_stage)
     # Freeze the transport velocity the scalar tendencies were just built with; the next
     # stage's acoustic loop overwrites the live field before `scalar_substep!` reads it.
     # (With `PostLoopScalarTendencies` the stage refreezes it after its own loop.)
-    cache_transport_velocity!(model)
+    cache_transport_velocity!(model, left_to_stage)
 
     # Stage 2: U** = Uⁿ + (Δt/2) R(U*)
     acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks; stage_prep_hoisted)
 
     tick_stage!(model.clock, (β₂ - β₁) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; stage_prep!)
-    cache_transport_velocity!(model)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; stage_prep!, left_to_stage)
+    cache_transport_velocity!(model, left_to_stage)
 
     # Stage 3: Uⁿ⁺¹ = Uⁿ + Δt R(U**). Every stage restarts from Uⁿ, so only this stage's
     # rounding reaches Uⁿ⁺¹, and only this stage takes the time stepper's round-off treatment.

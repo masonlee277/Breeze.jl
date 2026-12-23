@@ -266,18 +266,13 @@ end
 @inline x_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂xTᶠᶜᶜ(i, j, k, grid, args...)
 @inline y_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂yTᶜᶠᶜ(i, j, k, grid, args...)
 
-function initialize_vertical_momentum_perturbation!(substepper, model::TerrainCompressibleModel, Uᴸ_outer,
-                                                    residual = nothing)
+function vertical_momentum_perturbation_launch(substepper, model::TerrainCompressibleModel, Uᴸ_outer, residual, zero_top)
     grid = model.grid
-    arch = architecture(grid)
-    _, _, TZ = topology(grid)
-    _, top = closed_sides(TZ)
-    launch!(arch, grid, :xyz, _initialize_terrain_vertical_momentum_perturbation!,
+    return (:xyz, _initialize_terrain_vertical_momentum_perturbation!,
             substepper.momentum_perturbation.w, substepper.time_averaged_velocities.w,
             Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
             model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
-            grid, residual, size(grid, 3), top)
-    return nothing
+            grid, residual, size(grid, 3), zero_top)
 end
 
 @kernel function _initialize_terrain_vertical_momentum_perturbation!(ρw̃′, w̄,
@@ -840,7 +835,7 @@ function compute_terrain_temperature_and_pressure!(model::TerrainCompressibleMod
     return nothing
 end
 
-function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::TerrainCompressibleModel)
+function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::TerrainCompressibleModel, left_to_stage = ())
     compute_terrain_temperature_and_pressure!(model)
 
     # Compute contravariant velocity and momentum for terrain transport

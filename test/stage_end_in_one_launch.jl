@@ -1,13 +1,13 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 #####
-##### The four launches at the end of an acoustic stage as one (`finish_stage_in_one_launch!`)
+##### The four launches at the end of an acoustic stage as one (`finish_stage_in_one_launch!`), and those at its start (`launch_stage_start!`)
 #####
 
 using Breeze
 using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, SplitExplicitTimeDiscretization,
-                                    NoDivergenceDamping, ends_in_one_launch
+                                    NoDivergenceDamping, ends_in_one_launch, starts_in_one_launch
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, materialize_terrain!
 using Breeze.TimeSteppers: AcousticRungeKutta3
 using Oceananigans
@@ -60,19 +60,27 @@ function with_four_launches(f)
 end
 
 in_one_launch(model) = Base.invokelatest(ends_in_one_launch, model.timestepper.substepper, model)
+starts_so(model) = Base.invokelatest(starts_in_one_launch, model.timestepper.substepper, model)
 
 @testset "The end of an acoustic stage in one launch" begin
     @testset "Same bits $topology $(nameof(typeof(damping)))" for (topology, damping) in
             (((Periodic, Periodic, Bounded), nothing), ((Periodic, Flat, Bounded), nothing), ((Flat, Periodic, Bounded), nothing),
              ((Periodic, Flat, Bounded), NoDivergenceDamping()))
         model = moist_bubble(topology; damping)
-        @test in_one_launch(model)
+        @test in_one_launch(model) && starts_so(model)
         expected = with_four_launches() do
             other = moist_bubble(topology; damping)
-            @test !in_one_launch(other)
+            @test !in_one_launch(other) && !starts_so(other)
             after_steps(other, 3)
         end
         @test same_bits(Base.invokelatest(after_steps, model, 3), expected)
+
+        # One without the other
+        withenv("AEOLUS_INFRA_DISABLE" => "F129b") do
+            only_ends = moist_bubble(topology; damping)
+            @test in_one_launch(only_ends) && !starts_so(only_ends)
+            @test same_bits(Base.invokelatest(after_steps, only_ends, 3), expected)
+        end
 
         # Nobody reads what the launch leaves out, nor the memory that it borrows
         Utils.SPOIL_UNREAD[] = true

@@ -1073,6 +1073,9 @@ end
 
 @inline AtmosphereModels.closure_tendency_names(::FlavorOfTKEClosure) = tuple(TKE_NAME)
 
+# Only explicit sinks are proportional to the TKE (`explicit_tke_sinks`)
+AtmosphereModels.closure_tendencies_read_tracers(::FlavorOfTKEClosure{<:VerticallyImplicitTimeDiscretization}) = false
+
 # Called by the time steppers at the start of every stage, after the flux boundary conditions have
 # been added to the tendencies; the tracers hold their density-weighted values here.
 function AtmosphereModels.compute_closure_tendencies!(Gⁿ, closure_fields, closure::FlavorOfTKEClosure, model, overwrite = Val(false))

@@ -75,7 +75,7 @@ stage_start_state(timestepper, model) = timestepper.U⁰
 # from: the next acoustic loop rebuilds it, and the implicit remainder in `scalar_substep!` (and
 # `implicit_sedimentation_step!`) must split the same velocity the explicit fraction in Gⁿ was
 # scaled by (invariant: ⟨w⟩ = wᵉ + wⁱ). Called once per stage, after each tendency computation.
-function cache_transport_velocity!(model)
+function cache_transport_velocity!(model, left_to_stage = ())
     substepper = model.timestepper.substepper
     w_cache = substepper.time_averaged_vertical_velocity_cache
     copy_parent!(w_cache, transport_velocities(model).w)
@@ -84,7 +84,8 @@ function cache_transport_velocity!(model)
     # of the mass flux they were built with, which the next acoustic loop likewise overwrites.
     # With `PostLoopScalarTendencies` only the post-loop build is followed by one
     # (`cache_post_loop_transport!`): `update_state!` builds no moisture tendencies.
-    cache_transport_density_tendency!(model.timestepper.scalar_tendencies, substepper, model)
+    :transport_density_tendency in left_to_stage ||
+        cache_transport_density_tendency!(model.timestepper.scalar_tendencies, substepper, model)
 
     return nothing
 end

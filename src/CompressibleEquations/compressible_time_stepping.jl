@@ -93,10 +93,11 @@ function compute_dry_mass_fraction!(model)
 end
 
 function launch_dry_mass_fraction!(grid, qᵈˣ, qᵈʸ, qᵈᶻ, ρᵈ, ρ)
-    launch!(grid.architecture, grid, face_with_halo_kernel_parameters(grid), _compute_dry_mass_fraction!,
-            qᵈˣ, qᵈʸ, qᵈᶻ, grid, ρᵈ, ρ)
+    launch!(grid.architecture, grid, dry_mass_fraction_launch(face_with_halo_kernel_parameters(grid), grid, qᵈˣ, qᵈʸ, qᵈᶻ, ρᵈ, ρ)...)
     return nothing
 end
+
+dry_mass_fraction_launch(extent, grid, qᵈˣ, qᵈʸ, qᵈᶻ, ρᵈ, ρ) = (extent, _compute_dry_mass_fraction!, qᵈˣ, qᵈʸ, qᵈᶻ, grid, ρᵈ, ρ)
 
 # Indices of the faces whose two neighboring cell centers `i - 1` and `i` both lie within the
 # array, halo included. A `Flat` direction has no halo and a single index.
@@ -410,7 +411,7 @@ pressure ``p = ρ R^m T`` is already diagnosed inside auxiliary thermodynamics v
 `update_auxiliary_dynamics_variable!`. Schemes whose moisture fractions read diagnostics
 updated later in that kernel opt out and recompute temperature and pressure here.
 """
-function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::CompressibleModel)
+function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::CompressibleModel, left_to_stage = ())
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -419,7 +420,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Compressi
     # `update_state!` fills every prognostic field, with `boundary_condition_args(model)`,
     # before computing the auxiliary variables, and nothing writes them in between.
 
-    compute_dry_mass_fraction!(model)
+    :dry_mass_fraction in left_to_stage || compute_dry_mass_fraction!(model)
 
     if !AtmosphereModels.computes_pressure_with_thermodynamics(model.microphysics)
         @apply_regionally launch!(arch, grid, :xyz,

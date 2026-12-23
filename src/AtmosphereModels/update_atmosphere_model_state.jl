@@ -50,8 +50,8 @@ TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendenc
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, stage_prep! = nothing) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, stage_prep!)
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, stage_prep! = nothing, left_to_stage=()) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, stage_prep!, left_to_stage)
 
 function use_green_context_update(model, callbacks, compute_tendencies)
     compute_tendencies || return false
@@ -124,7 +124,7 @@ function compute_closure_fields_and_halos!(model)
 end
 
 function run_green_context_hbm_branch!(model, model_fields, advecting_velocities, thermodynamic_args,
-                                       tracer_vertical_velocity, defer_closure, stage_prep!)
+                                       tracer_vertical_velocity, defer_closure, stage_prep!, left_to_stage)
     defer_closure && compute_closure_fields_and_halos!(model)
     if !isempty(model.tracers)
         tracer_advection = NamedTuple{keys(model.tracers)}(model.advection)
@@ -133,12 +133,12 @@ function run_green_context_hbm_branch!(model, model_fields, advecting_velocities
     end
     compute_thermodynamic_tendency!(model, thermodynamic_args, tracer_vertical_velocity)
     compute_dynamics_tendency!(model)
-    !isempty(model.tracers) && tracer_specific_to_density!(model)
+    :tracer_density in left_to_stage || tracer_specific_to_density!(model)
     isnothing(stage_prep!) || stage_prep!(model)
     return nothing
 end
 
-function update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!)
+function update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!, left_to_stage)
     fix_negative_moisture!(model)
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -149,7 +149,7 @@ function update_atmosphere_state_green_context!(update_radiation_fluxes!, model,
     fill_density = !continuity_density_is_prognostic(model.dynamics)
     defer_closure = can_defer_closure_fields(model)
     compute_auxiliary_variables!(model; fill_momentum = false, fill_density,
-                                 compute_thermodynamics = false, compute_closure = !defer_closure)
+                                 compute_thermodynamics = false, compute_closure = !defer_closure, left_to_stage)
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
@@ -175,7 +175,7 @@ function update_atmosphere_state_green_context!(update_radiation_fluxes!, model,
     compute_branch = () -> compute_microphysical_tendencies!(model)
     hbm_branch = () -> run_green_context_hbm_branch!(model, model_fields, advecting_velocities,
                                                      thermodynamic_args, tracer_vertical_velocity,
-                                                     defer_closure, stage_prep!)
+                                                     defer_closure, stage_prep!, left_to_stage)
     fork_join_green_context!(compute_branch, hbm_branch, arch, green_context)
 
     # Post-join: tail-release momentum tendencies on all SMs
@@ -183,10 +183,12 @@ function update_atmosphere_state_green_context!(update_radiation_fluxes!, model,
     return nothing
 end
 
+# `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
+# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                  compute_tendencies, stage_prep! = nothing)
+                                  compute_tendencies, stage_prep! = nothing, left_to_stage = ())
     if use_green_context_update(model, callbacks, compute_tendencies)
-        return update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!)
+        return update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!, left_to_stage)
     end
 
     fix_negative_moisture!(model)  # fix negative moisture from advection
@@ -202,7 +204,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # Momentum is a prognostic field, filled just above, and so is the continuity density
     # unless it is a reference profile (anelastic dynamics).
     fill_density = !continuity_density_is_prognostic(model.dynamics)
-    compute_auxiliary_variables!(model; fill_momentum = false, fill_density, compute_thermodynamics = false)
+    compute_auxiliary_variables!(model; fill_momentum = false, fill_density, compute_thermodynamics = false, left_to_stage)
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
@@ -217,7 +219,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
 
     compute_tendencies && compute_tendencies!(model, callbacks)
 
-    tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
+    :tracer_density in left_to_stage || tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
     isnothing(stage_prep!) || stage_prep!(model)
 
     return nothing
@@ -600,7 +602,7 @@ Compute auxiliary model variables:
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
 function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true,
-                                      compute_thermodynamics = true, compute_closure = true)
+                                      compute_thermodynamics = true, compute_closure = true, left_to_stage = ())
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
     compute_velocities!(model; fill_momentum, fill_density)
 
@@ -608,7 +610,7 @@ function compute_auxiliary_variables!(model; fill_momentum = true, fill_density 
     compute_thermodynamics && compute_auxiliary_thermodynamic_variables!(model)
 
     # Dispatch on dynamics type (computes pressure for compressible dynamics)
-    compute_auxiliary_dynamics_variables!(model)
+    compute_auxiliary_dynamics_variables!(model, left_to_stage)
 
     # Compute diffusivities. Oceananigans has no `compute_closure_fields!` for a bare array of
     # field-less closures (a per-column ensemble of e.g. `VerticalScalarDiffusivity`, for which
@@ -1093,6 +1095,11 @@ end
 
 # Scalar names written by `compute_closure_tendencies!`; closures extending this must honor `overwrite`.
 @inline closure_tendency_names(closure) = ()
+
+# Whether `compute_closure_tendencies!` may read the tracers
+closure_tendencies_read_tracers(closure) = !isempty(closure_tendency_names(closure))
+closure_tendencies_read_tracers(closures::Tuple) = any(closure_tendencies_read_tracers, closures)
+
 @inline closure_tendency_count(closure, name) = Int(name ∈ closure_tendency_names(closure))
 @inline closure_tendency_count(::Tuple{}, name) = 0
 

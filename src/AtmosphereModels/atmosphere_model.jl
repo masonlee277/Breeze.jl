@@ -3,7 +3,7 @@ using ..Thermodynamics: Thermodynamics, ThermodynamicConstants
 
 using Oceananigans: Oceananigans, AbstractModel, Center, CenterField, Clock, Field,
                     Centered, fields, prognostic_fields
-using Oceananigans.Advection: Advection, adapt_advection_order, cell_advection_timescale, materialize_advection
+using Oceananigans.Advection: Advection, adapt_advection_order, cell_advection_timescale, materialize_advection, with_tracer_lines
 using Oceananigans.AbstractOperations: @at
 using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.BoundaryConditions: FieldBoundaryConditions, regularize_field_boundary_conditions, needs_implicit_solver
@@ -304,6 +304,10 @@ function AtmosphereModel(grid;
     advection = merge(momentum_advection_tuple, scalar_advection_tuple)
     thermodynamic_name = thermodynamic_density_name(formulation)
     materialized_advection = NamedTuple(name => materialize_advection_scheme(name, scheme, grid, thermodynamic_name) for (name, scheme) in pairs(advection))
+    # Cloud, rain and ice are zero in most of the air, and their limiters and fluxes leave those cells out
+    condensate_names = filter(in(prognostic_field_names(microphysics)), keys(materialized_advection))
+    condensate_advection = map(scheme -> with_tracer_lines(scheme, grid), materialized_advection[condensate_names])
+    materialized_advection = merge(materialized_advection, condensate_advection)
 
     # Microphysical fields, including a prognostic aerosol reservoir `ρnᵃ`, start at zero. `ρnᵃ`
     # holds a ρ-weighted count, so it is filled in by `set_default_aerosol_number!` at the end of

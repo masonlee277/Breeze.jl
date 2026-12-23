@@ -45,6 +45,8 @@ function random_cell(rng, p3, constants, FT)
     temperatures = (freezing_temperature, homogeneous_freezing_temperature)
     T = uniform!(rng) < 0.2 ? pick!(rng, (prevfloat, identity, nextfloat))(FT(pick!(rng, temperatures))) : FT(200 + 105 * uniform!(rng))
     qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ = mass(), mass(), mass(), mass(), mass()
+    # Ice and its coat of water that reach the smallest mass only together
+    uniform!(rng) < 0.02 && (qⁱ = qʷⁱ = FT(p3.minimum_mass_mixing_ratio) / 2)
     p = FT(2e4 + 8e4 * uniform!(rng))
     state(qᵛ) = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ),
                                                                     FT(1e5), p), T, constants)
@@ -84,10 +86,24 @@ function other_rates(p3, constants, cells, expected)
     return others
 end
 
+# A warm rain scheme in which rain forms from any amount of cloud
+struct RainFromAnyCloud <: PPP.AbstractWarmRainScheme end
+const KK2000 = PPP.KhairoutdinovKogan2000()
+
+PPP.rain_autoconversion_rate(::RainFromAnyCloud, p3, qᶜˡ, Nᶜˡ, ρ, qʳ) = oftype(qᶜˡ, 1e-3) * max(0, qᶜˡ) * oftype(qᶜˡ, 1e8) / Nᶜˡ
+PPP.cloud_self_collection_rate(::RainFromAnyCloud, args...) = PPP.cloud_self_collection_rate(KK2000, args...)
+PPP.cloud_number_loss_from_autoconversion(::RainFromAnyCloud, args...) = PPP.cloud_number_loss_from_autoconversion(KK2000, args...)
+PPP.rain_accretion_rate(::RainFromAnyCloud, args...) = PPP.rain_accretion_rate(KK2000, args...)
+PPP.rain_self_collection_rate(::RainFromAnyCloud, args...) = PPP.rain_self_collection_rate(KK2000, args...)
+PPP.rain_seed_drop_mass(::RainFromAnyCloud, args...) = PPP.rain_seed_drop_mass(KK2000, args...)
+
 @testset "P3 rates that ask first [$FT, $name]" for FT in all_float_types(), # the exits compare factors to one after a rounded division
                                                     (name, options) in (("prescribed droplets", (;)),
                                                                         ("aerosol", (; aerosol = PPP.AerosolActivation(PPP.AerosolMode(FT); prognostic = true))),
                                                                         ("prognostic vapor excess", (; vapor_excess = PPP.PrognosticVaporExcess())),
+                                                                        ("another warm rain scheme", (; warm_rain_scheme = RainFromAnyCloud())),
+                                                                        ("rain from less than the smallest mass",
+                                                                         (; process_rates = PPP.ProcessRate(FT; autoconversion_threshold = 1e-16))),
                                                                         ("cells without ice", (;)))
     p3 = PPP.PredictedParticlePropertiesMicrophysics(FT; options...)
     # The kernel for cells without ice has a scheme without the tables of ice
@@ -123,5 +139,11 @@ end
         Base.delete_method(which(getproperty(PPP, question), Tuple{types...}))
         @test !isempty(wrong)
     end
+
+    # The threshold belongs to the ice: `>` in the place of `>=` is found, too
+    Core.eval(PPP, :(@inline explicit_exchange_is_read(p3::$(typeof(p3)), qⁱ::$FT, relaxation::$FT) =
+                     (qⁱ > p3.minimum_mass_mixing_ratio) & !relaxes_as_dry_ice(relaxation)))
+    @test !isempty(Base.invokelatest(other_rates, p3, constants, cells, expected))
+    Base.delete_method(which(PPP.explicit_exchange_is_read, Tuple{typeof(p3), FT, FT}))
     @test isempty(Base.invokelatest(other_rates, p3, constants, cells, expected))
 end

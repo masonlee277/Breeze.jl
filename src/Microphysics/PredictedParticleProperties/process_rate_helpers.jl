@@ -34,16 +34,18 @@ end
 #####
 ##### Few cells with ice hold cloud, and in few of them a sink exceeds its budget. With `ask_first = Val(true)`,
 ##### which the kernel of the ice passes, a part of the rates is computed only where somebody reads it. The rates
-##### are the same, bit by bit. A compiler can't do this: it doesn't know that a part is rarely read, nor that
-##### nobody reads the droplet sizes without cloud.
+##### are the same, bit by bit, for finite numbers. (NaN or infinity in the input spreads to other rates than without
+##### the questions, which only matters to somebody who looks for the origin of a crash.) A compiler can't do this: it
+##### doesn't know that a part is rarely read, nor that nobody reads the droplet sizes without cloud.
 #####
 
 @inline asks(::Val{ask_first}, x) where ask_first = ask_first && allow_sparse_branches(x)
 
 # Every reader of the droplet sizes looks for one of these masses first. With predicted aerosol the droplet
-# number is corrected in every cell
+# number is corrected in every cell, and another warm rain scheme may read the sizes anywhere
 @inline droplet_sizes_are_read(p3, qᶜˡ) =
-    !isnothing(p3.aerosol) | (qᶜˡ >= min(p3.minimum_mass_mixing_ratio, p3.process_rates.autoconversion_threshold))
+    !isnothing(p3.aerosol) | !(p3.warm_rain_scheme isa KhairoutdinovKogan2000) |
+    (qᶜˡ >= min(p3.minimum_mass_mixing_ratio, p3.process_rates.autoconversion_threshold))
 
 # Where the stage interval is known, implicit rates replace the explicit vapor exchange of cloud, rain,
 # activation and dry ice. What is left to read is the exchange of ice that doesn't relax as dry ice

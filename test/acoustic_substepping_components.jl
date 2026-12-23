@@ -1863,6 +1863,34 @@ end
             @test Array(interior(a)) == Array(interior(b))
         end
 
+        # The first substep of a stage reads, stores and damps nothing that it knows (`known_start`): the memory
+        # of the perturbations may hold anything before a step, and a step that stores and reads them has the same bits.
+        perturbations(s) = (s.density_perturbation, s.density_potential_temperature_perturbation,
+                            s.previous_density_potential_temperature_perturbation,
+                            s.momentum_perturbation.u, s.momentum_perturbation.v)
+        forget_perturbations!(m) = foreach(ϕ -> fill!(parent(ϕ), NaN), perturbations(m.timestepper.substepper))
+        function step_from_forgotten_perturbations(switched_off)
+            m = build_stage_model()
+            for _ in 1:2
+                forget_perturbations!(m)
+                withenv(() -> time_step!(m, FT(10)), "AEOLUS_INFRA_DISABLE" => switched_off)
+            end
+            return m
+        end
+        m_known, m_stored = step_from_forgotten_perturbations(nothing), step_from_forgotten_perturbations("F29")
+        for (a, b) in zip(Oceananigans.prognostic_fields(m_known), Oceananigans.prognostic_fields(m_stored))
+            @test all(isfinite, Array(interior(a)))
+            @test isequal(Array(interior(a)), Array(interior(b)))
+        end
+
+        known_start(m) = Breeze.CompressibleEquations.known_start(m, nothing, Val(true))
+        @test withenv(() -> known_start(m_known), "AEOLUS_INFRA_DISABLE" => "F29") === nothing
+        forget_perturbations!(m_known)
+        Breeze.CompressibleEquations.initialize_stage_perturbations!(m_known.timestepper.substepper, m_known,
+                                                                     m_known.timestepper.U⁰, forcing_interval;
+                                                                     no_rewind = Val(true), start = known_start(m_known))
+        @test all(ϕ -> all(isnan, Array(interior(ϕ))), perturbations(m_known.timestepper.substepper))
+
         # 3. Fused full-parent tracer conversion preserves density units in periodic halos
         #    (`c[0] == c[Nx]`), stays bounded over many steps, and broadcasts 1D anelastic density.
         Nx, Ny, Nz = size(grid)

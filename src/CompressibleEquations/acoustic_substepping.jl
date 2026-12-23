@@ -50,10 +50,10 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
-using Oceananigans.Utils: launch!, GraphCache, execute_captured!, supports_graphs
+using Oceananigans.Utils: launch!, GraphCache, execute_captured!, supports_graphs, switched_off
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
-using Oceananigans.Architectures: CPU, GPU
+using Oceananigans.Architectures: CPU, GPU, ReactantState, child_architecture
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
                           topology,
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
@@ -1564,13 +1564,62 @@ function fill_initial_perturbation_halos!(dynamics, substepper, model)
     return nothing
 end
 
+#####
+##### What the first substep of a stage knows of the perturbations without reading them
+#####
+##### No substep before it has changed (ρθ)′, so the divergence damping that is fused into its horizontal step
+##### subtracts exactly zero, and (ρθ)′ˢ⁻ isn't needed. In the stage that starts from Uⁿ, all perturbations are zero.
+#####
+
+struct KnownStart{all_zero} end
+
+# `nothing` where the substeps are traced as one loop, where a kernel reads the perturbations in another way (terrain),
+# and on multi-region grids. Listing `F29` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
+function known_start(model, residual, no_rewind)
+    grid = model.grid
+    unknown = child_architecture(grid.architecture) isa ReactantState || grid isa MultiRegionGrids ||
+              model.dynamics isa TerrainCompressibleDynamics || switched_off("F29")
+    return unknown ? nothing : KnownStart{no_rewind === Val(true) && isnothing(residual)}()
+end
+
+unless_known(::Nothing, field) = field
+unless_known(::KnownStart, field) = nothing
+unless_zero(start, field) = field
+unless_zero(::KnownStart{true}, field) = nothing
+
+@inline store!(::Nothing, i, j, k, value) = nothing
+@inline store!(field, i, j, k, value) = @inbounds field[i, j, k] = value
+
+# A field that is zero although its memory doesn't say so. What a kernel writes goes to memory, and it must not read that again.
+struct ZeroUntilWritten{F}
+    field :: F
+end
+
+Adapt.adapt_structure(to, a::ZeroUntilWritten) = ZeroUntilWritten(adapt(to, a.field))
+@inline Base.getindex(a::ZeroUntilWritten, i, j, k) = zero(eltype(a.field))
+@inline Base.setindex!(a::ZeroUntilWritten, value, i, j, k) = @inbounds a.field[i, j, k] = value
+
+# The substepper as a kernel of the first substep sees it, where ρ′, (ρθ)′ and these components of the momentum are zero
+zero_perturbations(substepper, start, components...) = substepper
+
+function zero_perturbations(substepper, ::KnownStart{true}, components...)
+    momentum = substepper.momentum_perturbation
+    zero_momentum = NamedTuple{components}(map(name -> ZeroUntilWritten(momentum[name]), components))
+    properties = NamedTuple{propertynames(substepper)}(ntuple(n -> getfield(substepper, n), Val(nfields(substepper))))
+    return merge(properties, (density_perturbation = ZeroUntilWritten(substepper.density_perturbation),
+                              density_potential_temperature_perturbation =
+                                  ZeroUntilWritten(substepper.density_potential_temperature_perturbation),
+                              momentum_perturbation = merge(momentum, zero_momentum)))
+end
+
 # With `linearize = Val(true)`, the same launch first refreshes θᴸ, Cᴸ and Λᴴ in each cell, from the state
 # it reads for the moisture content anyway (`moisture_content_state`).
+# Perturbations that the first substep knows without reading them are not stored (`known_start`).
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing;
                                          no_rewind = Val(false), implicit_advection_base = nothing,
-                                         linearize = Val(false))
+                                         linearize = Val(false), start = nothing)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
-                                                  no_rewind, implicit_advection_base, linearize)
+                                                  no_rewind, implicit_advection_base, linearize, start)
     linearize === Val(true) && fill_linearization_halos!(substepper)
     fill_initial_perturbation_halos!(model.dynamics, substepper, model)
     return nothing
@@ -1598,13 +1647,13 @@ end
 
 function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
                                      no_rewind = Val(false), implicit_advection_base = nothing,
-                                     linearize = Val(false))
+                                     linearize = Val(false), start = nothing)
     coefficients = linearize === Val(true) ? linearization_coefficients(substepper) : nothing
     if no_rewind isa Val{true} && isnothing(residual)
         state = moisture_content_state(substepper, model)
         densities = moisture_tendency_densities_no_rewind(substepper, model)
         launch_initialize_stage_perturbations_no_rewind!(substepper, model, state, densities,
-                                                         forcing_interval, implicit_advection_base, coefficients)
+                                                         forcing_interval, implicit_advection_base, coefficients, start)
     else
         # Prognostic perturbations: rewind init (`launch_initialize_stage_perturbations!`).
         # The loop integrates the pressure, so the thermodynamic perturbation (and the copy the divergence
@@ -1614,7 +1663,7 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
         # `forcing_interval` (`remove_moisture_content!`).
         state, densities = moisture_content_arguments(substepper, model, Uᴸ_outer)
         launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                               forcing_interval, residual, implicit_advection_base, coefficients)
+                                               forcing_interval, residual, implicit_advection_base, coefficients, start)
         # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
         initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual)
     end
@@ -1623,18 +1672,18 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
 end
 
 function launch_initialize_stage_perturbations_no_rewind!(substepper, model, state, densities,
-                                                          forcing_interval, implicit_advection_base, coefficients)
+                                                          forcing_interval, implicit_advection_base, coefficients, start)
     grid = model.grid
     _, _, TZ = topology(grid)
     _, top = closed_sides(TZ)
     ρᵡ = thermodynamic_density(model.formulation)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
     launch!(architecture(grid), grid, :xyz, _initialize_stage_perturbations_no_rewind!,
-            substepper.density_perturbation,
-            substepper.density_potential_temperature_perturbation,
-            substepper.previous_density_potential_temperature_perturbation,
-            substepper.momentum_perturbation.u,
-            substepper.momentum_perturbation.v,
+            unless_zero(start, substepper.density_perturbation),
+            unless_zero(start, substepper.density_potential_temperature_perturbation),
+            unless_known(start, substepper.previous_density_potential_temperature_perturbation),
+            unless_zero(start, substepper.momentum_perturbation.u),
+            unless_zero(start, substepper.momentum_perturbation.v),
             substepper.momentum_perturbation.w,
             substepper.time_averaged_velocities.w,
             substepper.scaled_thermodynamic_tendency,
@@ -1654,12 +1703,12 @@ end
     Gᵂ, ς = moisture_tendency_no_rewind(i, j, k, grid, state, densities)
     G = apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθᴸ, ρᴸ, implicit_advection_base)
     @inbounds begin
-        ρ′[i, j, k]    = 0
-        ρθ′[i, j, k]   = 0
-        ρθ′ˢ⁻[i, j, k] = 0
-        ρu′[i, j, k]   = 0
-        ρv′[i, j, k]   = 0
-        ρw′[i, j, k]   = 0
+        store!(ρ′, i, j, k, 0)
+        store!(ρθ′, i, j, k, 0)
+        store!(ρθ′ˢ⁻, i, j, k, 0)
+        store!(ρu′, i, j, k, 0)
+        store!(ρv′, i, j, k, 0)
+        ρw′[i, j, k] = 0
         zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
 
         Gˢ = ς * (G + Gᵂ)
@@ -1675,7 +1724,7 @@ end
 # multirate step (`moisture_forcing`), so their type is not known in the caller. Behind the barrier
 # it is, and the launch is compiled for it rather than dispatched argument by argument.
 function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                                forcing_interval, residual, implicit_advection_base, coefficients)
+                                                forcing_interval, residual, implicit_advection_base, coefficients, start)
     grid = model.grid
     # The per-stage Uᴸ for ρ and ρθ is held in `model.dynamics.dry_density` and the formulation's ρθ
     # field — untouched by the substep loop, so they equal the per-stage linearization base.
@@ -1687,7 +1736,7 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
     launch!(architecture(grid), grid, :xyz, _initialize_stage_perturbations!,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
-            substepper.previous_density_potential_temperature_perturbation,
+            unless_known(start, substepper.previous_density_potential_temperature_perturbation),
             substepper.momentum_perturbation.u,
             substepper.momentum_perturbation.v,
             substepper.scaled_thermodynamic_tendency,
@@ -1736,7 +1785,7 @@ end
         δρᵡ = with_residual(ρθ_outer[i, j, k] - ρθ_stage[i, j, k], residual.ρᵡ, i, j, k)
         ρ′[i, j, k]  = with_residual(ρ_outer[i, j, k] - ρ_stage[i, j, k], residual.ρ, i, j, k)
         ρθ′[i, j, k] = ς * (δρᵡ + W⁰)
-        ρθ′ˢ⁻[i, j, k] = ς * (δρᵡ + W⁰)
+        store!(ρθ′ˢ⁻, i, j, k, ς * (δρᵡ + W⁰))
         ρu′[i, j, k] = with_residual(ρu_outer[i, j, k] - ρu_stage[i, j, k], residual.ρu, i, j, k)
         ρv′[i, j, k] = with_residual(ρv_outer[i, j, k] - ρv_stage[i, j, k], residual.ρv, i, j, k)
 
@@ -1854,7 +1903,7 @@ end
 # in the order the two separate kernels apply them, so the result is the same. Nothing reads
 # (ρu)′, (ρv)′ between that damping and this step, and (ρθ)′, (ρθ)′ˢ⁻ and θᴸ do not change in
 # between, so the damping can wait for this kernel, which already reads and writes (ρu)′, (ρv)′.
-# The first substep of a stage finds D = 0 (`initialize_stage_perturbations!`); the damping of
+# The first substep of a stage finds D = 0 and skips the damping (`known_start`); the damping of
 # the last is applied by `finish_horizontal_momentum_perturbations!`. The damping is that of a
 # substep Δτ, whatever interval Δτᵐ the momentum is advanced over (`momentum_substep`).
 @kernel function _damped_explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv,
@@ -2228,7 +2277,7 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
         # `stage.U⁰` is only read during open-boundary relaxation; omit it otherwise so
         # iteration-varying `StageStartState` rounding keys do not thrash the cache.
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
-        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval,
+        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing),
                open_boundary_start_state, model, model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
@@ -3588,7 +3637,10 @@ function acoustic_substep!(model, substepper, stage, advection, n)
 
     # Step A: explicit horizontal forward of (ρu)′, (ρv)′, after the divergence damping of the
     # substep before when that is fused into this step.
-    @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper, model,
+    first_substep = (n == 1)
+    start = first_substep === true ? get(stage, :start, nothing) : nothing
+    damping = isnothing(start) ? fused_divergence_damping(substepper.damping) : NoDivergenceDamping()
+    @apply_regionally explicit_horizontal_step!(damping, zero_perturbations(substepper, start, :u, :v), model,
                                                 stage.Δτ, Δτᵐ)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
@@ -3604,12 +3656,13 @@ function acoustic_substep!(model, substepper, stage, advection, n)
 
     # Step B: the predictors ρ′★, ρθ′★ (and pre-damping `avg.{u,v}` accumulation), with the
     # implicit half of the thermodynamic perturbation's vertical advection applied to ρθ′★.
-    first_substep = (n == 1)
-    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection, first_substep)
+    @apply_regionally launch_acoustic_predictors!(zero_perturbations(substepper, start, :w), model, stage,
+                                                  advection, first_substep)
     fill_predictor_halos!(model.dynamics, substepper.density_potential_temperature_predictor, model)
 
     # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′ (and `avg.w`).
-    @apply_regionally launch_acoustic_column_solve!(substepper, model, stage, first_substep)
+    # (It reads the old (ρw)′ from memory in any case, where it keeps half-done values, too.)
+    @apply_regionally launch_acoustic_column_solve!(zero_perturbations(substepper, start), model, stage, first_substep)
 
     # Per-substep open-boundary enforcement (issue #738): relax the outermost
     # open-boundary cell of ρ′, (ρθ)′ toward the prescribed wall value, before
@@ -3773,12 +3826,13 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # effectively starts from U(t) = Uᴸ (the outer-step-start state). The slow thermodynamic
     # tendency ramps over `forcing_interval` in the stage.
     forcing_interval = Nτ * Δτ * substepper.thermodynamic_tendency_factor
-    initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval,
-                                    start_state_residual(model.timestepper, model);
-                                    no_rewind, implicit_advection_base, linearize)
+    start_residual = start_state_residual(model.timestepper, model)
+    start = known_start(model, start_residual, no_rewind)
+    initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval, start_residual;
+                                    no_rewind, implicit_advection_base, linearize, start)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
-    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval)
+    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, start)
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)

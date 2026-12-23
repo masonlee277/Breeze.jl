@@ -35,7 +35,7 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
-using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, is_identity, solve!, masked_multiply
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
 using Oceananigans.Operators: Operators
@@ -3199,16 +3199,28 @@ end
 
 # Fused predictor build and factorized implicit vertical advection column sweep: solves
 # `(I + Δτ Lⁱ)(ρθ′★ − θᴸ ρ′★)` in the upward/downward sweeps and restores `+ θᴸ ρ′★`.
+# Where the whole column is explicit, the solution is the right-hand side.
 @kernel function _build_and_solve_implicit_advection_predictors!(ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄,
                                                                  ρ′, ρθ′, ρw′, ρu′, ρv′,
-                                                                 a, β, t,
+                                                                 a, β, t, identity,
                                                                  grid, Δτ, δτˢ⁻,
                                                                  Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     Φ = eltype(ρθ′★)
 
-    @inbounds begin
+    @inbounds if is_identity(identity, i, j)
+        f = θρ★ = zero(Φ)
+        for k = 1:Nz
+            ρθ★, θρ★ = predictor_perturbation_rhs!(i, j, k, ρ′★, ρθ′ˢ⁻, ū, v̄,
+                                                   ρ′, ρθ′, ρw′, ρu′, ρv′,
+                                                   grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
+            f = convert(Φ, convert(Φ, ρθ★) - θρ★)
+            ρθ′★[i, j, k] = f + θρ★
+        end
+        # The solve rounds the last `θρ★` before it adds it, and fuses the others with the sum
+        Nz > 1 && (ρθ′★[i, j, Nz] = f + θρ★)
+    else
         ρθ★, θρ★ = predictor_perturbation_rhs!(i, j, 1, ρ′★, ρθ′ˢ⁻, ū, v̄,
                                                ρ′, ρθ′, ρw′, ρu′, ρv′,
                                                grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
@@ -3679,7 +3691,7 @@ function launch_acoustic_predictors!(substepper, model, stage,
             substepper.density_potential_temperature_perturbation,
             substepper.momentum_perturbation.w,
             substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
-            solver.factors.a, solver.factors.β, solver.t,
+            solver.factors.a, solver.factors.β, solver.t, solver.factors.identity,
             grid, Δτ, δτˢ⁻,
             Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
             substepper.linearization_potential_temperature,

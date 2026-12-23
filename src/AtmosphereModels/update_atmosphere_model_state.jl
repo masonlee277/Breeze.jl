@@ -386,16 +386,14 @@ end
 end
 
 function launch_tracer_density_to_specific!(grid, tracers::Tuple, density)
-    tracer_parents = map(parent, tracers)
-    params = KernelParameters(size(first(tracer_parents)), (0, 0, 0))
-    launch!(grid.architecture, grid, params, _tracer_density_to_specific!, tracer_parents, parent(density))
+    params = KernelParameters(axes(first(tracers).data)...)      # with halos
+    launch!(grid.architecture, grid, params, _tracer_density_to_specific!, tracers, density)
     return nothing
 end
 
 function launch_tracer_specific_to_density!(grid, tracers::Tuple, density)
-    tracer_parents = map(parent, tracers)
-    params = KernelParameters(size(first(tracer_parents)), (0, 0, 0))
-    launch!(grid.architecture, grid, params, _tracer_specific_to_density!, tracer_parents, parent(density))
+    params = KernelParameters(axes(first(tracers).data)...)      # with halos
+    launch!(grid.architecture, grid, params, _tracer_specific_to_density!, tracers, density)
     return nothing
 end
 
@@ -417,13 +415,13 @@ end
 
 @kernel function _tracer_density_to_specific!(tracers, density)
     i, j, k = @index(Global, NTuple)
-    ρ = @inbounds density[min(i, size(density, 1)), min(j, size(density, 2)), min(k, size(density, 3))]
+    ρ = @inbounds density[i, j, k]
     convert_tracers_to_specific!(i, j, k, ρ, tracers)
 end
 
 @kernel function _tracer_specific_to_density!(tracers, density)
     i, j, k = @index(Global, NTuple)
-    ρ = @inbounds density[min(i, size(density, 1)), min(j, size(density, 2)), min(k, size(density, 3))]
+    ρ = @inbounds density[i, j, k]
     convert_tracers_to_density!(i, j, k, ρ, tracers)
 end
 

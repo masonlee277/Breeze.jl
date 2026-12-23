@@ -543,10 +543,26 @@ Solvers.computes_rows_ahead(columns::DensityWeightedColumns) =
     return (b¹, read_all_rhs(i, j, 1, grid, columns.f, nothing, columns.p, args)), state
 end
 
-@inline function Solvers.next_rows(i, j, k, grid, columns::DensityWeightedColumns, state, ::Val{N}, at_top) where N
+# From level `k - 2` on, whose density `state_below` needs for a system at faces
+@inline function Solvers.load_rows(i, j, k, grid, columns::DensityWeightedColumns, ::Val{N}) where N
     f = adapt(LoadLevels{N + 1}(i, j, k), columns.f)
-    args = load_arguments(i, j, k - 1, lower_diagonal, columns.args, Val(N + 2))
-    return density_weighted_rows(i, j, k, load_spacings(i, j, k - 1, grid, Val(N + 2)), f, columns.p, args, state, Val(N), at_top)
+    args = load_arguments(i, j, k - 2, lower_diagonal, columns.args, Val(N + 3))
+    return load_spacings(i, j, k - 2, grid, Val(N + 3)), DensityWeightedColumns(f, columns.p, args)
+end
+
+@inline Solvers.next_rows(i, j, k, grid, columns::DensityWeightedColumns, state, N, at_top) =
+    density_weighted_rows(i, j, k, grid, columns.f, columns.p, columns.args, state, N, at_top)
+
+Solvers.has_state_below(::DensityWeightedColumns) = true
+
+# What a row hands on depends on the state before it only through the density cursor. So row `k - 1` is computed with that cursor, and with
+# the other numbers of the first row in the place of those that only its own coefficients need.
+@inline function Solvers.state_below(i, j, k, grid, columns::DensityWeightedColumns)
+    args = columns.args
+    clo, operator, ρ, ℓz = args[1], args[10], args[12], args[6]
+    others..., _ = last(init_density_weighted_column(i, j, grid, size(grid, 3), ℓz, args))
+    cursor = initial_density_cursor(operator, clo, ρ, i, j, ℓz isa Center ? k - 1 : k - 2, grid)
+    return last(advance_density_weighted_column(i, j, k - 1, grid, ℓz, args, (others..., cursor)))
 end
 
 # `x` as a value of its own. The compiler fuses a sum with the product that it sees next to it. In the loops of the other kernels it doesn't see that a flux

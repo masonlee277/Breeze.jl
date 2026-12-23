@@ -64,6 +64,11 @@ using Oceananigans.Utils: KernelParameters, SumOfArrays, launch!, with_tracers
 using Test
 using Metal: Metal, MetalBackend
 
+# What a processor of the CPU has for column solves in round trips
+const cpu_storage = Ref{Any}(nothing)
+Oceananigans.Solvers.processor_storage(::CPU) = cpu_storage[]
+Oceananigans.Solvers.KernelInterface.sub_group_size(::Oceananigans.Utils.KernelAbstractions.CPU) = 4
+
 const arches = (Metal.functional() || get(ENV, "BREEZE_FORCE_METAL_FUNCTIONAL", "false") == "true") ? (default_arch, GPU(MetalBackend())) : (default_arch,)
 
 as_test_float_types(arch) = arch isa GPU{MetalBackend} ? (Float32,) : test_float_types()
@@ -639,10 +644,11 @@ for arch in arches
         @test Array(batch[3]) == other_references[2]
     end
 
-    @testset "Shared-factorization implicit_steps_in_place! reproduces implicit_step! [$(arch), $(FT)]" for FT in as_test_float_types(arch)
-        Nz = 9
+    # On the second grid, several solves go in round trips (`Solvers.solve_columns_in_round_trips!`), on the CPU because it is told to
+    @testset "Shared-factorization implicit_steps_in_place! reproduces implicit_step! [$(arch), $(FT), $Nx, $Nz]" for FT in as_test_float_types(arch), (Nx, Nz) in ((4, 9), (33, 15))
+        cpu_storage[] = Nx == 4 ? nothing : (local_memory = 10^7, reserved = 0, registers = 2^16)
         z_faces = [200 * (0.2 * (k / Nz) + 0.8 * (k / Nz)^2) for k in 0:Nz]
-        grid = RectilinearGrid(arch, FT; size=(4, 3, Nz), halo=(3, 3, 3), x=(0, 80), y=(0, 60), z=z_faces,
+        grid = RectilinearGrid(arch, FT; size=(Nx, 3, Nz), halo=(3, 3, 3), x=(0, 80), y=(0, 60), z=z_faces,
                                topology=(Periodic, Periodic, Bounded))
         Δt = FT(8)
         clock = Clock{FT}(time = zero(FT))
@@ -954,6 +960,7 @@ for arch in arches
         time_step!(model_mis, FT(1))
         @test all(isfinite, Array(interior(model_mis.tracers.ρa)))
         @test all(isfinite, Array(interior(model_mis.tracers.ρb)))
+        cpu_storage[] = nothing
     end
 
     # `_solve_vertical_momentum!` evaluates the vertical RHS on the fly during the forward Thomas

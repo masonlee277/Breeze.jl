@@ -653,7 +653,7 @@ for arch in arches
 
     # On the second grid, several solves go in round trips (`Solvers.solve_columns_in_round_trips!`), on the CPU because it is told to
     @testset "Shared-factorization implicit_steps_in_place! reproduces implicit_step! [$(arch), $(FT), $Nx, $Nz]" for FT in as_test_float_types(arch), (Nx, Nz) in ((4, 9), (33, 15))
-        cpu_storage[] = Nx == 4 ? nothing : (local_memory = 10^7, reserved = 0, registers = 2^16)
+        cpu_storage[] = Nx == 4 ? nothing : (local_memory = 10^7, reserved = 0, registers = 2^16, schedulers = 4)
         z_faces = [200 * (0.2 * (k / Nz) + 0.8 * (k / Nz)^2) for k in 0:Nz]
         grid = RectilinearGrid(arch, FT; size=(Nx, 3, Nz), halo=(3, 3, 3), x=(0, 80), y=(0, 60), z=z_faces,
                                topology=(Periodic, Periodic, Bounded))

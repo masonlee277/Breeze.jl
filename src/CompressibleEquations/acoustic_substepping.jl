@@ -2351,8 +2351,8 @@ end
     end
 end
 
-# The caller carries the factors of the pressure `Cᴸ ρθ′` of the level below, not the product. Then both products of
-# the difference are rounded, and a cell's pressure is the same number for the faces above and below it.
+# The caller carries the factors of the pressure `Cᴸ ρθ′` of the level below. If the compiler rounds both products of
+# a difference, a cell's pressure is then one number for both its faces. If it fuses one (released CUDA.jl), it isn't.
 @inline function vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
                                                     ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, g, δτᵐ⁺, δτˢ⁻,
                                                     C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻, ::Type{FT}) where FT

@@ -7,7 +7,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, SplitExplicitTimeDiscretization,
-                                    NoDivergenceDamping, ends_in_one_launch, starts_in_one_launch
+                                    NoDivergenceDamping, DirectDivergenceDamping, ends_in_one_launch, starts_in_one_launch,
+                                    known_start, sums_beside
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, materialize_terrain!
 using Breeze.TimeSteppers: AcousticRungeKutta3
 using Oceananigans
@@ -22,13 +23,13 @@ constants = ThermodynamicConstants(FT)
 implicit_weno(; kw...) = WENO(FT; time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//100)), kw...)
 
 # A moist bubble in shear, with an updraft that reaches all of the split vertical advection
-function moist_bubble(topology; size = (12, 10, 8), z = (0, 4kilometers), damping = nothing, advection = implicit_weno)
+function moist_bubble(topology; size = (12, 10, 8), z = (0, 4kilometers), damping = nothing, advection = implicit_weno, substeps = nothing)
     grid = RectilinearGrid(default_arch, FT; size = map(first, filter(p -> last(p) !== Flat, collect(zip(size, topology)))) |> Tuple,
                            halo = Tuple(5 for T in topology if T !== Flat), z,
                            (name => (-6kilometers, 6kilometers) for (name, T) in zip((:x, :y), topology) if T !== Flat)..., topology)
     z isa Tuple || materialize_terrain!(grid, topology[2] === Flat ? x -> 400exp(-x^2 / 2000^2) : (x, y) -> 400exp(-(x^2 + y^2) / 2000^2))
-    substeps = isnothing(damping) ? SplitExplicitTimeDiscretization() : SplitExplicitTimeDiscretization(; damping)
-    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(substeps; reference_potential_temperature = 300),
+    options = (; (name => value for (name, value) in pairs((; damping, substeps)) if !isnothing(value))...)
+    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; options...); reference_potential_temperature = 300),
                             microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()), tracers = :ρc,
                             momentum_advection = advection(), scalar_advection = advection())
     bubble(x, y, z) = exp(-(x^2 + y^2 + (z - 1500)^2) / 1500^2)
@@ -113,5 +114,62 @@ starts_so(model) = Base.invokelatest(starts_in_one_launch, model.timestepper.sub
         @test !in_one_launch(moist_bubble((Periodic, Flat, Bounded); advection = () -> WENO(FT)))
         terrain = TerrainFollowingVerticalDiscretization(collect(range(0, 4000, length = 9)); formulation = LinearDecay())
         @test !in_one_launch(moist_bubble((Periodic, Flat, Bounded); z = terrain))
+    end
+end
+
+function sums_so(model)
+    substepper = model.timestepper.substepper
+    start = Base.invokelatest(known_start, model, nothing, Val(false))
+    return Base.invokelatest(sums_beside, start, substepper.damping, in_one_launch(model))
+end
+
+@testset "The first two terms of the sums of a stage in two memories" begin
+    without(f) = withenv(f, "AEOLUS_INFRA_DISABLE" => "F133")
+    topology = (Periodic, Periodic, Bounded)
+
+    # The stages of a step have a third, a half and all of these substeps: 1 to 7 of them here
+    @testset "Same bits, $substeps substeps, $(nameof(typeof(damping)))" for (substeps, damping) in
+            ((1, nothing), (2, nothing), (3, nothing), (4, nothing), (7, nothing), (3, NoDivergenceDamping()), (6, NoDivergenceDamping()))
+        model, other = moist_bubble(topology; substeps, damping), moist_bubble(topology; substeps, damping)
+        @test sums_so(model) && !without(() -> sums_so(other))
+        # Nobody reads what is in the memory of the perturbations before a step
+        s = model.timestepper.substepper
+        forget!(model) = foreach(a -> fill!(parent(a), NaN), (s.momentum_perturbation.u, s.momentum_perturbation.v, s.density_perturbation,
+                                                             s.density_potential_temperature_perturbation,
+                                                             s.previous_density_potential_temperature_perturbation))
+        expected = [without(() -> after_steps(other, 1)) for _ in 1:3]
+        found = [(forget!(model); after_steps(model, 1)) for _ in 1:3]
+        @test all(map(same_bits, found, expected))
+
+        Utils.SPOIL_UNREAD[] = true
+        try
+            @test same_bits(after_steps(moist_bubble(topology; substeps, damping), 3), last(expected))
+        finally
+            Utils.SPOIL_UNREAD[] = false
+        end
+    end
+
+    # A callback that keeps the velocities of every stage, and a model that takes over the state of another one
+    @testset "What others read" begin
+        kept(model) = (all = Any[]; keep(model) = push!(all, map(a -> Array(interior(a)), (; model.velocities..., ū = model.timestepper.substepper.time_averaged_velocities.u)));
+                       foreach(_ -> time_step!(model, 3; callbacks = [Callback(keep, IterationInterval(1); callsite = Oceananigans.UpdateStateCallsite())]), 1:2); all)
+        a, b = kept(moist_bubble(topology)), without(() -> kept(moist_bubble(topology)))
+        @test length(a) == length(b) > 2 && all(map(same_bits, a, b))
+
+        # (after `update_state!`, as `run!` with `pickup` has it: the velocities aren't a part of what is saved)
+        first_part, went_on = moist_bubble(topology), moist_bubble(topology)
+        after_steps(first_part, 2)
+        Oceananigans.restore_prognostic_state!(went_on, deepcopy(Oceananigans.prognostic_state(first_part)))
+        Oceananigans.TimeSteppers.update_state!(went_on)
+        @test same_bits(after_steps(went_on, 2), after_steps(first_part, 2))
+    end
+
+    # With damping between the substeps, the sum isn't that of the momenta in memory. The others don't end in one launch.
+    @testset "Where it isn't so" begin
+        @test !sums_so(moist_bubble(topology; damping = DirectDivergenceDamping()))
+        @test !sums_so(moist_bubble((Bounded, Periodic, Bounded)))
+        @test !sums_so(moist_bubble(topology; advection = () -> WENO(FT)))
+        @test !withenv(() -> sums_so(moist_bubble(topology)), "AEOLUS_INFRA_DISABLE" => "F29")
+        @test !with_four_launches(() -> sums_so(moist_bubble(topology)))
     end
 end

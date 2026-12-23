@@ -29,6 +29,32 @@ GPU-compatible: uses `ifelse` instead of branching.
                   one(typeof(available_mass)))
 end
 
+#####
+##### Asking first
+#####
+##### Few cells with ice hold cloud, and in few of them a sink exceeds its budget. With `ask_first = Val(true)`,
+##### which the kernel of the ice passes, a part of the rates is computed only where somebody reads it. The rates
+##### are the same, bit by bit. A compiler can't do this: it doesn't know that a part is rarely read, nor that
+##### nobody reads the droplet sizes without cloud.
+#####
+
+@inline asks(::Val{ask_first}, x) where ask_first = ask_first && allow_sparse_branches(x)
+
+# Every reader of the droplet sizes looks for one of these masses first. With predicted aerosol the droplet
+# number is corrected in every cell
+@inline droplet_sizes_are_read(p3, qᶜˡ) =
+    !isnothing(p3.aerosol) | (qᶜˡ >= min(p3.minimum_mass_mixing_ratio, p3.process_rates.autoconversion_threshold))
+
+# Where the stage interval is known, implicit rates replace the explicit vapor exchange of cloud, rain,
+# activation and dry ice. What is left to read is the exchange of ice that doesn't relax as dry ice
+@inline explicit_exchange_is_read(p3, qⁱ_total, dry_ice_relaxation) =
+    (qⁱ_total >= p3.minimum_mass_mixing_ratio) & !relaxes_as_dry_ice(dry_ice_relaxation)
+
+@inline relaxes_as_dry_ice(dry_ice_relaxation) = dry_ice_relaxation > 0
+
+# Factors of one leave every rate as it is, so another round finds the same factors again
+@inline all_within_budget(factors...) = mapreduce(==(1), &, factors)
+
 @inline function p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, freezing_temperature, qᵛ⁺ˡ)
     qᵛ⁺ⁱ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarIceSurface())
     return ifelse(T >= freezing_temperature, qᵛ⁺ˡ, qᵛ⁺ⁱ)
@@ -39,7 +65,11 @@ end
     return p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, freezing_temperature, qᵛ⁺ˡ)
 end
 
-@inline function p3_adjustment_ice_saturation_specific_humidity(T, P, qᵗ, constants, freezing_temperature)
+@inline function p3_adjustment_ice_saturation_specific_humidity(T, P, qᵗ, constants, freezing_temperature, ask_first = Val(false))
+    if asks(ask_first, T)
+        return T >= freezing_temperature ? adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarLiquidSurface()) :
+                                           adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarIceSurface())
+    end
     qᵛ⁺ˡ = adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarLiquidSurface())
     qᵛ⁺ⁱ = adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarIceSurface())
     return ifelse(T >= freezing_temperature, qᵛ⁺ˡ, qᵛ⁺ⁱ)
@@ -205,7 +235,8 @@ end
                                        coating_available = convert(typeof(qᵛ), Inf),
                                        vapor_tendency = zero(qᵛ),
                                        ice_relaxation = zero(qᵛ),
-                                       parameters = nothing)
+                                       parameters = nothing,
+                                       ask_first = Val(false))
     (; cond, ccn_activation_mass, ccn_activation_number, rain_cond, rain_evap, coat_cond, coat_evap) = liquid
     FT = typeof(qᵛ)
 
@@ -214,7 +245,7 @@ end
     liquid_change = (cond + ccn_activation_mass + rain_cond + coat_cond) * liquid_dt - evaporated - vapor_offset
     qᵛ_after = qᵛ - liquid_change
     dep = implicit_ice_deposition(parameters, dep, ice_relaxation, qᵛ_after, liquid_change, T, P, qᵗ, constants,
-                                  freezing_temperature, liquid_dt)
+                                  freezing_temperature, liquid_dt, ask_first)
 
     # Deposition and nucleation, over the stage where it is longer than `dt_safety`
     available_vapor = max(0, qᵛ_after + liquid_dt * vapor_tendency)
@@ -231,19 +262,21 @@ end
 end
 
 # The explicit deposition rate, where no relaxation coefficient is given
-@inline implicit_ice_deposition(::Nothing, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt) = dep
+@inline implicit_ice_deposition(::Nothing, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt,
+                                ask_first = Val(false)) = dep
 
 # Deposition onto dry ice relaxed implicitly over the stage `Δt` (see `limit_ice_vapor_rates`), at the
 # state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets. A zero
 # coefficient (no dry ice, or no stage) keeps the explicit rate `dep`.
 @inline function implicit_ice_deposition(parameters, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
-                                         freezing_temperature, Δt)
+                                         freezing_temperature, Δt, ask_first = Val(false))
+    asks(ask_first, εⁱ) && !relaxes_as_dry_ice(εⁱ) && return dep
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
     T_after = T + liquid_change * ℒˡ / cᵖᵈ
-    qᵛ⁺ⁱ = p3_adjustment_ice_saturation_specific_humidity(T_after, P, qᵗ, constants, freezing_temperature)
+    qᵛ⁺ⁱ = p3_adjustment_ice_saturation_specific_humidity(T_after, P, qᵗ, constants, freezing_temperature, ask_first)
     ℒⁱ = sublimation_latent_heat(constants, T_after)
     ξⁱ = ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, Rᵛ, T_after)
     x = qᵛ - qᵛ⁺ⁱ

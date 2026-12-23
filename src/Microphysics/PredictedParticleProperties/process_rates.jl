@@ -270,7 +270,7 @@ struct P3ProcessRates{FT}
 end
 
 @inline function p3_phase1_rates(p3, ρ, ℳ, constants, state::P3DerivedState,
-                                 temperature_tendency, pressure_tendency, Γ = nothing)
+                                 temperature_tendency, pressure_tendency, Γ = nothing, replaced = false)
     FT = typeof(ρ)
 
     # Unpack derived state (field access on concrete struct — GPU-safe)
@@ -299,12 +299,16 @@ end
                                                       transport, q,
                                                       state.μᶜˡ, state.λᶜˡ, state.nᶜˡ,
                                                       temperature_tendency, pressure_tendency,
-                                                      state.lookups, Γ)
+                                                      state.lookups, Γ, replaced)
     condensation = vapor_rates.condensation
 
     # Cloud droplet activation
-    activation = compute_cloud_droplet_activation(p3.aerosol, p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.nᵃ,
-                                                  seed_vapor(p3.aerosol, Γ, qᵛ), qᵛ⁺ˡ, T, ρ, constants)
+    activation = if replaced && !explicit_exchange_is_read(p3, total_ice_mass(ℳ.qⁱ, qʷⁱ), vapor_rates.ice_relaxation)
+        (; mass = zero(FT), number = zero(FT))
+    else
+        compute_cloud_droplet_activation(p3.aerosol, p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.nᵃ,
+                                         seed_vapor(p3.aerosol, Γ, qᵛ), qᵛ⁺ˡ, T, ρ, constants)
+    end
     ccn_activation_mass = activation.mass
     ccn_activation_number = activation.number
 
@@ -618,7 +622,8 @@ end
                                           pressure_tendency,
                                           subgrid_statistics,
                                           liquid_stage = nothing,
-                                          known_temperature = nothing)
+                                          known_temperature = nothing,
+                                          ask_first = Val(false))
     FT = typeof(ρ)
     parameters = p3.process_rates
     T₀ = parameters.freezing_temperature
@@ -727,7 +732,8 @@ end
                                        ℳ_adjusted.qᶜˡ, T, P, ρ, constants)
 
     phase1 = p3_phase1_rates(p3, ρ, ℳ_adjusted, constants, state,
-                             temperature_tendency, pressure_tendency, Γ)
+                             temperature_tendency, pressure_tendency, Γ,
+                             asks(ask_first, ρ) && liquid_relaxation_is_active(liquid_stage))
     phase2 = p3_phase2_rates(p3, ρ, ℳ_adjusted, constants, state, phase1)
 
     # === EXTRACT RATES INTO LOCAL VARIABLES FOR SINK LIMITING ===
@@ -876,7 +882,7 @@ end
                                             stage_ice_relaxation(relaxation_stage,
                                                                  ifelse(whole_particle_clipping, zero(FT),
                                                                         phase1.ice_relaxation)),
-                                            p3.process_rates)
+                                            p3.process_rates, ask_first)
         condensation = vapor_rates.cond
         ccn_activation_mass = vapor_rates.ccn_activation_mass
         ccn_activation_number = vapor_rates.ccn_activation_number
@@ -960,10 +966,8 @@ end
                                    nucleation_mass + cloud_freezing_mass + rain_freezing_mass
             dry_ice_available = max(0, qⁱ) + dry_ice_source_total * sink_timescale
             dry_ice_sink_total = partial_melting + complete_melting + max(0, -deposition)
-            dry_ice_limiting_factor = ifelse(iteration > 0,
-                                             sink_limiting_factor(dry_ice_sink_total, dry_ice_available,
-                                             sink_timescale),
-                                             one(FT))
+            dry_ice_factor = sink_limiting_factor(dry_ice_sink_total, dry_ice_available, sink_timescale)
+            dry_ice_limiting_factor = ifelse(iteration > 0, dry_ice_factor, one(FT))
             partial_melting = partial_melting * dry_ice_limiting_factor
             complete_melting = complete_melting * dry_ice_limiting_factor
             melting_number = melting_number * dry_ice_limiting_factor
@@ -1034,6 +1038,9 @@ end
             clipping_rime_volume = ifelse(whole_particle_clipping,
                                           clipping_rime_volume * coating_limiting_factor,
                                           clipping_rime_volume)
+
+            asks(ask_first, ρ) && all_within_budget(dry_ice_factor, rain_limiting_factor,
+                                                    total_ice_limiting_factor, coating_limiting_factor) && break
         end
     end
 

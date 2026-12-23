@@ -308,7 +308,7 @@ cloud/precipitation fraction framework is handled separately.
                                                      temperature_tendency,
                                                      pressure_tendency,
                                                      lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ),
-                                                     Γ = nothing)
+                                                     Γ = nothing, replaced = false)
     FT = typeof(qᶜˡ)
     parameters = p3.process_rates
     floors = parameters.floors
@@ -327,6 +327,12 @@ cloud/precipitation fraction framework is handled separately.
     Rᵛ = coefficients.Rᵛ
     qⁱ_total = coefficients.qⁱ_total
     Fˡ = coefficients.Fˡ
+
+    # `replaced`: implicit rates take the place of these, so only what they leave is computed
+    if replaced && !explicit_exchange_is_read(p3, qⁱ_total, dry_ice_relaxation)
+        z = zero(FT)
+        return P3CoupledVaporRates{FT}(z, z, z, z, z, z, cloud_relaxation, rain_relaxation, dry_ice_relaxation)
+    end
 
     total_relaxation = max(cloud_relaxation + rain_relaxation +
                            dry_ice_relaxation * ice_liquid_coupling + coating_relaxation,

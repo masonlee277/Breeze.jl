@@ -1188,9 +1188,17 @@ end
                                 cloud.μᶜˡ, cloud.λᶜˡ, ν)
 end
 
-@inline function p3_process_properties(p3::WarmOnlyP3, ρ, ℳ::P3MicrophysicalState)
+@inline function process_droplet_sizes(p3, ρ, ℳ, ask_first)
     FT = typeof(ρ)
-    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    if asks(ask_first, ρ) && !droplet_sizes_are_read(p3, ℳ.qᶜˡ)
+        return (; Nᶜˡ = zero(FT), nᶜˡ = zero(FT), μᶜˡ = zero(FT), λᶜˡ = one(FT))
+    end
+    return diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+end
+
+@inline function p3_process_properties(p3::WarmOnlyP3, ρ, ℳ::P3MicrophysicalState, ask_first = Val(false))
+    FT = typeof(ρ)
+    cloud = process_droplet_sizes(p3, ρ, ℳ, ask_first)
     λʳ = (!allow_sparse_branches(ρ) || (ℳ.qʳ > 0) | (ℳ.nʳ > 0)) ?
         rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates) : p3.process_rates.minimum_rain_slope
     return P3ProcessProps{FT}(zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
@@ -1198,10 +1206,10 @@ end
                               zero(FT), cloud.Nᶜˡ, cloud.nᶜˡ, cloud.μᶜˡ, cloud.λᶜˡ, λʳ)
 end
 
-@inline function p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState)
+@inline function p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState, ask_first = Val(false))
     FT = typeof(ρ)
     ice = p3_core_ice_properties(p3, ρ, ℳ)
-    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    cloud = process_droplet_sizes(p3, ρ, ℳ, ask_first)
     λʳ = (!allow_sparse_branches(ρ) || (ℳ.qʳ > 0) | (ℳ.nʳ > 0)) ?
         rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates) : p3.process_rates.minimum_rain_slope
     return P3ProcessProps{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,

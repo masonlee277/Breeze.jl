@@ -92,7 +92,7 @@ end
 # tendency kernel assembles it, so that the process-rate diagnostics
 # (`MicrophysicalProcessRate`) evaluate the very rates that drive the model.
 @inline function p3_grid_process_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                        constants, ρ_field, velocities)
+                                        constants, ρ_field, velocities, ask_first = Val(false))
     @inbounds begin
         ρ = ρ_field[i, j, k]
         qᵛᵉ = μ.qᵛ[i, j, k]
@@ -110,15 +110,15 @@ end
         pressure_tendency = p3_adiabatic_pressure_tendency(ρ, ℳ, constants)
     end
 
-    properties = p3_process_properties(p3, ρ, ℳ)
+    properties = p3_process_properties(p3, ρ, ℳ, ask_first)
 
     return (; ρ, ℳ, 𝒰, properties, surface_temperature, temperature_tendency, pressure_tendency)
 end
 
 @inline function add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                         ρ_field, temperature_field, velocities, condensation_fields)
+                                         ρ_field, temperature_field, velocities, condensation_fields, ask_first = Val(false))
     inputs = p3_grid_process_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                    constants, ρ_field, velocities)
+                                    constants, ρ_field, velocities, ask_first)
 
     # Statistics of the `condensation` option; `nothing` for `GridMeanCondensation`
     statistics = subgrid_supersaturation_statistics(i, j, k, grid, p3.condensation, condensation_fields)
@@ -127,7 +127,7 @@ end
     rates = compute_p3_process_rates(p3, inputs.ρ, inputs.ℳ, inputs.𝒰, constants, inputs.properties,
                                      inputs.surface_temperature, inputs.temperature_tendency,
                                      inputs.pressure_tendency, statistics,
-                                     GridLiquidRelaxationStage(i, j, k, G, stage), T)
+                                     GridLiquidRelaxationStage(i, j, k, G, stage), T, ask_first)
 
     # Scale every transfer to what the coming stage leaves of the species it draws on.
     φ = p3_sink_fractions(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ, inputs.properties, rates)
@@ -385,7 +385,7 @@ end
 
 @kernel function _p3_ice_tendencies_compacted_kernel!(ice_active_warps, ice_active_count,
                                                       G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                                      ρ_field, temperature_field, velocities, condensation_fields)
+                                                      ρ_field, temperature_field, velocities, condensation_fields, ask_first)
     thread_index = @index(Global, Linear) - 1
     lane_offset = thread_index & 31
     warp_index = thread_index >>> 5
@@ -397,7 +397,7 @@ end
             x_warp, j, k = unpack_warp_coord(coord)
             i = (x_warp << 5) + lane_offset + 1
             add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                    ρ_field, temperature_field, velocities, condensation_fields)
+                                    ρ_field, temperature_field, velocities, condensation_fields, ask_first)
         end
     end
 end
@@ -1107,7 +1107,8 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
                                                 tendency_fields, stage, microphysical_fields,
                                                 model.formulation, model.dynamics, grid,
                                                 model.thermodynamic_constants, kernel_p3, ρ_field,
-                                                temperature_field, vertical_velocity, condensation_fields))
+                                                temperature_field, vertical_velocity, condensation_fields,
+                                                Val(switched_on("F135"))))
             with_p3_l2_persistence(arch, kernel_p3) do
                 launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args)
             end

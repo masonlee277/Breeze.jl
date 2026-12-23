@@ -2922,12 +2922,12 @@ end
 function launch_finalize_time_averaged_velocity!(averages, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
                                                  grid, dynamics, inv_Nτ, ωˢ⁻)
     launch!(architecture(grid), grid,
-            velocity_averaging(averages, averages, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)...)
+            velocity_averaging(face_extent(grid), averages, averages, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)...)
     return nothing
 end
 
-velocity_averaging(averages, sums, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻) =
-    (face_extent(grid), _finalize_time_averaged_velocity!,
+velocity_averaging(extent, averages, sums, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻) =
+    (extent, _finalize_time_averaged_velocity!,
      averages.u, averages.v, averages.w, sums.u, sums.v, sums.w, momentum.ρu, momentum.ρv, momentum.ρw,
      ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)
 
@@ -3887,15 +3887,17 @@ stored_rewind(substepper, model) = ends_in_one_launch(substepper, model) ? model
 
 function finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_rewind, recovery)
     grid = model.grid
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
     ωˢ⁻ = 1 - substepper.forward_weight
     inv_Nτ = one(eltype(grid)) / Nτ
     rewind = no_rewind isa Val{true} ? ZeroField(eltype(grid)) : stored_rewind(substepper, model)
     (; momentum_perturbation, density_potential_temperature_perturbation) = substepper
 
-    launches = (moisture_content_removal(substepper, model, (ρu = nothing, ρv = nothing, ρw = rewind), Δτ),
-                velocity_averaging(averages, substepper.time_averaged_velocities, model.momentum, substepper.density_cache,
-                                   momentum_perturbation.w, nothing, nothing, rewind, grid, model.dynamics, inv_Nτ, ωˢ⁻),
-                recovery)
+    averaging(extent) = velocity_averaging(extent, averages, substepper.time_averaged_velocities, model.momentum, substepper.density_cache,
+                                           momentum_perturbation.w, nothing, nothing, rewind, grid, model.dynamics, inv_Nτ, ωˢ⁻)
+
+    launches = (moisture_content_removal(substepper, model, (ρu = nothing, ρv = nothing, ρw = rewind), Δτ), averaging(:xyz), recovery)
 
     damping = fused_divergence_damping(substepper.damping)
     damping isa ThermalDivergenceDamping && (launches = (thermal_divergence_damping(damping, substepper, grid, Δτ), launches...))
@@ -3903,7 +3905,10 @@ function finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_
     # The next stage starts the perturbations anew, and the borrowed fields are computed again before anybody reads them
     unread = (momentum_perturbation.u, momentum_perturbation.v, density_potential_temperature_perturbation,
               substepper.time_averaged_velocities..., stored_rewind(substepper, model))
-    launch_together!(architecture(grid), grid, launches...; unread)
+    launch_together!(arch, grid, launches...; unread)
+
+    # Without walls at the sides, only w has faces beyond the cells
+    launch!(arch, grid, averaging(KernelParameters(1:Nx, 1:Ny, Nz+1:Nz+1))...)
     fill_horizontal_velocity_halos!(averages)
     return nothing
 end

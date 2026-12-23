@@ -50,6 +50,7 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
+using Oceananigans.Utils: RunningSum, StoredBeside, SumOfArrays, latest, replacing, total
 using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
@@ -1652,6 +1653,61 @@ end
 # Where the column solve stores the new (ρθ)′
 next_perturbation(substepper, stage) = takes_turns(stage) ? substepper.previous_density_potential_temperature_perturbation :
                                                             substepper.density_potential_temperature_perturbation
+
+#####
+##### The sums over the substeps, without a store for the first two
+#####
+##### The end of a stage needs (ρu)′, (ρv)′ and (ρw)′ summed over the substeps. The second substep stores its horizontal momentum
+##### into the memory of the sum, beside the one of the first, so these two are the sum (`RunningSum`). The last (ρw)′ is added
+##### when the end reads it. (Which memory holds what follows from the number of the substep, so only the loop can know it.)
+#####
+
+# Where the substeps are a plain loop (`known_start`), the end reads the sums in one launch, and no damping changes a momentum
+# that the sum holds already. Listing `F133` in `AEOLUS_INFRA_DISABLE` turns it off.
+sums_beside(start, damping, at_once) =
+    at_once && !isnothing(start) && separate_divergence_damping(damping) isa NoDivergenceDamping && !switched_off("F133")
+sums_beside(stage::NamedTuple) = get(stage, :sums_beside, Val(false)) === Val(true)
+
+with_fields(substepper; changed...) =
+    AcousticSubstepper(map(name -> get(changed, name, getfield(substepper, name)), fieldnames(AcousticSubstepper))...)
+
+running_sums(substepper) = map(RunningSum, substepper.momentum_perturbation[(:u, :v)], substepper.time_averaged_velocities[(:u, :v)])
+
+# The substepper for the horizontal step of substep `n`, which replaces (ρu)′ and (ρv)′
+function before_horizontal_step(n, substepper, stage)
+    sums_beside(stage) || return substepper
+    (; u, v) = map(sum -> replacing(sum, n), running_sums(substepper))
+    return with_fields(substepper; momentum_perturbation = (; u, v, substepper.momentum_perturbation.w))
+end
+
+# The substepper for the launches behind it: they have nothing to add to the horizontal sums, nor the last one to that of (ρw)′
+function after_horizontal_step(n, substepper, stage)
+    sums_beside(stage) || return substepper
+    (; u, v) = map(sum -> latest(sum, n), running_sums(substepper))
+    w̄ = n < stage.Nτ ? substepper.time_averaged_velocities.w : nothing
+    return with_fields(substepper; momentum_perturbation = (; u, v, substepper.momentum_perturbation.w),
+                                   time_averaged_velocities = (u = nothing, v = nothing, w = w̄))
+end
+
+# The substepper for the end of the stage. The neighbors of a cell read (ρu)′ and (ρv)′ as a part of the sum, so the last damping
+# stores beside them: into the tendencies, which only the horizontal steps have read.
+function before_stage_end(substepper, stage, Gⁿ)
+    sums_beside(stage) || return substepper
+    sums = running_sums(substepper)
+    (; u, v) = map(sum -> latest(sum, stage.Nτ), sums)
+    fused_divergence_damping(substepper.damping) isa NoDivergenceDamping || ((u, v) = (StoredBeside(u, Gⁿ.ρu), StoredBeside(v, Gⁿ.ρv)))
+    ρw′ = substepper.momentum_perturbation.w
+    w = stage.Nτ == 1 ? ρw′ : SumOfArrays{2}(substepper.time_averaged_velocities.w, ρw′)
+    return with_fields(substepper; momentum_perturbation = (; u, v, w = ρw′),
+                                   time_averaged_velocities = (; map(sum -> total(sum, stage.Nτ), sums)..., w))
+end
+
+# The memory of a momentum that the damping has changed
+damped(ρu′) = ρu′
+damped(ρu′::StoredBeside) = ρu′.new
+
+written_beside(ρu′) = ()
+written_beside(ρu′::StoredBeside) = (ρu′.new,)
 
 # With `linearize = Val(true)`, the same launch first refreshes θᴸ, Cᴸ and Λᴴ in each cell, from the state
 # it reads for the moisture content anyway (`moisture_content_state`).
@@ -3724,8 +3780,9 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     first_substep = (n == 1)
     start = first_substep === true ? get(stage, :start, nothing) : nothing
     damping = isnothing(start) ? fused_divergence_damping(substepper.damping) : NoDivergenceDamping()
-    @apply_regionally explicit_horizontal_step!(damping, zero_perturbations(substepper, start, :u, :v), model,
-                                                stage.Δτ, Δτᵐ)
+    @apply_regionally explicit_horizontal_step!(damping, zero_perturbations(before_horizontal_step(n, substepper, stage), start, :u, :v),
+                                                model, stage.Δτ, Δτᵐ)
+    substepper = after_horizontal_step(n, substepper, stage)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
     # read no other halos.
@@ -3928,12 +3985,13 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                                     no_rewind, implicit_advection_base, linearize, start, before)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
-    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)))
+    stage = (; Nτ, Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)),
+             sums_beside = Val(sums_beside(start, substepper.damping, at_once)))
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
-    substepper = after_substeps(Nτ, substepper, stage)
+    substepper = before_stage_end(after_substeps(Nτ, substepper, stage), stage, model.timestepper.Gⁿ)
 
     # Stage-end: convert the accumulated momentum perturbations into a
     # time-averaged velocity field. Read by `update_state!` through
@@ -3965,14 +4023,14 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                 model.momentum,
                 substepper.density_perturbation,
                 substepper.density_potential_temperature_perturbation,
-                substepper.momentum_perturbation.u,
-                substepper.momentum_perturbation.v,
+                damped(substepper.momentum_perturbation.u),
+                damped(substepper.momentum_perturbation.v),
                 substepper.momentum_perturbation.w,
                 ρᴸ,
                 model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
                 ρᵡ,
                 grid, model.dynamics, rounding, key, residual_fields(residual))
-    at_once ? finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_rewind, recovery) :
+    at_once ? finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, recovery) :
               @apply_regionally launch!(arch, grid, recovery...)
     fill_residual_halos!(residual, model)
 
@@ -4032,7 +4090,8 @@ accumulating_in(substepper::AcousticSubstepper, fields) =
 
 stored_rewind(substepper, model) = ends_in_one_launch(substepper, model) ? model.timestepper.Gⁿ.ρw : nothing
 
-function finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_rewind, recovery)
+function finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, recovery)
+    (; Nτ, Δτ) = stage
     grid = model.grid
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
@@ -4049,9 +4108,12 @@ function finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_
     damping = fused_divergence_damping(substepper.damping)
     damping isa ThermalDivergenceDamping && (launches = (thermal_divergence_damping(damping, substepper, grid, Δτ), launches...))
 
-    # The next stage starts the perturbations anew, and the borrowed fields are computed again before anybody reads them
-    unread = (momentum_perturbation.u, momentum_perturbation.v, density_potential_temperature_perturbation,
-              substepper.time_averaged_velocities..., stored_rewind(substepper, model))
+    # The next stage starts the perturbations anew, and the borrowed fields are computed again before anybody reads them.
+    # (The terms of a sum are only read here. They needn't be named, and can't be: a sum has to stay a sum of arrays.)
+    unread = sums_beside(stage) ? (written_beside(momentum_perturbation.u)..., written_beside(momentum_perturbation.v)...,
+                                   density_potential_temperature_perturbation, stored_rewind(substepper, model)) :
+                                  (momentum_perturbation.u, momentum_perturbation.v, density_potential_temperature_perturbation,
+                                   substepper.time_averaged_velocities..., stored_rewind(substepper, model))
 
     # The scalars still read the average that their tendencies were built with, from a copy that may share this memory
     AtmosphereModels.prepare_cow_write!(averages.w)

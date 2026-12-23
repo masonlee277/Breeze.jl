@@ -515,6 +515,8 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.microphysical_fields,
                    model.thermodynamic_constants)
 
+    launch_all_momentum_tendencies!(model, (Gρu, Gρv, Gρw), (u_args, v_args, w_args)) && return nothing
+
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
     launch_momentum_tendency!(model, Gρu, Val(1), model.velocities.u, u_parameters,
                               compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args)
@@ -549,6 +551,9 @@ function launch_momentum_tendency!(model, G, direction, velocity, parameters,
     launch!(arch, grid, parameters, fused_kernel!, G, grid, args, extra_args...)
     return nothing
 end
+
+# Dynamics that compute all three momentum tendencies in one kernel return `true`
+launch_all_momentum_tendencies!(model, G, args) = false
 
 # Kernel parameters for the `Gρu` and `Gρv` launches. Dynamics whose kernels read `Gρu` and `Gρv`
 # one face past the interior extend this to return `tendency_kernel_parameters`.
@@ -642,7 +647,7 @@ function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, spec
                                                    formulation, dynamics, constants, microphysics,
                                                    μ_fields, moisture_density, diagnose_ρ, flush,
                                                    sedimentation_mask, workgroup)
-    launch!(arch, grid, :xyz, _compute_auxiliary_thermodynamic_variables!,
+    launch!(arch, grid, :xyz, _diagnose_temperature_and_pressure!,
             temperature, specific_moisture, formulation, dynamics, grid, constants,
             microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask;
             workgroup)
@@ -705,7 +710,7 @@ end
     @inbounds w[i, j, k] = ρw[i, j, k] / ℑzᵃᵃᶠ(i, j, k, grid, ρ)
 end
 
-@kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
+@kernel function _diagnose_temperature_and_pressure!(temperature,
                                                              specific_prognostic_moisture,
                                                              formulation,
                                                              dynamics,

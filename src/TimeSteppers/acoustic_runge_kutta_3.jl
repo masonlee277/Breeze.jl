@@ -127,6 +127,14 @@ end
 
 AtmosphereModels.green_context_handle(ts::AcousticRungeKutta3) = ts.green_context
 
+# The linearization of a stage, and the factors and scratch of the column solvers
+function AtmosphereModels.smooth_storage(ts::AcousticRungeKutta3)
+    (; linearization_potential_temperature, linearization_pressure_coefficient, fixed_composition_sensitivity, density_cache,
+       vertical_solver, implicit_advection_solver) = ts.substepper
+    return (ts.implicit_solver, linearization_potential_temperature, linearization_pressure_coefficient, fixed_composition_sensitivity,
+            density_cache, vertical_solver, implicit_advection_solver)
+end
+
 function allocate_acoustic_fields(prognostic_fields, microphysical_names)
     names = keys(prognostic_fields)
     return NamedTuple{names}(map(names) do name

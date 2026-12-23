@@ -1618,6 +1618,36 @@ function zero_perturbations(substepper, ::KnownStart{true}, components...)
                               momentum_perturbation = merge(momentum, zero_momentum)))
 end
 
+#####
+##### (ρθ)′ and the value before it take turns in two memories
+#####
+##### The divergence damping needs (ρθ)′ from before the last substep. In place of a copy in each substep, the column
+##### solve stores the new (ρθ)′ where the value before last was, and the two fields change their names.
+#####
+
+# Where the substeps are a plain loop over one region (`known_start`). Listing `F16t` in `AEOLUS_INFRA_DISABLE` turns it off.
+takes_turns(start) = !isnothing(start) && !switched_off("F16t")
+takes_turns(stage::NamedTuple) = get(stage, :takes_turns, Val(false)) === Val(true)
+
+# The substepper as it is when `n` substeps have changed it
+function after_substeps(n, substepper, stage)
+    takes_turns(stage) && isodd(n) || return substepper
+    exchanged = (density_potential_temperature_perturbation = :previous_density_potential_temperature_perturbation,
+                 previous_density_potential_temperature_perturbation = :density_potential_temperature_perturbation)
+    return AcousticSubstepper(map(name -> getfield(substepper, get(exchanged, name, name)), fieldnames(AcousticSubstepper))...)
+end
+
+# Where the predictors store a copy of (ρθ)′: only zeros that no memory holds yet, if the fields take turns
+function stashed_perturbation(substepper, stage)
+    takes_turns(stage) || return substepper.previous_density_potential_temperature_perturbation
+    ρθ′ = substepper.density_potential_temperature_perturbation
+    return ρθ′ isa ZeroUntilWritten ? ρθ′.field : nothing
+end
+
+# Where the column solve stores the new (ρθ)′
+next_perturbation(substepper, stage) = takes_turns(stage) ? substepper.previous_density_potential_temperature_perturbation :
+                                                            substepper.density_potential_temperature_perturbation
+
 # With `linearize = Val(true)`, the same launch first refreshes θᴸ, Cᴸ and Λᴴ in each cell, from the state
 # it reads for the moisture content anyway (`moisture_content_state`).
 # Perturbations that the first substep knows without reading them are not stored (`known_start`).
@@ -2277,7 +2307,7 @@ function run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
     @trace mincut=true track_numbers=false for n in 1:Nτ
         acoustic_substep!(model, substepper, stage, advection, n)
     end
-    get(stage, :at_once, false) || finish_horizontal_momentum_perturbations!(model, substepper, stage)
+    get(stage, :at_once, false) || finish_horizontal_momentum_perturbations!(model, after_substeps(Nτ, substepper, stage), stage)
     return nothing
 end
 
@@ -2346,7 +2376,7 @@ end
     i, j, k = @index(Global, NTuple)
 
     @inbounds begin
-        ρθ′ˢ⁻[i, j, k] = ρθ′[i, j, k] # stash old (ρθ)′ for the divergence damping
+        store!(ρθ′ˢ⁻, i, j, k, ρθ′[i, j, k]) # stash old (ρθ)′ for the divergence damping
         ρ★, ρθ★ = compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
                                      grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
         ρ′★[i, j, k] = ρ★
@@ -2474,7 +2504,7 @@ end
 # Fused Step C + Step D for height-coordinate grids (where the forward sweep is strictly
 # column-local): solves the factorized Thomas system for `(ρw)′`, then fuses recovery of
 # `ρ′, ρθ′` and `w̄` accumulation directly into the backward substitution sweep.
-@kernel function _solve_vertical_momentum_and_recover!(ρ′, ρθ′, ρw′, w̄,
+@kernel function _solve_vertical_momentum_and_recover!(ρ′, ρθ′, ρθ′ⁿ, ρw′, w̄,
                                                        ρ′★, ρθ′★, a, β, t,
                                                        grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
                                                        θᴸ, Cᴸ, g, dˢ⁻,
@@ -2531,14 +2561,14 @@ end
             θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, 1, grid, θₖ, θᴸ[i, j, 0]) * ϕ⁻
             Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, 1, grid)
             ρ′[i, j, 1]  = ρ′★[i, j, 1]  - δτᵐ⁺ * ((ϕ⁺  - ϕ⁻)  * Δz⁻¹)
-            ρθ′[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
+            ρθ′ⁿ[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
         else
             accumulate_substep!(w̄, i, j, Nz, ϕ⁻, first_substep)
             θ⁻ = θᴸ[i, j, Nz - 1]
             θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, Nz, grid, θₖ, θ⁻) * ϕ⁻
             Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, Nz, grid)
             ρ′[i, j, Nz]  = ρ′★[i, j, Nz]  - δτᵐ⁺ * ((ϕ⁺  - ϕ⁻)  * Δz⁻¹)
-            ρθ′[i, j, Nz] = ρθ′★[i, j, Nz] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
+            ρθ′ⁿ[i, j, Nz] = ρθ′★[i, j, Nz] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
 
             ϕ⁺  = ϕ⁻
             θF⁺ = θFₖ
@@ -2553,7 +2583,7 @@ end
                 θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, k, grid, θₖ, θ⁻) * ϕₖ
                 Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
                 ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ((ϕ⁺  - ϕₖ)  * Δz⁻¹)
-                ρθ′[i, j, k] = ρθ′★[i, j, k] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
+                ρθ′ⁿ[i, j, k] = ρθ′★[i, j, k] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
 
                 ϕ⁺  = ϕₖ
                 θF⁺ = θFₖ
@@ -2565,7 +2595,7 @@ end
             θF¹ = ℑbzᵃᵃᶠ_from_neighbors(i, j, 1, grid, θₖ, θᴸ[i, j, 0]) * ϕ¹
             Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, 1, grid)
             ρ′[i, j, 1]  = ρ′★[i, j, 1]  - δτᵐ⁺ * ((ϕ⁺  - ϕ¹)  * Δz⁻¹)
-            ρθ′[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θF¹) * Δz⁻¹)
+            ρθ′ⁿ[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θF¹) * Δz⁻¹)
         end
     end
 end
@@ -3253,7 +3283,7 @@ end
                                              ρ′, ρθ′, ρw′, ρu′, ρv′,
                                              grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
     @inbounds begin
-        ρθ′ˢ⁻[i, j, k] = ρθ′[i, j, k]
+        store!(ρθ′ˢ⁻, i, j, k, ρθ′[i, j, k])
         accumulate_substep!(ū, i, j, k, ρu′[i, j, k], first_substep)
         accumulate_substep!(v̄, i, j, k, ρv′[i, j, k], first_substep)
         ρ★, ρθ★ = compute_predictors(i, j, k, ρ′, ρθ′, ρw′, ρu′, ρv′,
@@ -3665,6 +3695,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     model = regional_substep_view(model)
     ρu′ = substepper.momentum_perturbation.u
     ρv′ = substepper.momentum_perturbation.v
+    substepper = after_substeps(n - 1, substepper, stage)
 
     # Step A: explicit horizontal forward of (ρu)′, (ρv)′, after the divergence damping of the
     # substep before when that is fused into this step.
@@ -3694,6 +3725,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′ (and `avg.w`).
     # (It reads the old (ρw)′ from memory in any case, where it keeps half-done values, too.)
     @apply_regionally launch_acoustic_column_solve!(zero_perturbations(substepper, start), model, stage, first_substep)
+    substepper = after_substeps(1, substepper, stage)
 
     # Per-substep open-boundary enforcement (issue #738): relax the outermost
     # open-boundary cell of ρ′, (ρθ)′ toward the prescribed wall value, before
@@ -3730,7 +3762,7 @@ function launch_acoustic_predictors!(substepper, model, stage, advection, first_
     launch!(arch, grid, :xyz, _build_predictors!,
             substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
-            substepper.previous_density_potential_temperature_perturbation,
+            stashed_perturbation(substepper, stage),
             substepper.time_averaged_velocities.u,
             substepper.time_averaged_velocities.v,
             substepper.density_perturbation,
@@ -3756,7 +3788,7 @@ function launch_acoustic_predictors!(substepper, model, stage,
     launch!(arch, grid, :xy, _build_and_solve_implicit_advection_predictors!,
             substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
-            substepper.previous_density_potential_temperature_perturbation,
+            stashed_perturbation(substepper, stage),
             substepper.time_averaged_velocities.u,
             substepper.time_averaged_velocities.v,
             substepper.density_perturbation,
@@ -3793,6 +3825,7 @@ function launch_acoustic_column_solve!(dynamics, substepper, model, stage, first
     launch!(arch, grid, :xy, _solve_vertical_momentum_and_recover!,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
+            next_perturbation(substepper, stage),
             substepper.momentum_perturbation.w,
             substepper.time_averaged_velocities.w,
             substepper.density_predictor,
@@ -3867,11 +3900,12 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                                     no_rewind, implicit_advection_base, linearize, start)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
-    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start)
+    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)))
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
+    substepper = after_substeps(Nτ, substepper, stage)
 
     # Stage-end: convert the accumulated momentum perturbations into a
     # time-averaged velocity field. Read by `update_state!` through

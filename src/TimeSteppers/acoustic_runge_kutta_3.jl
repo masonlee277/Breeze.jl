@@ -817,9 +817,11 @@ function stage_replaces_tracers(model)
     model.timestepper isa AcousticRungeKutta3 && model.timestepper.scalar_tendencies isa PreLoopScalarTendencies || return false
     child_architecture(architecture(model.grid)) isa ReactantState && return false
     (closure_tendencies_read_tracers(model.closure) || may_read_solution(model.closure)) && return false
-    conditions_read_tracers(field) = !is_autonomous_field_bcs(field) || may_contain(TKEGustiness, typeof(field.boundary_conditions))
+    conditions_read_tracers(field) = !is_autonomous_field_bcs(field) || may_contain(TKEGustiness, typeof(sides(field.boundary_conditions)))
     return !any(conditions_read_tracers, values(prognostic_fields(model))) && !OceananigansUtils.switched_off("F129a")
 end
+
+sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top, bcs.immersed)
 
 # Whether something of type `T` has a part of type `S`, or may have one because the type of a part isn't known
 function may_contain(S, T, seen)

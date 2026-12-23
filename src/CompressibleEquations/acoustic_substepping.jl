@@ -1688,7 +1688,7 @@ function launch_initialize_stage_perturbations_no_rewind!(substepper, model, sta
     grid = model.grid
     ρᵡ = thermodynamic_density(model.formulation)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
-    launch_stage_start!(substepper, model, before, zero_top ->
+    launch_stage_start!(substepper, model, before, sum_at_lid ->
            (:xyz, _initialize_stage_perturbations_no_rewind!,
             unless_zero(start, substepper.density_perturbation),
             unless_zero(start, substepper.density_potential_temperature_perturbation),
@@ -1696,23 +1696,23 @@ function launch_initialize_stage_perturbations_no_rewind!(substepper, model, sta
             unless_zero(start, substepper.momentum_perturbation.u),
             unless_zero(start, substepper.momentum_perturbation.v),
             substepper.momentum_perturbation.w,
-            substepper.time_averaged_velocities.w,
+            sum_at_lid,
             substepper.scaled_thermodynamic_tendency,
             substepper.stage_end_moisture_content,
             model.timestepper.Gⁿ[ρᵡ_name],
             model.dynamics.dry_density, ρᵡ,
-            grid, state, densities, forcing_interval, implicit_advection_base, coefficients, size(grid, 3), zero_top))
+            grid, state, densities, forcing_interval, implicit_advection_base, coefficients))
     return nothing
 end
 
-# Launch what begins a stage, behind the launches `before` it. The sum of (ρw)′ starts from zero at the lid, which the substeps
-# don't reach. If all is to be one launch, the lid gets one of its own, as no thread can be alone with a cell of another level.
+# Launch what begins a stage, behind the launches `before` it. `sum_at_lid`: the sum of (ρw)′ starts from zero at the lid, which the
+# substeps don't reach. If all is to be one launch, the lid gets one of its own, as no thread can be alone with a cell of another level.
 function launch_stage_start!(substepper, model, before, starts...)
     grid = model.grid
     arch = architecture(grid)
     _, top = closed_sides(topology(grid, 3))
     at_once = !isempty(before)
-    launches = map(start -> start(top && !at_once), starts)
+    launches = map(start -> start(top && !at_once ? substepper.time_averaged_velocities.w : nothing), starts)
     at_once || return foreach(launch -> launch!(arch, grid, launch...), launches)
 
     # The loop is forced with the scaled tendency, and only this launch reads the transport density tendency
@@ -1728,10 +1728,10 @@ end
     @inbounds field[i, j, k] = 0
 end
 
-@kernel function _initialize_stage_perturbations_no_rewind!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, ρw′, w̄,
+@kernel function _initialize_stage_perturbations_no_rewind!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, ρw′, sum_at_lid,
                                                             Gˢρᵡ, content, Gρᵡ, ρᴸ, ρθᴸ,
                                                             grid, state, densities, forcing_interval,
-                                                            implicit_advection_base, coefficients, Nz, zero_top)
+                                                            implicit_advection_base, coefficients)
     i, j, k = @index(Global, NTuple)
     linearize_basic_state!(i, j, k, grid, coefficients, state)
     Gᵂ, ς = moisture_tendency_no_rewind(i, j, k, grid, state, densities)
@@ -1743,7 +1743,7 @@ end
         store!(ρu′, i, j, k, 0)
         store!(ρv′, i, j, k, 0)
         ρw′[i, j, k] = 0
-        zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
+        k == size(grid, 3) && store!(sum_at_lid, i, j, k + 1, 0)
 
         Gˢ = ς * (G + Gᵂ)
         Gˢρᵡ[i, j, k] = Gˢ
@@ -1767,7 +1767,7 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
     # substep (see `fused_divergence_damping`) then adds exactly zero.
     ρᵡ = thermodynamic_density(model.formulation)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
-    launch_stage_start!(substepper, model, before, zero_top ->
+    launch_stage_start!(substepper, model, before, _ ->
            (:xyz, _initialize_stage_perturbations!,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
@@ -1782,7 +1782,7 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
             grid, state, densities, forcing_interval, residual_fields(residual), implicit_advection_base,
             coefficients),
            # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
-           zero_top -> vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, zero_top))
+           sum_at_lid -> vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, sum_at_lid))
     return nothing
 end
 
@@ -1837,21 +1837,21 @@ end
     end
 end
 
-@kernel function _initialize_perturbation_with_rewind!(perturbation, w̄, rewind, Uᴸ_outer, Uᴸ_stage,
-                                                     residual, Nz, zero_top)
+@kernel function _initialize_perturbation_with_rewind!(perturbation, sum_at_lid, rewind, Uᴸ_outer, Uᴸ_stage,
+                                                     residual, Nz)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         δ = Uᴸ_outer[i, j, k] - Uᴸ_stage[i, j, k]
         isnothing(rewind) || (rewind[i, j, k] = δ)
         perturbation[i, j, k] = with_residual(δ, residual, i, j, k)
-        zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
+        k == Nz && store!(sum_at_lid, i, j, k + 1, 0)
     end
 end
 
-vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, zero_top) =
+vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, sum_at_lid) =
     (:xyz, _initialize_perturbation_with_rewind!,
-     substepper.momentum_perturbation.w, substepper.time_averaged_velocities.w, stored_rewind(substepper, model),
-     Uᴸ_outer.ρw, model.momentum.ρw, vertical_residual(residual), size(model.grid, 3), zero_top)
+     substepper.momentum_perturbation.w, sum_at_lid, stored_rewind(substepper, model),
+     Uᴸ_outer.ρw, model.momentum.ρw, vertical_residual(residual), size(model.grid, 3))
 
 #####
 ##### What the rounded state lacks of the exact one

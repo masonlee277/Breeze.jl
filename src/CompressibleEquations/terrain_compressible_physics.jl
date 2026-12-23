@@ -266,19 +266,19 @@ end
 @inline x_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂xTᶠᶜᶜ(i, j, k, grid, args...)
 @inline y_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂yTᶜᶠᶜ(i, j, k, grid, args...)
 
-function vertical_momentum_perturbation_launch(substepper, model::TerrainCompressibleModel, Uᴸ_outer, residual, zero_top)
+function vertical_momentum_perturbation_launch(substepper, model::TerrainCompressibleModel, Uᴸ_outer, residual, sum_at_lid)
     grid = model.grid
     return (:xyz, _initialize_terrain_vertical_momentum_perturbation!,
-            substepper.momentum_perturbation.w, substepper.time_averaged_velocities.w,
+            substepper.momentum_perturbation.w, sum_at_lid,
             Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
             model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
-            grid, residual, size(grid, 3), zero_top)
+            grid, residual)
 end
 
-@kernel function _initialize_terrain_vertical_momentum_perturbation!(ρw̃′, w̄,
+@kernel function _initialize_terrain_vertical_momentum_perturbation!(ρw̃′, sum_at_lid,
                                                                      ρu_outer, ρv_outer, ρw_outer,
                                                                      ρu_stage, ρv_stage, ρw_stage,
-                                                                     grid, residual, Nz, zero_top)
+                                                                     grid, residual)
     i, j, k = @index(Global, NTuple)
     ρw̃_outer = terrain_vertical_transport_momentum(i, j, k, grid,
                                                     ρu_outer, ρv_outer, ρw_outer)
@@ -286,7 +286,7 @@ end
                                                     ρu_stage, ρv_stage, ρw_stage)
     @inbounds begin
         ρw̃′[i, j, k] = with_terrain_residual(ρw̃_outer - ρw̃_stage, i, j, k, grid, residual)
-        zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
+        k == size(grid, 3) && store!(sum_at_lid, i, j, k + 1, 0)
     end
 end
 

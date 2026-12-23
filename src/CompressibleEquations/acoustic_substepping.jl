@@ -50,7 +50,7 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
-using Oceananigans.Utils: launch!, GraphCache, execute_captured!, supports_graphs, switched_off
+using Oceananigans.Utils: launch!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU, ReactantState, child_architecture
@@ -59,7 +59,7 @@ using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
 
 using Adapt: Adapt, adapt
-using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key
+using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, cow_parent_parity, prepare_cow_write!
 
 #####
 ##### Section 1 — Substepper struct
@@ -333,7 +333,7 @@ The `prognostic_momentum` kwarg is retained for backwards compatibility but no l
 """
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
-                            cache_advecting_state = false)
+                            cache_advecting_state = false, vertical_velocity_cache = nothing)
     Ns = split_explicit.substeps
     FT = eltype(grid)
     ω = convert(FT, split_explicit.forward_weight)
@@ -383,9 +383,11 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     previous_density_potential_temperature_perturbation = CenterField(grid, substep_floattype)
 
     # Substep-averaged velocities for scalar transport.
+    time_averaged_w, time_averaged_vertical_velocity_cache = AtmosphereModels.field_with_copy(ZFaceField(grid))
+    isnothing(time_averaged_vertical_velocity_cache) && (time_averaged_vertical_velocity_cache = ZFaceField(grid))
     time_averaged_velocities = (u = XFaceField(grid),
                                 v = YFaceField(grid),
-                                w = ZFaceField(grid))
+                                w = time_averaged_w)
 
     slow_vertical_momentum_tendency = ZFaceField(grid)
 
@@ -396,9 +398,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
         construct_regionally(acoustic_vertical_solver, grid)
     end
 
-    vertical_velocity_cache = cache_advecting_state ? ZFaceField(grid) : nothing
+    cache_advecting_state && isnothing(vertical_velocity_cache) && (vertical_velocity_cache = ZFaceField(grid))
     density_cache = cache_advecting_state ? CenterField(grid) : nothing
-    time_averaged_vertical_velocity_cache = ZFaceField(grid)
     # The coefficients of the model's implicit solver (`implicit_diffusion_solver`), in a factorized solver of its own
     implicit_advection_solver = if cache_advecting_state
         AtmosphereModels.with_gpu_field_layout(tier_a_layout; compressed = false) do
@@ -500,8 +501,11 @@ function seed_time_averaged_velocities!(substepper::AcousticSubstepper, model)
 
     # Full parent arrays, halos included. The three staggered components have different array
     # sizes, so each is copied over its own bounds. `map` unrolls over the components, of different
-    # types, where a `for` loop would dispatch on each at run time.
-    map(copy_parent!, values(substepper.time_averaged_velocities), values(velocities))
+    # types, where a `for` loop would dispatch on each at run time. Each shares memory with its own copy
+    # only (`field_with_copy`), so this copies the elements in any case.
+    map(values(substepper.time_averaged_velocities), values(velocities)) do average, velocity
+        @apply_regionally copyto!(parent(average), active_data(parent(velocity)))
+    end
 
     return nothing
 end
@@ -1618,6 +1622,8 @@ end
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing;
                                          no_rewind = Val(false), implicit_advection_base = nothing,
                                          linearize = Val(false), start = nothing)
+    # From here to the end of the loop, the average is built anew in every cell
+    prepare_cow_write!(substepper.time_averaged_velocities.w)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
                                                   no_rewind, implicit_advection_base, linearize, start)
     linearize === Val(true) && fill_linearization_halos!(substepper)
@@ -2278,7 +2284,7 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
         # iteration-varying `StageStartState` rounding keys do not thrash the cache.
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
         key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing),
-               open_boundary_start_state, model, model.timestepper.Gⁿ, advection)
+               cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, model, model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
         end

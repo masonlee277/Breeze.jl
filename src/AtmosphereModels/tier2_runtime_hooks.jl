@@ -3,7 +3,7 @@
 #####
 
 using Oceananigans: instantiated_location
-using Oceananigans.Architectures: ReactantState, array_type, child_architecture
+using Oceananigans.Architectures: ReactantState, architecture, array_type, child_architecture
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: Grids, offset_data
 using Oceananigans.Utils: Utils, StaticStridesOffsetArray, isregional, rewrap
@@ -128,6 +128,16 @@ function rewrap_field_data(field::Field, new_parent)
         return rewrap(data, new_parent)
     end
     return offset_data(new_parent, field.grid, instantiated_location(field), field.indices)
+end
+
+# The field, and a second one for copies of it that shares its memory until one of them is written to (`prepare_cow_write!`), so that
+# a copy moves nothing. `nothing` in its place where fields can't share memory. Listing `F16w` in the environment variable
+# `AEOLUS_INFRA_DISABLE` turns it off.
+function field_with_copy(field)
+    grid = field.grid
+    can_share = cow_scalar_swap_available() && !isregional(grid) && !Utils.switched_off("F16w") &&
+                !(child_architecture(architecture(grid)) isa ReactantState) && field.data isa StaticStridesOffsetArray
+    return can_share ? cow_pair_scalar_field(field) : (field, nothing)
 end
 
 function cow_pair_scalar_field(field::Field)

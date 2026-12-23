@@ -470,6 +470,7 @@ function launch_compute_velocities!(model)
     arch = grid.architecture
     Nx, Ny, Nz = size(grid)
     TX, TY, TZ = topology(grid)
+    prepare_cow_write!(model.velocities.w)
     launch!(arch, grid, KernelParameters(1:length(Face(), TX(), Nx),
                                          1:length(Face(), TY(), Ny),
                                          1:length(Face(), TZ(), Nz)),

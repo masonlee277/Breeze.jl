@@ -404,6 +404,11 @@ end
 function cache_advecting_state!(w_cache, ρ_cache, model)
     w = advecting_vertical_velocity(model.dynamics, model.velocities)
     ρ = continuity_density(model.dynamics)
+    if shares_memory(w, w_cache)
+        copy_parent!(w_cache, w)
+        copy_parent!(ρ_cache, ρ)
+        return nothing
+    end
     params = KernelParameters(size(parent(w_cache)), (0, 0, 0))
     launch!(architecture(model.grid), model.grid, params, _cache_advecting_state!,
             parent(w_cache), parent(ρ_cache), parent(w), parent(ρ))

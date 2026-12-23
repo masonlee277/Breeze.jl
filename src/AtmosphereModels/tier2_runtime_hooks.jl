@@ -133,12 +133,22 @@ end
 # The field, and a second one for copies of it that shares its memory until one of them is written to (`prepare_cow_write!`), so that
 # a copy moves nothing. `nothing` in its place where fields can't share memory. Listing `F16w` in the environment variable
 # `AEOLUS_INFRA_DISABLE` turns it off.
-function field_with_copy(field)
-    grid = field.grid
-    can_share = cow_scalar_swap_available() && !isregional(grid) && !Utils.switched_off("F16w") &&
-                !(child_architecture(architecture(grid)) isa ReactantState) && field.data isa StaticStridesOffsetArray
-    return can_share ? cow_pair_scalar_field(field) : (field, nothing)
+field_with_copy(field) = can_share_memory(field) && !Utils.switched_off("F16w") ? cow_pair_scalar_field(field) : (field, nothing)
+
+can_share_memory(field) = cow_scalar_swap_available() && !isregional(field.grid) && field.data isa StaticStridesOffsetArray &&
+                          !(child_architecture(architecture(field.grid)) isa ReactantState)
+
+# The field, with memory that it can share with another one after `copy_parent!`, until one of them is written to. For a pair that is
+# made in two places. Listing `F16d` in `AEOLUS_INFRA_DISABLE` turns it off.
+function shareable_field(field)
+    can_share_memory(field) && !Utils.switched_off("F16d") || return field
+    memory = getfield(Utils, :CoWPointerSwapArray)(parent(field); allocate_spare = false)
+    return Field(instantiated_location(field), field.grid; data = rewrap_field_data(field, memory),
+                 field.boundary_conditions, field.indices)
 end
+
+same_memory(field, copy) = getfield(Utils, :active_data)(parent(field)) === getfield(Utils, :active_data)(parent(copy))
+same_memory(field, ::Nothing) = false
 
 function cow_pair_scalar_field(field::Field)
     if !(field.data isa StaticStridesOffsetArray)

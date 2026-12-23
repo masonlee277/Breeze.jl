@@ -404,7 +404,7 @@ end
 function cache_advecting_state!(w_cache, ρ_cache, model)
     w = advecting_vertical_velocity(model.dynamics, model.velocities)
     ρ = continuity_density(model.dynamics)
-    if shares_memory(w, w_cache)
+    if shares_memory(w, w_cache) || shares_memory(ρ, ρ_cache)
         copy_parent!(w_cache, w)
         copy_parent!(ρ_cache, ρ)
         return nothing

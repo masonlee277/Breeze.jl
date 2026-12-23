@@ -399,7 +399,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     end
 
     cache_advecting_state && isnothing(vertical_velocity_cache) && (vertical_velocity_cache = ZFaceField(grid))
-    density_cache = cache_advecting_state ? CenterField(grid) : nothing
+    density_cache = cache_advecting_state ? AtmosphereModels.shareable_field(CenterField(grid)) : nothing
     # The coefficients of the model's implicit solver (`implicit_diffusion_solver`), in a factorized solver of its own
     implicit_advection_solver = if cache_advecting_state
         AtmosphereModels.with_gpu_field_layout(tier_a_layout; compressed = false) do
@@ -3894,7 +3894,10 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     ρᵡ = thermodynamic_density(model.formulation)
     key = rounding_key(rounding, model.clock.iteration, model.clock.stage, 0x8000)
     residual = recovered_state_residual(model.timestepper)
-    ρᴸ = at_once ? substepper.density_cache : model.dynamics.dry_density
+    # (what `cache_advecting_state!` shared keeps the memory of the start of the stage, and the recovered density gets another)
+    ρᴸ = at_once || AtmosphereModels.same_memory(model.dynamics.dry_density, substepper.density_cache) ?
+         substepper.density_cache : model.dynamics.dry_density
+    prepare_cow_write!(model.dynamics.dry_density)
     recovery = (:xyz, _recover_full_state!,
                 model.dynamics.dry_density, ρᵡ,
                 model.momentum,

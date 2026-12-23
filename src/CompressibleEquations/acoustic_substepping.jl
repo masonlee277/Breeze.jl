@@ -2028,24 +2028,27 @@ end
 @kernel function _damped_explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv,
                                                    ρθ′ˢ⁻, θᴸ, x_damping_scale, y_damping_scale)
     i, j, k = @index(Global, NTuple)
-
-    qᵈˣ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
-    qᵈʸ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
-
     @inbounds begin
-        ∂x_pᴸ  = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
-        ∂x_p′  = ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
-        ∂y_pᴸ  = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
-        ∂y_p′  = ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
+        ρu′[i, j, k] = damped_x_step(i, j, k, grid, ρu′, dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, ρθ′ˢ⁻, θᴸ, x_damping_scale)
+        ρv′[i, j, k] = damped_y_step(i, j, k, grid, ρv′, dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿρv, ρθ′ˢ⁻, θᴸ, y_damping_scale)
+    end
+end
 
-        ∂x_p = ∂x_pᴸ + ∂x_p′
-        ∂y_p = ∂y_pᴸ + ∂y_p′
-
+@inline function damped_x_step(i, j, k, grid, ρu′, dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, ρθ′ˢ⁻, θᴸ, x_damping_scale)
+    qᵈˣ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
+    @inbounds begin
+        ∂x_p = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics) + ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
         ρu′ᵈ = ρu′[i, j, k] - x_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, x_damping_scale)
-        ρv′ᵈ = ρv′[i, j, k] - y_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, y_damping_scale)
+        return ρu′ᵈ + Δτᵐ * (Gⁿρu[i, j, k] - qᵈˣ * ∂x_p)
+    end
+end
 
-        ρu′[i, j, k] = ρu′ᵈ + Δτᵐ * (Gⁿρu[i, j, k] - qᵈˣ * ∂x_p)
-        ρv′[i, j, k] = ρv′ᵈ + Δτᵐ * (Gⁿρv[i, j, k] - qᵈʸ * ∂y_p)
+@inline function damped_y_step(i, j, k, grid, ρv′, dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿρv, ρθ′ˢ⁻, θᴸ, y_damping_scale)
+    qᵈʸ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
+    @inbounds begin
+        ∂y_p = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics) + ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
+        ρv′ᵈ = ρv′[i, j, k] - y_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, y_damping_scale)
+        return ρv′ᵈ + Δτᵐ * (Gⁿρv[i, j, k] - qᵈʸ * ∂y_p)
     end
 end
 
@@ -2396,7 +2399,7 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
         # `stage.U⁰` is only read during open-boundary relaxation; omit it otherwise so
         # iteration-varying `StageStartState` rounding keys do not thrash the cache.
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
-        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing),
+        key = (Nτ, stage.Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing),
                cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, model, model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
@@ -3108,16 +3111,14 @@ velocity_averaging(extent, averages, sums, momentum, ρᴸ, ρw′, ρu_outer, �
             Σρu′ = ifelse(i <= Nx, u_sum[i, j, k], zero(eltype(u_sum)))
             ρu_total = ρu_stage[i, j, k] + Σρu′ * inv_Nτ
             ρᶠᶜᶜ = ℑxᶠᵃᵃ(i, j, k, grid, ρᴸ)
-            ρ̂ᶠᶜᶜ = ifelse(ρᶠᶜᶜ == 0, one(ρᶠᶜᶜ), ρᶠᶜᶜ)
-            u_avg[i, j, k] = ρu_total / ρ̂ᶠᶜᶜ
+            u_avg[i, j, k] = velocity_from_momentum(ρu_total, ρᶠᶜᶜ)
         end
 
         if y_face
             Σρv′ = ifelse(j <= Ny, v_sum[i, j, k], zero(eltype(v_sum)))
             ρv_total = ρv_stage[i, j, k] + Σρv′ * inv_Nτ
             ρᶜᶠᶜ = ℑyᵃᶠᵃ(i, j, k, grid, ρᴸ)
-            ρ̂ᶜᶠᶜ = ifelse(ρᶜᶠᶜ == 0, one(ρᶜᶠᶜ), ρᶜᶠᶜ)
-            v_avg[i, j, k] = ρv_total / ρ̂ᶜᶠᶜ
+            v_avg[i, j, k] = velocity_from_momentum(ρv_total, ρᶜᶠᶜ)
         end
 
         if z_face
@@ -3126,14 +3127,15 @@ velocity_averaging(extent, averages, sums, momentum, ρᴸ, ρw′, ρu_outer, �
                 ρw′⁰ = transport_ρw_rewind(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer, ρu_stage, ρv_stage, ρw_stage)
                 ρw_total = ρwᴸ + (w_sum[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
                 ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
-                ρ̂ᶜᶜᶠ = ifelse(ρᶜᶜᶠ == 0, one(ρᶜᶜᶠ), ρᶜᶜᶠ)
-                w_avg[i, j, k] = ρw_total / ρ̂ᶜᶜᶠ * (k > 1)
+                w_avg[i, j, k] = velocity_from_momentum(ρw_total, ρᶜᶜᶠ) * (k > 1)
             else
                 w_avg[i, j, k] = 0
             end
         end
     end
 end
+
+@inline velocity_from_momentum(ρu, ρ) = ρu / ifelse(ρ == 0, one(ρ), ρ)
 
 @inline transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage) =
     @inbounds ρw_stage[i, j, k]
@@ -3990,7 +3992,9 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
-    acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
+    in_one_visit = ends_in_one_visit(substepper, model, stage, no_rewind)
+    acoustic_substep_loop!(in_one_visit ? Nτ - 1 : Nτ, model, substepper, stage, advection)
+    before_end = substepper
     substepper = before_stage_end(after_substeps(Nτ, substepper, stage), stage, model.timestepper.Gⁿ)
 
     # Stage-end: convert the accumulated momentum perturbations into a
@@ -4030,8 +4034,13 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                 model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
                 ρᵡ,
                 grid, model.dynamics, rounding, key, residual_fields(residual))
-    at_once ? finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, recovery) :
-              @apply_regionally launch!(arch, grid, recovery...)
+    if in_one_visit
+        finish_stage_in_one_visit!(before_end, model, averages, stage, advection, rounding, key, ρᵡ)
+    elseif at_once
+        finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, recovery)
+    else
+        @apply_regionally launch!(arch, grid, recovery...)
+    end
     fill_residual_halos!(residual, model)
 
     if refresh_velocities_and_halos

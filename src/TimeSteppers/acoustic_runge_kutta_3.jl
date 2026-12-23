@@ -306,7 +306,8 @@ Run one stage of an acoustically substepped time stepper, over the interval `β 
 the slow tendencies built by `update_state!`, then execute the linearized-acoustic substep loop,
 then update remaining scalars. The stage's updates are rounded with the round-off treatment `rounding`.
 With `PostLoopScalarTendencies` the scalar tendencies are rebuilt between the loop and the
-scalar update, and `callbacks` with a `TendencyCallsite` fire again on them.
+scalar update, and `callbacks` with a `TendencyCallsite` fire again on them. The tendencies
+of the momentum hold something else by then: the stage has used their memory.
 """
 function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ();
                                no_rewind = Val(false), stage_prep_hoisted = Val(false))

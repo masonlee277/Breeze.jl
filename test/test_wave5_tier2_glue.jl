@@ -119,6 +119,21 @@ end
         end
     end
 
+    @testset "Leftovers of water are zero [$FT]" for FT in (Float32, Float64)
+        P3State = Breeze.Microphysics.PredictedParticleProperties
+        largest = FT(P3State.LARGEST_LEFTOVER)
+        cleared = [largest, -largest, prevfloat(largest), FT(1e-30), -nextfloat(zero(FT)), -zero(FT)]
+        kept = [nextfloat(largest), -nextfloat(largest), FT(1e-20), FT(-3e-9), one(FT), FT(NaN), zero(FT)]
+        values = [cleared; kept]
+        names = (:ρqᶜˡ, :ρqʳ, :ρnʳ, :ρqⁱ, :ρnⁱ, :ρqᶠ, :ρbᶠ, :ρqʷⁱ)
+        μ = NamedTuple{names}(ntuple(_ -> reshape(copy(values), :, 1, 1), 8))
+        foreach(i -> P3State.clear_leftovers!(P3State.water_fields(μ), i, 1, 1), eachindex(values))
+        for field in μ       # each for itself, and all others keep every bit
+            @test all(x -> x === zero(FT), field[eachindex(cleared)])
+            @test all(field[length(cleared)+1:end] .=== kept)
+        end
+    end
+
     @testset "VerticalTridiagonalKernels and compile hints" begin
         @test typeof(AM._solve_density_weighted_tridiagonal_z!) <: Breeze.VerticalTridiagonalKernels
         @test typeof(Breeze.CompressibleEquations._solve_density_weighted_columns_in_place_z!) <: Breeze.VerticalTridiagonalKernels

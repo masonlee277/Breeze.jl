@@ -65,6 +65,7 @@ const TEST_GROUPS = Dict(
         "microphysics_saturation_density",
         "moist_state_conversion",
         "overlying_atmosphere_column",
+        "p3_ask_first",
         "p3_reference_process_routing",
         "piecewise_linear_stretching",
         "post_loop_scalar_tendencies",

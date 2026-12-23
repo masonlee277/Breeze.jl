@@ -169,7 +169,7 @@ function update_atmosphere_state_green_context!(update_radiation_fluxes!, model,
 
     arch = model.grid.architecture
     green_context = green_context_handle(model.timestepper)
-    thermodynamic_args = scalar_tendency_arguments(model, model_fields, thermodynamic_transport_velocities(model))
+    thermodynamic_args = thermodynamic_tendency_arguments(model, model_fields)
     tracer_vertical_velocity = advecting_velocities.w
 
     compute_branch = () -> compute_microphysical_tendencies!(model)
@@ -488,11 +488,11 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
     Gρv = model.timestepper.Gⁿ.ρv
     Gρw = model.timestepper.Gⁿ.ρw
 
-    momentum_args = (
+    momentum_args(velocity) = (
         continuity_density(model.dynamics),
         model.advection.momentum,
         model.velocities,
-        model.closure,
+        explicit_closure(model.closure, velocity),
         model.closure_fields,
         advecting_momentum(model),
         model.coriolis,
@@ -500,11 +500,12 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
         model_fields)
 
     dynamics = slow_dynamics(model.timestepper, model.dynamics)
-    u_args = tuple(momentum_args..., model.forcing.ρu, dynamics)
-    v_args = tuple(momentum_args..., model.forcing.ρv, dynamics)
+    u_args = tuple(momentum_args(model.velocities.u)..., model.forcing.ρu, dynamics)
+    v_args = tuple(momentum_args(model.velocities.v)..., model.forcing.ρv, dynamics)
 
     # Extra arguments for vertical velocity are required to compute buoyancy
-    w_args = tuple(momentum_args..., model.forcing.ρw,
+    # (the explicit vertical flux of w is zero at the walls, too, whatever its boundary conditions)
+    w_args = tuple(momentum_args(nothing)..., model.forcing.ρw,
                    dynamics,
                    model.formulation,
                    model.temperature,
@@ -783,9 +784,7 @@ function launch_compute_tendencies!(model)
 
     # The thermodynamic variable may advect with its own velocities, but its condensate
     # sedimentation term pairs with the moisture and tracer tendencies below, so it reads theirs.
-    compute_thermodynamic_tendency!(model,
-                                    scalar_tendency_arguments(model, model_fields, thermodynamic_transport_velocities(model)),
-                                    advecting_velocities.w)
+    compute_thermodynamic_tendency!(model, thermodynamic_tendency_arguments(model, model_fields), advecting_velocities.w)
 
     #####
     ##### Moisture, microphysical and tracer density tendencies, with the microphysical sources
@@ -811,7 +810,7 @@ scalar_tendencies_in_update_state(timestepper) = true
 
 # Arguments common to the thermodynamic, moisture, microphysical and tracer density tendencies,
 # given the advecting velocities (contravariant for terrain-following grids).
-scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
+scalar_tendency_arguments(model, model_fields, advecting_velocities, closure = model.closure) = (
     model.dynamics,
     model.formulation,
     model.thermodynamic_constants,
@@ -819,10 +818,14 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
     advecting_velocities,
     model.microphysics,
     model.microphysical_fields,
-    model.closure,
+    closure,
     model.closure_fields,
     model.clock,
     model_fields)
+
+thermodynamic_tendency_arguments(model, model_fields) =
+    scalar_tendency_arguments(model, model_fields, thermodynamic_transport_velocities(model),
+                              explicit_closure(model.closure, specific_thermodynamic_field(model.formulation)))
 
 # Build the moisture, microphysical and tracer tendencies into `Gⁿ` with `kernel`, then add the
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
@@ -869,7 +872,15 @@ end
            (isnothing(top)    || top    isa BoundaryCondition{<:Flux})
 end
 
+@inline has_zero_explicit_scalar_diffusion(::AbstractScalarDiffusivity{<:VerticallyImplicitTimeDiscretization, VerticalFormulation}, ::Nothing) = true
+
 @inline has_zero_explicit_scalar_diffusion(closure, field) = false
+
+# The closure for the tendency of `field`: `nothing` if the vertically implicit solver applies all of its fluxes.
+# Listing `F114` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts keeps the zero fluxes.
+leaves_out_zero_fluxes() = true
+@inline explicit_closure(closure, field) =
+    leaves_out_zero_fluxes() && has_zero_explicit_scalar_diffusion(closure, field) ? nothing : closure
 
 @inline is_purely_vertical_offset(::Nothing) = true
 @inline is_purely_vertical_offset(Uᵖ) = Uᵖ.u isa ZeroField && Uᵖ.v isa ZeroField

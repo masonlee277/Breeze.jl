@@ -374,6 +374,8 @@ end
 
 function __init__()
     load_kernel_compile_hints_from_env!()
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    !precompiling && Oceananigans.Utils.switched_off("F114") && @eval AtmosphereModels leaves_out_zero_fluxes() = false
     acoustic_enabled = CompressibleEquations.parse_capture_env(
         get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"), "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS")
     CompressibleEquations.capture_acoustic_substeps!(acoustic_enabled)

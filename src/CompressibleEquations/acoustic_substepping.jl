@@ -3977,6 +3977,9 @@ function finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_
     # The next stage starts the perturbations anew, and the borrowed fields are computed again before anybody reads them
     unread = (momentum_perturbation.u, momentum_perturbation.v, density_potential_temperature_perturbation,
               substepper.time_averaged_velocities..., stored_rewind(substepper, model))
+
+    # The scalars still read the average that their tendencies were built with, from a copy that may share this memory
+    AtmosphereModels.prepare_cow_write!(averages.w)
     launch_together!(arch, grid, launches...; unread)
 
     # Without walls at the sides, only w has faces beyond the cells

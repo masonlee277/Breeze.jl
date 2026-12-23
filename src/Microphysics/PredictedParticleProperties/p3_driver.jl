@@ -272,6 +272,8 @@ end
 
 @inline pack_warp_coord(x_warp, j, k) = (x_warp % UInt32) | (((j - 1) % UInt32) << 10) | (((k - 1) % UInt32) << 21)
 
+@inline coord_and_mask(row, mask, x_warp, first_j, k) = (pack_warp_coord(x_warp, first_j + row - 1, k), mask)
+
 @inline function unpack_warp_coord(coord::UInt32)
     x_warp = Int(coord & UInt32(0x3ff))
     j = Int((coord >>> 10) & UInt32(0x7ff)) + 1
@@ -339,10 +341,7 @@ end
 
     if lists
         x_warp = (i - 1) >>> 5
-        first_j = j - row + 1
-        list_active_warps!(ice_active_warps, last_slot, masks, listed_rows) do n, mask_of_row
-            (pack_warp_coord(x_warp, first_j + n - 1, k), mask_of_row)
-        end
+        list_active_warps!(coord_and_mask, ice_active_warps, last_slot, masks, listed_rows, x_warp, j - row + 1, k)
     end
 end
 

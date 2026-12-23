@@ -59,6 +59,15 @@ const AIVA = AdaptiveImplicitVerticalAdvection
         δzᵃᵃᶜ(i, j, k, grid, tracer_mass_flux_z, ρ, advection, U.w, c))
 end
 
+# The same with the fluxes through the lower and the upper face given
+@inline AtmosphereModels.div_ρUc(i, j, k, grid, a::AtmosphereModels.WithVerticalFluxes, ρ, U, c) =
+    V⁻¹ᶜᶜᶜ(i, j, k, grid) * (
+        δxᶜᵃᵃ(i, j, k, grid, tracer_mass_flux_x, ρ, a.advection, U.u, c) +
+        δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, a.advection, U.v, c) +
+        (a.above - a.below))
+
+@inline AtmosphereModels.vertical_mass_flux(i, j, k, grid, advection, ρ, U, c) = tracer_mass_flux_z(i, j, k, grid, ρ, advection, U.w, c)
+
 # Fallback for nothing advection
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, ::BoundsPreservingWENO, ρ, U, ::ZeroField) = zero(grid)

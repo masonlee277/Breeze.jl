@@ -5,6 +5,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, SplitExplicitTimeDiscretization,
                                     NoDivergenceDamping, ends_in_one_launch
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, materialize_terrain!
@@ -43,7 +44,7 @@ end
 function after_steps(model, steps)
     foreach(_ -> time_step!(model, 3), 1:steps)
     fields_of_step = merge(Oceananigans.prognostic_fields(model), model.velocities, model.timestepper.substepper.time_averaged_velocities)
-    return map(field -> Array(parent(field)), values(fields_of_step))
+    return map(field -> Array(Utils.active_data(parent(field))), values(fields_of_step))
 end
 
 same_bits(a, b) = all(map((x, y) -> all(isfinite, x) && x == y && signbit.(x) == signbit.(y), a, b))
@@ -80,6 +81,20 @@ in_one_launch(model) = Base.invokelatest(ends_in_one_launch, model.timestepper.s
         finally
             Utils.SPOIL_UNREAD[] = false
         end
+    end
+
+    # The launch stores an average while the scalars still need the last one, from a copy that may share its memory
+    @testset "Fields that share memory with their copies" begin
+        topology = (Periodic, Flat, Bounded)
+        expected = with_four_launches(() -> Base.invokelatest(after_steps, moist_bubble(topology), 3))
+        AtmosphereModels.cow_scalar_swap!(true)
+        model = try
+            moist_bubble(topology)
+        finally
+            AtmosphereModels.cow_scalar_swap!(false)
+        end
+        @test in_one_launch(model)
+        @test same_bits(Base.invokelatest(after_steps, model, 3), expected)
     end
 
     @testset "Where something happens between the launches" begin

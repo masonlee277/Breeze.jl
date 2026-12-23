@@ -156,14 +156,12 @@ end
         a, b = kept(moist_bubble(topology)), without(() -> kept(moist_bubble(topology)))
         @test length(a) == length(b) > 2 && all(map(same_bits, a, b))
 
-        # (a model that takes over a state doesn't have the bits of the one that went on, with these sums or without)
-        function after_restart()
-            first_part, went_on = moist_bubble(topology), moist_bubble(topology)
-            after_steps(first_part, 2)
-            Oceananigans.restore_prognostic_state!(went_on, deepcopy(Oceananigans.prognostic_state(first_part)))
-            return after_steps(went_on, 2)
-        end
-        @test same_bits(after_restart(), without(after_restart))
+        # (after `update_state!`, as `run!` with `pickup` has it: the velocities aren't a part of what is saved)
+        first_part, went_on = moist_bubble(topology), moist_bubble(topology)
+        after_steps(first_part, 2)
+        Oceananigans.restore_prognostic_state!(went_on, deepcopy(Oceananigans.prognostic_state(first_part)))
+        Oceananigans.TimeSteppers.update_state!(went_on)
+        @test same_bits(after_steps(went_on, 2), after_steps(first_part, 2))
     end
 
     # With damping between the substeps, the sum isn't that of the momenta in memory. The others don't end in one launch.

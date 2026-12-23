@@ -45,6 +45,29 @@ test_thermodynamics = (:StaticEnergy, :LiquidIcePotentialTemperature)
     end
 end
 
+@testset "The implicit solver applies all fluxes of a vertical closure [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(4, 4, 8), x=(0, 100), y=(0, 100), z=(0, 100))
+    implicit_closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=FT(2), κ=FT(3))
+
+    for formulation in test_thermodynamics
+        tendencies = map((implicit_closure, nothing)) do closure
+            model = AtmosphereModel(grid; closure, formulation)
+            set!(model;
+                 θ=(x, y, z) -> 300 + z / 100 + sin(2π * x / 100),
+                 ρu=(x, y, z) -> sin(2π * y / 100) + cos(2π * z / 100),
+                 ρv=(x, y, z) -> sin(2π * x / 100) + cos(2π * z / 100),
+                 ρw=(x, y, z) -> sin(2π * x / 100) * sin(π * z / 100))
+            Breeze.AtmosphereModels.compute_tendencies!(model)
+            return map(G -> Array(interior(G)), model.timestepper.Gⁿ)
+        end
+
+        for name in keys(first(tendencies))
+            @test tendencies[1][name] == tendencies[2][name]
+        end
+    end
+end
+
 # Every closure below is time stepped: the explicit and vertically implicit `ScalarDiffusivity`
 # by "Implicit diffusion solver", `DynamicSmagorinsky` by its own testset, and `SmagorinskyLilly`
 # and `AnisotropicMinimumDissipation` by "LES scalar diffusion".

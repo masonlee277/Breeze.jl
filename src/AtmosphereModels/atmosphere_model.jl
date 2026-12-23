@@ -280,6 +280,12 @@ function AtmosphereModel(grid;
     # If velocities is provided (e.g., PrescribedVelocityFields), use it
     if isnothing(velocities)
         momentum, velocities = materialize_momentum_and_velocities(dynamics, grid, regularized_boundary_conditions)
+        # The implicit half of the vertical advection needs the velocity at the start of a stage
+        if advection_needs_solver && cow_eligible_timestepper(timestepper)
+            w, w_copy = field_with_copy(velocities.w)
+            velocities = merge(velocities, (; w))
+            isnothing(w_copy) || (timestepper_kwargs = merge(timestepper_kwargs, (; vertical_velocity_cache = w_copy)))
+        end
     else
         # Store velocity specification in dynamics for dispatch (e.g., PrescribedVelocityFields)
         dynamics = update_dynamics_with_velocities(dynamics, velocities)

@@ -35,7 +35,7 @@ using Breeze.CompressibleEquations: _build_predictors!,
                                     _post_solve_recovery!,
                                     launch_acoustic_predictors!, regional_substep_view,
                                     implicit_damping_factors, prepare_acoustic_cache!, acoustic_substep_loop!,
-                                    factor_vertical_solver!, factor_implicit_advection!,
+                                    factor_vertical_solver!, factor_implicit_advection!, implicit_step_solver_arguments,
                                     RK3RHS,
                                     solve_tridiagonal_columns_in_place!,
                                     filter_implicit_requests, split_tuple,
@@ -86,8 +86,15 @@ function assert_fused_implicit_predictor_parity(model, advection, Δτ; require_
     prepare_acoustic_cache!(substepper, model)
     parent(substepper.vertical_velocity_cache) .= parent(model.velocities.w)
     parent(substepper.density_cache) .= parent(model.dynamics.dry_density)
+    # The factors of columns without implicit advection are neither stored nor read
+    (; factors, t) = substepper.implicit_advection_solver
+    foreach(factor -> fill!(factor, NaN), (factors.a, factors.β, t))
     factor_implicit_advection!(model, substepper, advection, Δτ)
-    require_offdiag && @test any(!iszero, Array(substepper.implicit_advection_solver.factors.a))
+    require_offdiag && @test any(a -> !isnan(a) && !iszero(a), Array(factors.a))
+    solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
+    solver_arguments = implicit_step_solver_arguments(substepper.density_potential_temperature_predictor, nothing, nothing, nothing,
+                                                      model.clock, Oceananigans.fields(model), Δτ, advection,
+                                                      substepper.vertical_velocity_cache, substepper.density_cache)
 
     Lx = grid.Lx
     Ly = grid.Ly
@@ -125,7 +132,7 @@ function assert_fused_implicit_predictor_parity(model, advection, Δτ; require_
                 grid, model.dynamics, Δτ, δτˢ⁻, model.timestepper.Gⁿ.ρᵈ,
                 substepper.scaled_thermodynamic_tendency, substepper.thermodynamic_tendency_factor, θᴸ, first_substep)
         interior(ρθ′★₀) .-= interior(θᴸ) .* interior(ρ′★₀)
-        solve!(ρθ′★₀, substepper.implicit_advection_solver, ρθ′★₀)
+        solve!(ρθ′★₀, solver, ρθ′★₀, solver_arguments...)
         interior(ρθ′★₀) .+= interior(θᴸ) .* interior(ρ′★₀)
 
         fill!(parent(substepper.density_predictor), 0)
@@ -1863,6 +1870,34 @@ end
             @test Array(interior(a)) == Array(interior(b))
         end
 
+        # The first substep of a stage reads, stores and damps nothing that it knows (`known_start`): the memory
+        # of the perturbations may hold anything before a step, and a step that stores and reads them has the same bits.
+        perturbations(s) = (s.density_perturbation, s.density_potential_temperature_perturbation,
+                            s.previous_density_potential_temperature_perturbation,
+                            s.momentum_perturbation.u, s.momentum_perturbation.v)
+        forget_perturbations!(m) = foreach(ϕ -> fill!(parent(ϕ), NaN), perturbations(m.timestepper.substepper))
+        function step_from_forgotten_perturbations(switched_off)
+            m = build_stage_model()
+            for _ in 1:2
+                forget_perturbations!(m)
+                withenv(() -> time_step!(m, FT(10)), "AEOLUS_INFRA_DISABLE" => switched_off)
+            end
+            return m
+        end
+        m_known, m_stored = step_from_forgotten_perturbations(nothing), step_from_forgotten_perturbations("F29")
+        for (a, b) in zip(Oceananigans.prognostic_fields(m_known), Oceananigans.prognostic_fields(m_stored))
+            @test all(isfinite, Array(interior(a)))
+            @test isequal(Array(interior(a)), Array(interior(b)))
+        end
+
+        known_start(m) = Breeze.CompressibleEquations.known_start(m, nothing, Val(true))
+        @test withenv(() -> known_start(m_known), "AEOLUS_INFRA_DISABLE" => "F29") === nothing
+        forget_perturbations!(m_known)
+        Breeze.CompressibleEquations.initialize_stage_perturbations!(m_known.timestepper.substepper, m_known,
+                                                                     m_known.timestepper.U⁰, forcing_interval;
+                                                                     no_rewind = Val(true), start = known_start(m_known))
+        @test all(ϕ -> all(isnan, Array(interior(ϕ))), perturbations(m_known.timestepper.substepper))
+
         # 3. Fused full-parent tracer conversion preserves density units in periodic halos
         #    (`c[0] == c[Nx]`), stays bounded over many steps, and broadcasts 1D anelastic density.
         Nx, Ny, Nz = size(grid)
@@ -1977,6 +2012,24 @@ end
                  ρ = model.dynamics.reference_state.density)
             assert_fused_implicit_predictor_parity(model, advection, FT(1.5); require_offdiag = (Nz >= 2))
         end
+
+        # Columns that are explicit as a whole, below a level, above one, or nowhere. A solve in all of them has the same bits, also on a GPU
+        cgrid = RectilinearGrid(default_arch, FT; size = (8, 4, 8), halo = (3, 3, 3),
+                                x = (0, 8), y = (0, 4), z = (0, FT(8000)), topology = (Periodic, Periodic, Bounded))
+        cmodels = map(("", "F36")) do disabled
+            cmodel = withenv("AEOLUS_INFRA_DISABLE" => disabled) do
+                AtmosphereModel(cgrid; dynamics = CompressibleDynamics(td; reference_potential_temperature = 300), advection)
+            end
+            set!(cmodel; θ = FT(300), ρ = cmodel.dynamics.reference_state.density,
+                 w = (x, y, z) -> FT(400) * (y > 1) * ((2 < x < 4) * (z > 5500) - (4 < x < 6) * (z < 2500) + (x > 6)) * (0 < z < 8000))
+            assert_fused_implicit_predictor_parity(cmodel, advection, FT(1.5))
+            cmodel
+        end
+        some, all_columns = map(cmodel -> cmodel.timestepper.substepper, cmodels)
+        @test isequal(Array(interior(some.density_potential_temperature_predictor)), Array(interior(all_columns.density_potential_temperature_predictor)))
+        factored(substepper) = .!any(isnan, Array(substepper.implicit_advection_solver.factors.β); dims = 3)[:, :, 1]
+        @test default_arch isa GPU || factored(some) == [x > 2 && y > 1 for x in 1:8, y in 1:4]
+        @test all(factored(all_columns))
 
         # Open lateral boundary conditions (Bounded x/y with NormalFlowBoundaryCondition)
         ogrid = RectilinearGrid(default_arch, FT; size = (6, 6, 4), halo = (3, 3, 3),

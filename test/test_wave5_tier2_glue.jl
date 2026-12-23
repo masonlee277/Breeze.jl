@@ -10,7 +10,7 @@ using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperti
                                                        AerosolActivation, AerosolMode, P3FallSpeedResult
 using Breeze.TimeSteppers: TimeSteppers as TS
 
-function build_compressible_tracer_model(grid; post_loop_scalar_tendencies = false)
+function build_compressible_tracer_model(grid; post_loop_scalar_tendencies = false, advection = Centered(order = 2))
     FT = eltype(grid)
     constants = ThermodynamicConstants(FT)
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps = 2))
@@ -18,8 +18,8 @@ function build_compressible_tracer_model(grid; post_loop_scalar_tendencies = fal
                            dynamics,
                            thermodynamic_constants = constants,
                            tracers = (:c1, :c2),
-                           momentum_advection = Centered(order = 2),
-                           scalar_advection = Centered(order = 2),
+                           momentum_advection = advection,
+                           scalar_advection = advection,
                            timestepper = :AcousticRungeKutta3,
                            timestepper_kwargs = (; post_loop_scalar_tendencies))
 end
@@ -195,6 +195,56 @@ end
 
         @test AM.supports_green_context_microphysics(P3Microphysics(Float32; thermodynamic_constants = ThermodynamicConstants(Float32)))
         @test !AM.supports_green_context_microphysics(nothing)
+    end
+
+    @testset "Vertical velocities share memory with their copies" begin
+        implicit = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(Float32; cfl = 1.0f-4)
+        advection = Oceananigans.UpwindBiased(Float32; order = 1, time_discretization = implicit)
+        function model_after_two_steps(; share, switched_off = nothing)
+            AM.cow_scalar_swap!(share)
+            model = try
+                withenv(() -> build_compressible_tracer_model(grid; advection), "AEOLUS_INFRA_DISABLE" => switched_off)
+            finally
+                AM.cow_scalar_swap!(false)
+            end
+            set_discrete_reference_state!(model)
+            set!(model, θ = 295.0f0, qᵛ = 8.0f-3, u = 2.0f0, w = (x, y, z) -> sin(Float32(π) * z / grid.Lz), c1 = 0.2f0)
+            foreach(_ -> time_step!(model, 1.0f0), 1:2)
+            return model
+        end
+        shares_memory(model) = map(pair -> TS.shares_memory(pair...), TS.velocities_and_copies(model))
+
+        shared, copied = model_after_two_steps(share = true), model_after_two_steps(share = false)
+        @test Breeze.CompressibleEquations.ends_in_one_launch(shared.timestepper.substepper, shared)
+        @test shares_memory(copied) == (false, false)
+        @test shares_memory(model_after_two_steps(share = true, switched_off = "F16w")) == (false, false)
+        if isdefined(Oceananigans.Utils, :cow_pair)
+            # Three stages leave a velocity and its copy in the other memory, in a step and in one that is replayed.
+            # The transport velocity shares its memory with its copy between steps.
+            slots(model) = map(pair -> map(w -> parent(w).active.id, pair), TS.velocities_and_copies(model))
+            @test shares_memory(shared) == (true, true)
+            before, snapshot = slots(shared), TS.snapshot_cow_slots(shared)
+            @test before[1][1] == before[1][2] && before[2][1] != before[2][2]
+            time_step!(shared, 1.0f0)
+            after = slots(shared)
+            @test all(before .!= after)
+            contents = TS.snapshot_cow_slots(shared)
+            TS.restore_cow_slots!(shared, snapshot)
+            @test slots(shared) == before
+            TS.advance_cow_slots!(shared)
+            @test slots(shared) == after
+            TS.restore_cow_slots!(shared, contents)
+        else
+            time_step!(shared, 1.0f0)
+        end
+
+        time_step!(copied, 1.0f0)
+        for (a, b) in zip(prognostic_fields(shared), prognostic_fields(copied))
+            @test all(isfinite, Array(interior(a)))
+            @test isequal(Array(interior(a)), Array(interior(b)))
+        end
+        implicit_fraction = shared.timestepper.substepper.implicit_advection_solver.factors.a
+        @test any(!iszero, Array(implicit_fraction))
     end
 
     @testset "CoW scalar swap 2-step parity, exclusion, and snapshot/restore" begin

@@ -374,6 +374,8 @@ end
 
 function __init__()
     load_kernel_compile_hints_from_env!()
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    !precompiling && Oceananigans.Utils.switched_off("F114") && @eval AtmosphereModels leaves_out_zero_fluxes() = false
     acoustic_enabled = CompressibleEquations.parse_capture_env(
         get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"), "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS")
     CompressibleEquations.capture_acoustic_substeps!(acoustic_enabled)
@@ -392,6 +394,10 @@ function __init__()
     AtmosphereModels.cow_scalar_swap!(parse_toggle_env("BREEZE_COW_SCALAR_SWAP", false))
     AtmosphereModels.colblk_layout_mode!(parse_colblk_layout_env())
     AtmosphereModels.vmm_sel48_enabled!(parse_vmm_sel48_env())
+
+    # Redefining a function recompiles its callers, which packages can't do while they are precompiled
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    !precompiling && Oceananigans.Utils.switched_off("F93b") && @eval AtmosphereModels loads_fall_speeds_together() = false
     return nothing
 end
 

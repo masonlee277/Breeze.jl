@@ -1690,7 +1690,8 @@ function after_horizontal_step(n, substepper, stage)
 end
 
 # The substepper for the end of the stage. The neighbors of a cell read (ρu)′ and (ρv)′ as a part of the sum, so the last damping
-# stores beside them: into the tendencies, which only the horizontal steps have read.
+# stores beside them: into the tendencies, which only the horizontal steps have read. (A callback that is called for the scalar
+# tendencies after the loop finds the damped momentum there, as it finds the rewind of (ρw)′ in `Gⁿ.ρw`.)
 function before_stage_end(substepper, stage, Gⁿ)
     sums_beside(stage) || return substepper
     sums = running_sums(substepper)
@@ -3771,8 +3772,6 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # first), read off the time stepper before the regional view below leaves it out
     Δτᵐ = momentum_substep(horizontal_substep_form(model.timestepper), stage.Δτ, n)
     model = regional_substep_view(model)
-    ρu′ = substepper.momentum_perturbation.u
-    ρv′ = substepper.momentum_perturbation.v
     substepper = after_substeps(n - 1, substepper, stage)
 
     # Step A: explicit horizontal forward of (ρu)′, (ρv)′, after the divergence damping of the
@@ -3786,7 +3785,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
     # read no other halos.
-    fill_substep_halos!((ρu′, ρv′), model)
+    fill_substep_halos!((substepper.momentum_perturbation.u, substepper.momentum_perturbation.v), model)
 
     # Impenetrability on the wall-normal momentum perturbations, before the
     # predictor takes their horizontal divergence (mass conservation).

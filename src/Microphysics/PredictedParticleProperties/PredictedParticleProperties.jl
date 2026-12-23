@@ -125,7 +125,7 @@ using Oceananigans: Oceananigans
 using Oceananigans.Architectures: Architectures, CPU, ReactantState, array_type,
                                   child_architecture, convert_to_device, on_architecture
 using Oceananigans.Utils: Utils, atomic_increment!, count_active_warps, get_active_cells_map, isregional,
-                          list_active_warps!, supports_warp_compaction, switched_off, warp_ballot
+                          list_active_warps!, list_workgroup_size, supports_warp_compaction, switched_off, warp_ballot
 using Breeze.AtmosphereModels: allow_sparse_branches, prognostic_field_names
 using Breeze.Microphysics: thermodynamic_adjustment_factor
 using Breeze.Thermodynamics: MoistureMassFractions,

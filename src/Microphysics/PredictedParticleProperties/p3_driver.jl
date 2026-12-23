@@ -1109,11 +1109,10 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
                                                 model.thermodynamic_constants, warm_only_p3(p3), ρ_field,
                                                 temperature_field, vertical_velocity, condensation_fields))...)
 
-            maximum_warps = length(μ.ice_active_warps)
-            warps_per_block = 4
-            threads_per_block = P3_WARP_SIZE * warps_per_block
-            block_count = cld(maximum_warps, warps_per_block)
             ice_dev = Utils.kernel_backend(arch, grid, _p3_ice_tendencies_compacted_kernel!)
+            maximum_warps = length(μ.ice_active_warps)
+            threads_per_block = list_workgroup_size(ice_dev)
+            block_count = cld(P3_WARP_SIZE * maximum_warps, threads_per_block)
             ice_args = convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
                                                 tendency_fields, stage, microphysical_fields,
                                                 model.formulation, model.dynamics, grid,

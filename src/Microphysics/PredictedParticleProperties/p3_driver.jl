@@ -10,7 +10,7 @@ using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, pa
 
 using Breeze: Microphysics
 
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: @kernel, @index, @localmem, @synchronize
 using KernelAbstractions.NDIteration: StaticSize
 
 const P3 = PredictedParticlePropertiesMicrophysics
@@ -293,11 +293,13 @@ end
     end
 end
 
-@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count,
+# The warps of a workgroup, one for each of its `rows` along y, list themselves `together` (`list_active_warps!`), or each for itself
+@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together},
                                                      G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                                     ρ_field, temperature_field, velocities, condensation_fields)
+                                                     ρ_field, temperature_field, velocities, condensation_fields) where {rows, together}
     i, j, k = @index(Global, NTuple)
-    lane = @index(Local, NTuple)[1]
+    lane, row = @index(Local, NTuple)
+    masks = @localmem UInt32 (rows,)
     in_bounds = i <= grid.Nx
 
     FT = eltype(grid)
@@ -316,15 +318,31 @@ end
 
     # Padded ndrange along x guarantees all 32 lanes reach this ballot uniformly.
     mask = warp_ballot(needs_ice)
-    if lane == 1 && mask != UInt32(0)
-        slot = atomic_increment!(ice_active_count)
-        x_warp = (i - 1) >>> 5
-        @inbounds ice_active_warps[slot] = (pack_warp_coord(x_warp, j, k), mask)
+    lane == 1 && (@inbounds masks[row] = mask)
+    if together
+        @synchronize()
+    end
+
+    # The slots are asked for now, and needed only after the other work
+    lists = lane == 1 && (row == 1 || !together)
+    listed_rows = together ? (1:min(rows, grid.Ny - j + 1)) : (row:row)
+    last_slot = zero(eltype(ice_active_count))
+    if lists
+        active = count_active_warps(masks, listed_rows)
+        active > 0 && (last_slot = atomic_increment!(ice_active_count, active))
     end
 
     if in_bounds && !needs_ice
         add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
                                          ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
+    end
+
+    if lists
+        x_warp = (i - 1) >>> 5
+        first_j = j - row + 1
+        list_active_warps!(ice_active_warps, last_slot, masks, listed_rows) do n, mask_of_row
+            (pack_warp_coord(x_warp, first_j + n - 1, k), mask_of_row)
+        end
     end
 end
 
@@ -1081,9 +1099,11 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             fill!(μ.ice_active_count, Int32(0))
             warm_dev = Utils.kernel_backend(arch, grid, _p3_warm_tendencies_compact_kernel!)
             padded_x_size = P3_WARP_SIZE * cld(grid.Nx, P3_WARP_SIZE)
-            warm_loop! = _p3_warm_tendencies_compact_kernel!(warm_dev, StaticSize((P3_WARP_SIZE, min(4, grid.Ny))),
+            rows = min(4, grid.Ny)
+            warm_loop! = _p3_warm_tendencies_compact_kernel!(warm_dev, StaticSize((P3_WARP_SIZE, rows)),
                                                              StaticSize((padded_x_size, grid.Ny, grid.Nz)))
             warm_loop!(convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
+                                                Val(rows), Val(!switched_off("F77")),
                                                 warm_tendencies, warm_stage, warm_fields,
                                                 model.formulation, model.dynamics, grid,
                                                 model.thermodynamic_constants, warm_only_p3(p3), ρ_field,

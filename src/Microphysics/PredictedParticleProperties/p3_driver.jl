@@ -325,23 +325,14 @@ end
         @synchronize()
     end
 
-    # The slots are asked for now, and needed only after the other work
-    lists = lane == 1 && (row == 1 || !together)
-    listed_rows = together ? (1:min(rows, grid.Ny - j + 1)) : (row:row)
-    last_slot = zero(eltype(ice_active_count))
-    if lists
-        active = count_active_warps(masks, listed_rows)
-        active > 0 && (last_slot = atomic_increment!(ice_active_count, active))
+    if lane == 1 && (row == 1 || !together)
+        rows_to_list = together ? (1:min(rows, grid.Ny - j + 1)) : (row:row)
+        list_active_warps!(coord_and_mask, ice_active_warps, ice_active_count, masks, rows_to_list, (i - 1) >>> 5, j - row + 1, k)
     end
 
     if in_bounds && !needs_ice
         add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
                                          ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
-    end
-
-    if lists
-        x_warp = (i - 1) >>> 5
-        list_active_warps!(coord_and_mask, ice_active_warps, last_slot, masks, listed_rows, x_warp, j - row + 1, k)
     end
 end
 

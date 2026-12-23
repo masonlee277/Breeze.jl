@@ -10,7 +10,7 @@ using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, pa
 
 using Breeze: Microphysics
 
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: @kernel, @index, @localmem, @synchronize
 using KernelAbstractions.NDIteration: StaticSize
 
 const P3 = PredictedParticlePropertiesMicrophysics
@@ -272,6 +272,8 @@ end
 
 @inline pack_warp_coord(x_warp, j, k) = (x_warp % UInt32) | (((j - 1) % UInt32) << 10) | (((k - 1) % UInt32) << 21)
 
+@inline coord_and_mask(row, mask, x_warp, first_j, k) = (pack_warp_coord(x_warp, first_j + row - 1, k), mask)
+
 @inline function unpack_warp_coord(coord::UInt32)
     x_warp = Int(coord & UInt32(0x3ff))
     j = Int((coord >>> 10) & UInt32(0x7ff)) + 1
@@ -293,11 +295,13 @@ end
     end
 end
 
-@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count,
+# The warps of a workgroup, one for each of its `rows` along y, list themselves `together` (`list_active_warps!`), or each for itself
+@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together},
                                                      G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                                     ρ_field, temperature_field, velocities, condensation_fields)
+                                                     ρ_field, temperature_field, velocities, condensation_fields) where {rows, together}
     i, j, k = @index(Global, NTuple)
-    lane = @index(Local, NTuple)[1]
+    lane, row = @index(Local, NTuple)
+    masks = @localmem UInt32 (rows,)
     in_bounds = i <= grid.Nx
 
     FT = eltype(grid)
@@ -316,10 +320,14 @@ end
 
     # Padded ndrange along x guarantees all 32 lanes reach this ballot uniformly.
     mask = warp_ballot(needs_ice)
-    if lane == 1 && mask != UInt32(0)
-        slot = atomic_increment!(ice_active_count)
-        x_warp = (i - 1) >>> 5
-        @inbounds ice_active_warps[slot] = (pack_warp_coord(x_warp, j, k), mask)
+    lane == 1 && (@inbounds masks[row] = mask)
+    if together
+        @synchronize()
+    end
+
+    if lane == 1 && (row == 1 || !together)
+        rows_to_list = together ? (1:min(rows, grid.Ny - j + 1)) : (row:row)
+        list_active_warps!(coord_and_mask, ice_active_warps, ice_active_count, masks, rows_to_list, (i - 1) >>> 5, j - row + 1, k)
     end
 
     if in_bounds && !needs_ice
@@ -1081,19 +1089,20 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             fill!(μ.ice_active_count, Int32(0))
             warm_dev = Utils.kernel_backend(arch, grid, _p3_warm_tendencies_compact_kernel!)
             padded_x_size = P3_WARP_SIZE * cld(grid.Nx, P3_WARP_SIZE)
-            warm_loop! = _p3_warm_tendencies_compact_kernel!(warm_dev, StaticSize((P3_WARP_SIZE, min(4, grid.Ny))),
+            rows = min(4, grid.Ny)
+            warm_loop! = _p3_warm_tendencies_compact_kernel!(warm_dev, StaticSize((P3_WARP_SIZE, rows)),
                                                              StaticSize((padded_x_size, grid.Ny, grid.Nz)))
             warm_loop!(convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
+                                                Val(rows), Val(!switched_off("F77")),
                                                 warm_tendencies, warm_stage, warm_fields,
                                                 model.formulation, model.dynamics, grid,
                                                 model.thermodynamic_constants, warm_only_p3(p3), ρ_field,
                                                 temperature_field, vertical_velocity, condensation_fields))...)
 
-            maximum_warps = length(μ.ice_active_warps)
-            warps_per_block = 4
-            threads_per_block = P3_WARP_SIZE * warps_per_block
-            block_count = cld(maximum_warps, warps_per_block)
             ice_dev = Utils.kernel_backend(arch, grid, _p3_ice_tendencies_compacted_kernel!)
+            maximum_warps = length(μ.ice_active_warps)
+            threads_per_block = list_workgroup_size(ice_dev)
+            block_count = cld(P3_WARP_SIZE * maximum_warps, threads_per_block)
             ice_args = convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
                                                 tendency_fields, stage, microphysical_fields,
                                                 model.formulation, model.dynamics, grid,

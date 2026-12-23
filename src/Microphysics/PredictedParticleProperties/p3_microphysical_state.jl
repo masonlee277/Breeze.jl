@@ -372,6 +372,24 @@ end
 @inline flush_cloud_number!(μ, ::Nothing, i, j, k, zero_density) = nothing
 @inline flush_cloud_number!(μ, ::AerosolActivation, i, j, k, zero_density) = (@inbounds μ.ρnᶜˡ[i, j, k] = zero_density; nothing)
 
+# Water that is too little to matter, left where terms nearly cancel. The fluxes carry it on by a cell per stage, and every kernel
+# that asks for zeros finds it. In units of each field, so for the numbers and the volume of rime, too
+const LARGEST_LEFTOVER = 1.6e-22
+
+@inline clear_leftovers!(::Tuple{}, i, j, k) = nothing
+@inline function clear_leftovers!(fields::Tuple, i, j, k)
+    x = @inbounds first(fields)[i, j, k]
+    leftover = (abs(x) <= convert(typeof(x), LARGEST_LEFTOVER)) & (x !== zero(x))
+    leftover && (@inbounds first(fields)[i, j, k] = zero(x))
+    return clear_leftovers!(Base.tail(fields), i, j, k)
+end
+
+# Changes bits: compare with the reference `b2z`, not with `b2x`. Off unless `F136` is in the environment variable
+# `AEOLUS_INFRA_ENABLE` when Julia starts
+clears_leftovers() = false
+
+@inline water_fields(μ) = (μ.ρqᶜˡ, μ.ρqʳ, μ.ρnʳ, μ.ρqⁱ, μ.ρnⁱ, μ.ρqᶠ, μ.ρbᶠ, μ.ρqʷⁱ)
+
 @inline function AM.flush_p3_subfloor!(i, j, k, p3::P3, μ, ρqᵛ, ρ, ::Val{true})
     zero_density = zero(ρ)
     threshold = ρ * convert(typeof(ρ), p3.minimum_mass_mixing_ratio)
@@ -402,6 +420,7 @@ end
             μ.ρbᶠ[i, j, k]  = zero_density
         end
     end
+    clears_leftovers() && clear_leftovers!(water_fields(μ), i, j, k)      # after the masses, which clear their numbers and the rime with them
     return nothing
 end
 

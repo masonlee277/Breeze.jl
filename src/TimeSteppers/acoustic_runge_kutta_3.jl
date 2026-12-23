@@ -175,6 +175,7 @@ function AcousticRungeKutta3(grid, prognostic_fields;
                              dynamics,
                              implicit_solver::TI = nothing,
                              cache_advecting_state = false,
+                             vertical_velocity_cache = nothing,
                              Gⁿ = nothing,
                              U⁰ = nothing,
                              rounding = RoundToNearest(),
@@ -197,7 +198,7 @@ function AcousticRungeKutta3(grid, prognostic_fields;
     β₂ = FT(β[2])
     β₃ = FT(β[3])
 
-    substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
+    substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state, vertical_velocity_cache)
     graph_cache = time_step_graph_cache(grid)
     green_context = if scalar_tendencies isa PreLoopScalarTendencies &&
                        rounding isa RoundToNearest &&
@@ -214,9 +215,9 @@ end
 @regional AcousticRungeKutta3
 
 # The substepper every `AcousticTimeStepper` drives, built from the model's prognostic fields.
-build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state = false) =
+build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state = false, vertical_velocity_cache = nothing) =
     AcousticSubstepper(grid, dynamics.time_discretization;
-                       cache_advecting_state,
+                       cache_advecting_state, vertical_velocity_cache,
                        prognostic_momentum = (ρu = prognostic_fields.ρu,
                                               ρv = prognostic_fields.ρv,
                                               ρw = prognostic_fields.ρw))
@@ -270,6 +271,8 @@ assemble_post_loop_stage_forcing!(::AcousticRungeKutta3, model, Δt) = nothing
 # Other steppers launch it separately (`refresh_stage_linearization!`).
 folds_stage_linearization(ts) = Val(false)
 folds_stage_linearization(::AcousticRungeKutta3) = Val(true)
+
+CompressibleEquations.spends_tendencies(::AcousticRungeKutta3) = true
 
 # The round-off treatment of the acoustic loop's recovery of the full state, given the stage's.
 acoustic_loop_rounding(timestepper, rounding) = rounding
@@ -636,15 +639,26 @@ function cow_parity(model)
     return cow_parity_bits(names, prognostic_fields(model), one(UInt64))
 end
 
+# Vertical velocities share their memory with a copy until they are computed anew (`field_with_copy`), once in each stage: the one that
+# carries the tracers (`cache_transport_velocity!`) and that of the state (`cache_advecting_state!`)
+function velocities_and_copies(model)
+    substepper = model.timestepper.substepper
+    return ((substepper.time_averaged_velocities.w, substepper.time_averaged_vertical_velocity_cache),
+            (model.velocities.w, substepper.vertical_velocity_cache))
+end
+
+shares_memory(field, copy) = is_cow_parent(parent(field)) && !isnothing(copy) && is_cow_parent(parent(copy))
+
 function snapshot_cow_slots(model)
     names = scalar_prognostic_names(model)
     prognostic = prognostic_fields(model)
-    has_cow_scalar_parents(names, prognostic) || return nothing
+    velocity_parents = map(pair -> shares_memory(pair...) ? map(parent, pair) : (), velocities_and_copies(model))
+    has_cow_scalar_parents(names, prognostic) || any(!isempty, velocity_parents) || return nothing
     isdefined(OceananigansUtils, :snapshot_cow_slots) || return nothing
     U⁰ = model.timestepper.U⁰
     live_parents = map(name -> parent(prognostic[name]), names)
     initial_parents = map(name -> parent(U⁰[name]), names)
-    return getfield(OceananigansUtils, :snapshot_cow_slots)(live_parents, initial_parents)
+    return getfield(OceananigansUtils, :snapshot_cow_slots)(live_parents, initial_parents, velocity_parents)
 end
 
 restore_cow_slots!(model, ::Nothing) = nothing
@@ -655,6 +669,14 @@ function restore_cow_slots!(model, snapshot)
 end
 
 function advance_cow_slots!(model)
+    (w̄, w̄_copy), (w, w_copy) = velocities_and_copies(model)
+    for _ in 1:3      # stages
+        shares_memory(w, w_copy) && copy_parent!(w_copy, w)
+        prepare_cow_write!(w̄)
+        prepare_cow_write!(w)
+        shares_memory(w̄, w̄_copy) && copy_parent!(w̄_copy, w̄)
+    end
+
     names = scalar_prognostic_names(model)
     prognostic = prognostic_fields(model)
     has_cow_scalar_parents(names, prognostic) || return nothing
@@ -735,7 +757,8 @@ function captured_acoustic_time_step!(model, timestep)
         final_stage_timestep = nothing
     end
 
-    parity = cow_parity(model)
+    parity = (cow_parity(model), map(pair -> shares_memory(pair...) && map(AtmosphereModels.cow_parent_parity ∘ parent, pair),
+                                     velocities_and_copies(model)))
     green_split = AtmosphereModels.active_green_context_split(arch, ts.green_context)
     key = (timestep, entry_stage_timestep, final_stage_timestep, parity, green_split, model, ts.Gⁿ)
 

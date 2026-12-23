@@ -47,6 +47,8 @@ using Breeze.AtmosphereModels: tendency_kernel_parameters, extended_tendency_fac
 const TerrainCompressibleDynamics = CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:TerrainMetrics}
 const TerrainCompressibleModel = AtmosphereModel{<:TerrainCompressibleDynamics}
 
+has_fixed_heights(::TerrainCompressibleModel) = false
+
 # Vertical transport on terrain-following grids goes through the tilted coordinate surfaces:
 # momentum advects with the contravariant momentum ρw̃ (see `advecting_momentum` below), so the
 # adaptive-implicit vertical-advection split partitions the contravariant velocity w̃.

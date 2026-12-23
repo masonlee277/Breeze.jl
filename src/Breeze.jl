@@ -390,7 +390,6 @@ function __init__()
     p3_mod.p3_ice_dispatch_mode!(parse_p3_ice_dispatch_env())
     p3_mod.p3_clc_worksteal!(parse_toggle_env("BREEZE_P3_CLC_WORKSTEAL", false))
 
-    AtmosphereModels.green_context_enabled!(parse_toggle_env("BREEZE_GREEN_CTX", false))
     AtmosphereModels.cow_scalar_swap!(parse_toggle_env("BREEZE_COW_SCALAR_SWAP", false))
     AtmosphereModels.colblk_layout_mode!(parse_colblk_layout_env())
     AtmosphereModels.vmm_sel48_enabled!(parse_vmm_sel48_env())

@@ -50,70 +50,8 @@ TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendenc
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, stage_prep! = nothing, left_to_stage=()) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, stage_prep!, left_to_stage)
-
-function use_green_context_update(model, callbacks, compute_tendencies)
-    compute_tendencies || return false
-    green_context_enabled() || return false
-    supports_green_context_microphysics(model.microphysics) || return false
-    scalar_tendencies_in_update_state(model.timestepper) || return false
-    isregional(model.grid) && return false
-    child_architecture(model.grid.architecture) isa ReactantState && return false
-    any(callback -> callback.callsite isa TendencyCallsite, callbacks) && return false
-    if !isempty(model.tracers) &&
-       any(name -> !is_default_atmosphere_model_forcing(model.forcing[name]), keys(model.momentum))
-        return false
-    end
-    return true
-end
-
-function can_defer_closure_fields(model)
-    (model.closure isa AbstractArray && isnothing(model.closure_fields)) && return false
-    isnothing(model.closure) && return false
-    has_zero_explicit_scalar_diffusion(model.closure, model.moisture_density) || return false
-    return all(name -> has_zero_explicit_scalar_diffusion(model.closure, model.microphysical_fields[name]),
-               prognostic_field_names(model.microphysics))
-end
-
-function update_subset_limiters!(advection::NamedTuple{names}, model::AtmosphereModel) where names
-    isempty(names) && return nothing
-    reconstructed = reconstructed_fields(model, advection)
-    return update_grouped_bounds_preserving_limiters!(map(Val, names), values(advection), values(reconstructed), model)
-end
-
-function specific_microphysical_scalar_fields(model)
-    density_names = prognostic_field_names(model.microphysics)
-    specific_names = map(specific_field_name, density_names)
-    specific_fields = map(name -> model.microphysical_fields[name], specific_names)
-    return NamedTuple{density_names}(specific_fields)
-end
-
-function compute_non_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
-    moist_name = moisture_prognostic_name(model.microphysics)
-    micro_scalars = specific_microphysical_scalar_fields(model)
-    all_names = (map(Val, keys(micro_scalars))..., Val(moist_name))
-    all_fields = (values(micro_scalars)..., specific_prognostic_moisture(model))
-    launch_grouped_scalar_tendencies!(all_names, all_fields, compute_scalar_tendency!, Val(false),
-                                      model, model_fields, advecting_velocities)
-    return nothing
-end
-
-@inline launch_each_tracer_tendency!(::Tuple{}, ::Tuple{}, ::Val, model, model_fields, advecting_velocities) = nothing
-
-@inline function launch_each_tracer_tendency!(names::Tuple, fields::Tuple, ::Val{id}, model, model_fields, advecting_velocities) where id
-    launch_single_scalar_tendency!(first(names), Val(id), first(fields), compute_scalar_tendency!, Val(false),
-                                   model, model_fields, advecting_velocities)
-    return launch_each_tracer_tendency!(Base.tail(names), Base.tail(fields), Val(id + 1), model, model_fields, advecting_velocities)
-end
-
-function compute_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
-    isempty(model.tracers) && return nothing
-    start_id = Val(3 + length(prognostic_field_names(model.microphysics)))
-    launch_each_tracer_tendency!(map(Val, keys(model.tracers)), values(model.tracers), start_id,
-                                 model, model_fields, advecting_velocities)
-    return nothing
-end
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=()) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage)
 
 function compute_closure_fields_and_halos!(model)
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
@@ -123,74 +61,10 @@ function compute_closure_fields_and_halos!(model)
     return nothing
 end
 
-function run_green_context_hbm_branch!(model, model_fields, advecting_velocities, thermodynamic_args,
-                                       tracer_vertical_velocity, defer_closure, stage_prep!, left_to_stage)
-    defer_closure && compute_closure_fields_and_halos!(model)
-    if !isempty(model.tracers)
-        tracer_advection = NamedTuple{keys(model.tracers)}(model.advection)
-        update_subset_limiters!(tracer_advection, model)
-        compute_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
-    end
-    compute_thermodynamic_tendency!(model, thermodynamic_args, tracer_vertical_velocity)
-    compute_dynamics_tendency!(model)
-    :tracer_density in left_to_stage || tracer_specific_to_density!(model)
-    isnothing(stage_prep!) || stage_prep!(model)
-    return nothing
-end
-
-function update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!, left_to_stage)
-    fix_negative_moisture!(model)
-    Oceananigans.Models.update_model_field_time_series!(model, model.clock)
-
-    compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true)
-    tracer_density_to_specific!(model)
-
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    fill_density = !continuity_density_is_prognostic(model.dynamics)
-    defer_closure = can_defer_closure_fields(model)
-    compute_auxiliary_variables!(model; fill_momentum = false, fill_density,
-                                 compute_thermodynamics = false, compute_closure = !defer_closure, left_to_stage)
-    update_boundary_conditions!(prognostic_fields(model), model)
-    update_radiation_fluxes!(model.radiation, model)
-    compute_forcings!(model)
-
-    for callback in callbacks
-        callback.callsite isa UpdateStateCallsite && callback(model)
-    end
-
-    # Pre-fork: adaptive timesteps, non-tracer limiters, and P3 scalar advection
-    update_each_adaptive_timestep!(values(model.advection), model)
-    non_tracer_advection = Base.structdiff(model.advection, typeof(model.tracers))
-    update_subset_limiters!(non_tracer_advection, model)
-
-    model_fields = fields(model)
-    advecting_velocities = transport_velocities(model)
-    compute_non_tracer_scalar_tendencies!(model, model_fields, advecting_velocities)
-
-    arch = model.grid.architecture
-    green_context = green_context_handle(model.timestepper)
-    thermodynamic_args = thermodynamic_tendency_arguments(model, model_fields)
-    tracer_vertical_velocity = advecting_velocities.w
-
-    compute_branch = () -> compute_microphysical_tendencies!(model)
-    hbm_branch = () -> run_green_context_hbm_branch!(model, model_fields, advecting_velocities,
-                                                     thermodynamic_args, tracer_vertical_velocity,
-                                                     defer_closure, stage_prep!, left_to_stage)
-    fork_join_green_context!(compute_branch, hbm_branch, arch, green_context)
-
-    # Post-join: tail-release momentum tendencies on all SMs
-    compute_momentum_tendencies!(model, model_fields)
-    return nothing
-end
-
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
 # tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                  compute_tendencies, stage_prep! = nothing, left_to_stage = ())
-    if use_green_context_update(model, callbacks, compute_tendencies)
-        return update_atmosphere_state_green_context!(update_radiation_fluxes!, model, callbacks, stage_prep!, left_to_stage)
-    end
-
+                                  compute_tendencies, left_to_stage = ())
     fix_negative_moisture!(model)  # fix negative moisture from advection
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -220,7 +94,6 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     compute_tendencies && compute_tendencies!(model, callbacks)
 
     :tracer_density in left_to_stage || tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
-    isnothing(stage_prep!) || stage_prep!(model)
 
     return nothing
 end
@@ -600,7 +473,7 @@ Compute auxiliary model variables:
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
 function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true,
-                                      compute_thermodynamics = true, compute_closure = true, left_to_stage = ())
+                                      compute_thermodynamics = true, left_to_stage = ())
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
     compute_velocities!(model; fill_momentum, fill_density)
 
@@ -614,7 +487,7 @@ function compute_auxiliary_variables!(model; fill_momentum = true, fill_density 
     # field-less closures (a per-column ensemble of e.g. `VerticalScalarDiffusivity`, for which
     # `closure_fields === nothing`); there is nothing to compute or fill, so skip it. Field-carrying
     # closure arrays (e.g. CATKE) have non-`nothing` closure fields and are handled as usual.
-    compute_closure && compute_closure_fields_and_halos!(model)
+    compute_closure_fields_and_halos!(model)
 
     # TODO: should we mask the auxiliary variables? They can also be masked in the kernel
 

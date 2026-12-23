@@ -3,7 +3,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze, Oceananigans, Test
 using KernelAbstractions: @kernel, @index
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, BoundsPreservingWENO
-using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, ℑzᵃᵃᶠ
+using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.Utils: SumOfArrays, launch!
 
@@ -330,4 +330,68 @@ end
             @test isapprox(Δφ_sparse, Δφ_ref; atol=100eps(FT) * imp_scale, rtol=100eps(FT))
         end
     end
+end
+
+#####
+##### Which lines of 32 cells can fall implicitly? (`FastestFalls`)
+#####
+
+# The numbers that the kernel of the fall speeds leaves on a GPU, from the finished fields
+function fastest_falls(grid, speeds)
+    falls = AM.FastestFalls{3}(CPU(), grid, length(speeds))
+    for (n, w) in enumerate(speeds), k in 1:(grid.Nz + 1), j in 1:grid.Ny, i in 1:grid.Nx
+        line = AM.line_of_cell(i)
+        falls.array[line, n, j, k] = max(falls.array[line, n, j, k], abs(w[i, j, k]))
+    end
+    return falls
+end
+
+@testset "The fastest fall of a line never hides an implicit fall [$FT]" for FT in all_float_types() # a sum rounded up in one precision only
+    grid = RectilinearGrid(CPU(), FT; size = (64, 8, 12), x = (0, 64e3), y = (0, 8e3), z = [100 * k * (1 + FT(0.1) * k) for k in 0:12],
+                           topology = (Periodic, Periodic, Bounded))
+    td = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
+    td.Δt[] = 8
+    advection = WENO(FT; order = 5, time_discretization = td)
+    w, cloud, rain, ice = (Field{Center, Center, Face}(grid) for _ in 1:4)
+    seed = UInt64(141)
+    random() = (seed = seed * 6364136223846793005 + 1442695040888963407; FT((seed >> 11) / 2^53))
+
+    for k in 1:13, j in 1:8, i in 1:64
+        w[i, j, k] = k == 1 ? 0 : FT(3) * (2random() - 1)
+        limit = td.cfl / td.Δt[] / Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+        # Nothing, a slow fall, a fast one, and with the wind a few roundings beside the limit
+        fall() = (r = random(); r < 0.5 ? zero(FT) : r < 0.98 ? -random() : r < 0.99 ? -40random() :
+                                -limit * (1 + 4eps(FT) * (2random() - 1)) - w[i, j, k])
+        line_falls = isodd((i - 1) ÷ 32 + j + k)
+        quiet = i > 32 && j == 2 && k < 3
+        cloud[i, j, k], rain[i, j, k], ice[i, j, k] = 0, line_falls && !quiet ? fall() : 0, j > 4 ? fall() : 0
+    end
+
+    condensate(velocity) = AM.SedimentingCondensate(velocity, nothing, nothing, nothing, advection)
+    condensates = map(condensate, (cloud, rain, ice, ice))      # ice and the water on it fall together
+    speeds = (cloud, rain, ice)
+    question(falls) = (i, j, k) -> AM.may_fall_implicitly(falls, i, j, k, grid, condensates, numbers, w)
+    implicit(i, j, k) = AM.has_implicit_sedimentation(i, j, k, grid, condensates, w)
+    cells = [(i, j, k) for k in 1:12 for j in 1:8 for i in 1:64]
+    hidden(falls) = count(c -> implicit(c...) && !question(falls)(c...), cells)
+
+    falls = fastest_falls(grid, speeds)
+    numbers = AM.condensate_speed_numbers(falls, condensates, speeds)
+    @test numbers == (Val(1), Val(2), Val(3), Val(3))
+    @test hidden(falls) == 0
+    @test count(c -> implicit(c...), cells) > 100
+    @test count(c -> !question(falls)(c...), cells) > 1000
+
+    # Numbers that are too small are noticed, and those of the fields before a change, too
+    @test hidden(AM.FastestFalls{3}(falls.array ./ 2)) > 0
+    rain[64, 2, 1] = -50      # at the ground, where there is no wind, in the last cell of its line
+    @test implicit(64, 2, 1)
+    @test hidden(falls) > 0
+    @test hidden(fastest_falls(grid, speeds)) == 0
+
+    # NaN says "yes" for all of its line
+    ice[33, 1, 5] = FT(NaN)
+    falls = fastest_falls(grid, speeds)
+    @test all(question(falls)(i, 1, k) for i in 33:64, k in 4:5)
+    @test hidden(falls) == 0
 end

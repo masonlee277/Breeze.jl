@@ -97,6 +97,50 @@ end
 end
 
 #####
+##### The fastest fall in each line of 32 cells
+#####
+##### In half of the lines nothing falls, and in few of the others it falls so fast that the vertical solve takes a part of it
+##### implicitly. The kernel that computes the fall speeds leaves the largest of each line here, so that another one can tell
+##### from one number for 32 cells whether it has to load the speeds. They can't be out of date: whoever writes new speeds
+##### writes these with them. (`FastestFalls` stands where a mask of active warps does, and says more.)
+#####
+
+"""
+$(TYPEDEF)
+
+The largest fall speed of each line of 32 cells along x, for each fall speed of the microphysics. The first `M` speeds are those
+of the masses in `model.sedimentation`.
+"""
+struct FastestFalls{M, A}
+    "Speeds at the faces: line, number of the speed, j, k, with the face above the highest cell"
+    array :: A
+end
+
+FastestFalls{M}(array::A) where {M, A} = FastestFalls{M, A}(array)
+Adapt.adapt_structure(to, falls::FastestFalls{M}) where M = FastestFalls{M}(Adapt.adapt(to, falls.array))
+
+function FastestFalls{M}(arch, grid, speeds) where M
+    Nx, Ny, Nz = size(grid)
+    array = array_type(child_architecture(arch)){eltype(grid)}(undef, cld(Nx, 32), speeds, Ny, Nz + 1)
+    return FastestFalls{M}(fill!(array, 0))
+end
+
+reset_warp_mask!(::FastestFalls) = nothing      # every line is written anew
+
+@inline line_of_cell(i) = (i - 1) >> 5 + 1
+
+# All cells of a line reach this together (see `Utils.warp_maximum`), and the first one writes
+@inline function store_fastest_fall!(falls::FastestFalls, i, j, k, speed, n)
+    fastest = Utils.warp_maximum(abs(speed))
+    (i - 1) & 31 == 0 && (@inbounds falls.array[line_of_cell(i), n, j, k] = fastest)
+    return nothing
+end
+
+# Does anything fall through the bottom or the top of a cell of this line? (`!=`, so that NaN says "yes")
+@inline warp_active(falls::FastestFalls{M}, i, j, k, Nx, Ny) where M =
+    reduce(|, ntuple(n -> (@inbounds (falls.array[line_of_cell(i), n, j, k] != 0) | (falls.array[line_of_cell(i), n, j, k + 1] != 0)), Val(M)))
+
+#####
 ##### Copy-on-Write scalar prognostic swap hooks
 #####
 
@@ -210,5 +254,8 @@ end
 @inline should_flush_p3_subfloor(microphysics) = false
 @inline flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush) = nothing
 @inline sedimentation_active_warps(microphysics, microphysical_fields) = nothing
+
+# The fields of the fall speeds, in the order of the numbers in `FastestFalls`
+fall_speeds(microphysics, microphysical_fields) = ()
 @inline supports_green_context_microphysics(microphysics) = false
 @inline green_context_handle(timestepper) = nothing

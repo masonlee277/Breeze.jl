@@ -50,7 +50,7 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
-using Oceananigans.Utils: launch!, GraphCache, execute_captured!, supports_graphs
+using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
@@ -996,12 +996,15 @@ end
 function remove_moisture_content!(substepper::AcousticSubstepper, model, U⁰, Δτ)
     grid = model.grid
     fill_integrated_momentum_halos!(substepper, model)
-    @apply_regionally launch!(architecture(grid), grid, :xyz, _remove_moisture_content!,
-                              substepper.density_potential_temperature_perturbation,
-                              substepper.stage_end_moisture_content,
-                              fast_content_arguments(substepper, model, U⁰)..., Δτ, 1 - substepper.forward_weight)
+    @apply_regionally launch!(architecture(grid), grid, moisture_content_removal(substepper, model, U⁰, Δτ)...)
     return nothing
 end
+
+moisture_content_removal(substepper, model, U⁰, Δτ) =
+    (:xyz, _remove_moisture_content!,
+     substepper.density_potential_temperature_perturbation,
+     substepper.stage_end_moisture_content,
+     fast_content_arguments(substepper, model, U⁰)..., Δτ, 1 - substepper.forward_weight)
 
 # `fast_content_divergence` reads the horizontal sums `M` across the east and north faces of a cell,
 # and the substeps accumulate them in the interior only: on distributed grids, exchange them first.
@@ -1039,8 +1042,7 @@ end
 # difference of `transport_ρw`, as in `_finalize_time_averaged_velocity!`. The top face, which
 # `initialize_vertical_momentum_perturbation!` does not reach, starts from zero.
 @inline function fast_content_flux_z(i, j, k, grid, Λᴴ, dynamics, Σρw′, ρw′, ρu⁰, ρv⁰, ρw⁰, ρ𝐮ᴸ, ωˢ⁻)
-    rewind = transport_ρw(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰) -
-             transport_ρw(i, j, k, grid, dynamics, ρ𝐮ᴸ.ρu, ρ𝐮ᴸ.ρv, ρ𝐮ᴸ.ρw)
+    rewind = transport_ρw_rewind(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰, ρ𝐮ᴸ.ρu, ρ𝐮ᴸ.ρv, ρ𝐮ᴸ.ρw)
     ρw′⁰ = ifelse(k > size(grid, 3), zero(rewind), rewind)
     return @inbounds ℑbzᵃᵃᶠ(i, j, k, grid, Λᴴ) * (Σρw′[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰))
 end
@@ -1751,11 +1753,13 @@ end
     end
 end
 
-@kernel function _initialize_perturbation_with_rewind!(perturbation, w̄, Uᴸ_outer, Uᴸ_stage,
+@kernel function _initialize_perturbation_with_rewind!(perturbation, w̄, rewind, Uᴸ_outer, Uᴸ_stage,
                                                      residual, Nz, zero_top)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        perturbation[i, j, k] = with_residual(Uᴸ_outer[i, j, k] - Uᴸ_stage[i, j, k], residual, i, j, k)
+        δ = Uᴸ_outer[i, j, k] - Uᴸ_stage[i, j, k]
+        isnothing(rewind) || (rewind[i, j, k] = δ)
+        perturbation[i, j, k] = with_residual(δ, residual, i, j, k)
         zero_top && k == Nz && (w̄[i, j, Nz + 1] = 0)
     end
 end
@@ -1766,7 +1770,7 @@ function initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_oute
     _, _, TZ = topology(grid)
     _, top = closed_sides(TZ)
     launch!(arch, grid, :xyz, _initialize_perturbation_with_rewind!,
-            substepper.momentum_perturbation.w, substepper.time_averaged_velocities.w,
+            substepper.momentum_perturbation.w, substepper.time_averaged_velocities.w, stored_rewind(substepper, model),
             Uᴸ_outer.ρw, model.momentum.ρw, vertical_residual(residual), size(grid, 3), top)
     return nothing
 end
@@ -2217,7 +2221,7 @@ function run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
     @trace mincut=true track_numbers=false for n in 1:Nτ
         acoustic_substep!(model, substepper, stage, advection, n)
     end
-    finish_horizontal_momentum_perturbations!(model, substepper, stage)
+    get(stage, :at_once, false) || finish_horizontal_momentum_perturbations!(model, substepper, stage)
     return nothing
 end
 
@@ -2645,20 +2649,18 @@ static_minimum_zspacing(grid::MultiRegionGrids) =
 # damping comes from off-centering (`forward_weight > 0.5`) in the implicit
 # column solve.
 function apply_divergence_damping!(damping::ThermalDivergenceDamping, substepper, grid, Δτ, thermodynamic_constants)
-    FT   = eltype(grid)
-    arch = architecture(grid)
-    x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid)
-
-    @apply_regionally launch!(arch, grid, :xyz, _thermal_divergence_damping!,
-                              substepper.momentum_perturbation.u,
-                              substepper.momentum_perturbation.v,
-                              substepper.density_potential_temperature_perturbation,
-                              substepper.previous_density_potential_temperature_perturbation,
-                              substepper.linearization_potential_temperature,
-                              grid, kernel_time_step(arch, grid, Δτ), x_damping_scale, y_damping_scale)
-
+    @apply_regionally launch!(architecture(grid), grid, thermal_divergence_damping(damping, substepper, grid, Δτ)...)
     return nothing
 end
+
+thermal_divergence_damping(damping, substepper, grid, Δτ) =
+    (:xyz, _thermal_divergence_damping!,
+     substepper.momentum_perturbation.u,
+     substepper.momentum_perturbation.v,
+     substepper.density_potential_temperature_perturbation,
+     substepper.previous_density_potential_temperature_perturbation,
+     substepper.linearization_potential_temperature,
+     grid, kernel_time_step(architecture(grid), grid, Δτ), horizontal_damping_scales(damping, grid)...)
 
 function horizontal_damping_scales(damping::ThermalDivergenceDamping, grid)
     α = damping.coefficient
@@ -2919,13 +2921,17 @@ end
 # face, the impermeable lid, keeps the zero the start of the stage gave it.
 function launch_finalize_time_averaged_velocity!(averages, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
                                                  grid, dynamics, inv_Nτ, ωˢ⁻)
-    launch!(architecture(grid), grid, face_extent(grid), _finalize_time_averaged_velocity!,
-            averages.u, averages.v, averages.w, momentum.ρu, momentum.ρv, momentum.ρw,
-            ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)
+    launch!(architecture(grid), grid,
+            velocity_averaging(face_extent(grid), averages, averages, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)...)
     return nothing
 end
 
-@kernel function _finalize_time_averaged_velocity!(u_avg, v_avg, w_avg,
+velocity_averaging(extent, averages, sums, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻) =
+    (extent, _finalize_time_averaged_velocity!,
+     averages.u, averages.v, averages.w, sums.u, sums.v, sums.w, momentum.ρu, momentum.ρv, momentum.ρw,
+     ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)
+
+@kernel function _finalize_time_averaged_velocity!(u_avg, v_avg, w_avg, u_sum, v_sum, w_sum,
                                                    ρu_stage, ρv_stage, ρw_stage,
                                                    ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
                                                    grid, dynamics, inv_Nτ, ωˢ⁻)
@@ -2935,7 +2941,7 @@ end
 
     @inbounds begin
         if x_face
-            Σρu′ = ifelse(i <= Nx, u_avg[i, j, k], zero(eltype(u_avg)))
+            Σρu′ = ifelse(i <= Nx, u_sum[i, j, k], zero(eltype(u_sum)))
             ρu_total = ρu_stage[i, j, k] + Σρu′ * inv_Nτ
             ρᶠᶜᶜ = ℑxᶠᵃᵃ(i, j, k, grid, ρᴸ)
             ρ̂ᶠᶜᶜ = ifelse(ρᶠᶜᶜ == 0, one(ρᶠᶜᶜ), ρᶠᶜᶜ)
@@ -2943,7 +2949,7 @@ end
         end
 
         if y_face
-            Σρv′ = ifelse(j <= Ny, v_avg[i, j, k], zero(eltype(v_avg)))
+            Σρv′ = ifelse(j <= Ny, v_sum[i, j, k], zero(eltype(v_sum)))
             ρv_total = ρv_stage[i, j, k] + Σρv′ * inv_Nτ
             ρᶜᶠᶜ = ℑyᵃᶠᵃ(i, j, k, grid, ρᴸ)
             ρ̂ᶜᶠᶜ = ifelse(ρᶜᶠᶜ == 0, one(ρᶜᶠᶜ), ρᶜᶠᶜ)
@@ -2953,8 +2959,8 @@ end
         if z_face
             if k <= Nz
                 ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
-                ρw′⁰ = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer) - ρwᴸ
-                ρw_total = ρwᴸ + (w_avg[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
+                ρw′⁰ = transport_ρw_rewind(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer, ρu_stage, ρv_stage, ρw_stage)
+                ρw_total = ρwᴸ + (w_sum[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
                 ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
                 ρ̂ᶜᶜᶠ = ifelse(ρᶜᶜᶠ == 0, one(ρᶜᶜᶠ), ρᶜᶜᶠ)
                 w_avg[i, j, k] = ρw_total / ρ̂ᶜᶜᶠ * (k > 1)
@@ -2967,6 +2973,12 @@ end
 
 @inline transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage) =
     @inbounds ρw_stage[i, j, k]
+
+# The vertical momentum of the start state less that of the stage entry: computed, or as the start of the stage stored it
+@inline transport_ρw_rewind(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰, ρuᴸ, ρvᴸ, ρwᴸ) =
+    transport_ρw(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰) - transport_ρw(i, j, k, grid, dynamics, ρuᴸ, ρvᴸ, ρwᴸ)
+
+@inline transport_ρw_rewind(i, j, k, grid, dynamics, ::Nothing, ::Nothing, rewind, ρuᴸ, ρvᴸ, ρwᴸ) = @inbounds rewind[i, j, k]
 
 #####
 ##### Section 11 — Full-state recovery at stage end
@@ -3775,6 +3787,10 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     δτᵐ⁺ = ω * Δτ
     δτˢ⁻ = (1 - ω) * Δτ
 
+    at_once = ends_in_one_launch(substepper, model)
+    averages = substepper.time_averaged_velocities
+    substepper = at_once ? accumulating_in(substepper, model.velocities) : substepper
+
     # Build the slow vertical-momentum tendency Gˢρw at z-faces:
     #   Gˢρw = Gⁿρw − ∂z(pᴸ − pᵣ) − g (ρᴸ − ρᵣ)        (with reference state)
     #   Gˢρw = Gⁿρw − ∂z pᴸ − g ρᴸ                     (no reference state)
@@ -3790,7 +3806,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                                     no_rewind, implicit_advection_base, linearize)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
-    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval)
+    stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once)
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
@@ -3802,8 +3818,10 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # Done BEFORE `_recover_full_state!` so we read the stage-entry
     # `model.momentum.*` (substep loop hasn't touched it) and stage-entry
     # `model.dynamics.dry_density` as the Uᴸ_stage reference.
-    remove_moisture_content!(substepper, model, Uᴸ, Δτ)
-    finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ)
+    if !at_once
+        remove_moisture_content!(substepper, model, Uᴸ, Δτ)
+        finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ)
+    end
 
     # Stage-end: recover the full prognostic state in-place. `model.dynamics.dry_density`,
     # `ρᵡ`, and `model.momentum.*` are still the stage-entry Uᴸ values here
@@ -3815,18 +3833,21 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     ρᵡ = thermodynamic_density(model.formulation)
     key = rounding_key(rounding, model.clock.iteration, model.clock.stage, 0x8000)
     residual = recovered_state_residual(model.timestepper)
-    @apply_regionally launch!(arch, grid, :xyz, _recover_full_state!,
-                              model.dynamics.dry_density, ρᵡ,
-                              model.momentum,
-                              substepper.density_perturbation,
-                              substepper.density_potential_temperature_perturbation,
-                              substepper.momentum_perturbation.u,
-                              substepper.momentum_perturbation.v,
-                              substepper.momentum_perturbation.w,
-                              model.dynamics.dry_density,
-                              model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
-                              ρᵡ,
-                              grid, model.dynamics, rounding, key, residual_fields(residual))
+    ρᴸ = at_once ? substepper.density_cache : model.dynamics.dry_density
+    recovery = (:xyz, _recover_full_state!,
+                model.dynamics.dry_density, ρᵡ,
+                model.momentum,
+                substepper.density_perturbation,
+                substepper.density_potential_temperature_perturbation,
+                substepper.momentum_perturbation.u,
+                substepper.momentum_perturbation.v,
+                substepper.momentum_perturbation.w,
+                ρᴸ,
+                model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
+                ρᵡ,
+                grid, model.dynamics, rounding, key, residual_fields(residual))
+    at_once ? finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_rewind, recovery) :
+              @apply_regionally launch!(arch, grid, recovery...)
     fill_residual_halos!(residual, model)
 
     if refresh_velocities_and_halos
@@ -3839,6 +3860,68 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
         fill_vertical_halos!(model.dynamics.dry_density, boundary_condition_args(model)...)
     end
 
+    return nothing
+end
+
+#####
+##### The end of a stage in one launch
+#####
+##### The last divergence damping, the removal of the moisture content, the average of the velocities and the recovery of
+##### the state follow each other over the same cells, and read most arrays twice or more. As one launch they read each
+##### once (`launch_together!`), if no cell reads what its neighbors overwrite. So the kernels find three things elsewhere,
+##### in memory that nobody needs until the end of the stage:
+#####
+##### - the sums of the momentum perturbations are in `model.velocities`, which are diagnosed again after the stage, so
+#####   that the averages can be stored while a neighbor reads the sums;
+##### - the stage-entry density is read from `density_cache`, and `dry_density` is only stored;
+##### - the rewind of (ρw)′ is kept in `Gⁿ.ρw`, which the stage has read, so that nobody reads a neighbor's ρw.
+#####
+
+# Not between regions or ranks, whose halos are exchanged in between, nor with walls at the sides or over terrain
+function ends_in_one_launch(substepper, model)
+    TX, TY, _ = topology(model.grid)
+    return architecture(model.grid) isa Union{CPU, GPU} && !(model.grid isa MultiRegionGrids) &&
+           TX <: Union{Periodic, Flat} && TY <: Union{Periodic, Flat} && has_fixed_heights(model) &&
+           spends_tendencies(model.timestepper) && !isnothing(substepper.density_cache)
+end
+
+has_fixed_heights(model) = true
+
+# Whether nothing reads the tendencies of a stage once its acoustic loop has begun
+spends_tendencies(timestepper) = false
+
+# The same substepper, which adds up the momentum perturbations in other fields
+accumulating_in(substepper::AcousticSubstepper, fields) =
+    AcousticSubstepper(map(name -> name === :time_averaged_velocities ? NamedTuple(fields) : getfield(substepper, name),
+                           fieldnames(AcousticSubstepper))...)
+
+stored_rewind(substepper, model) = ends_in_one_launch(substepper, model) ? model.timestepper.Gⁿ.ρw : nothing
+
+function finish_stage_in_one_launch!(substepper, model, averages, Nτ, Δτ, no_rewind, recovery)
+    grid = model.grid
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    ωˢ⁻ = 1 - substepper.forward_weight
+    inv_Nτ = one(eltype(grid)) / Nτ
+    rewind = no_rewind isa Val{true} ? ZeroField(eltype(grid)) : stored_rewind(substepper, model)
+    (; momentum_perturbation, density_potential_temperature_perturbation) = substepper
+
+    averaging(extent) = velocity_averaging(extent, averages, substepper.time_averaged_velocities, model.momentum, substepper.density_cache,
+                                           momentum_perturbation.w, nothing, nothing, rewind, grid, model.dynamics, inv_Nτ, ωˢ⁻)
+
+    launches = (moisture_content_removal(substepper, model, (ρu = nothing, ρv = nothing, ρw = rewind), Δτ), averaging(:xyz), recovery)
+
+    damping = fused_divergence_damping(substepper.damping)
+    damping isa ThermalDivergenceDamping && (launches = (thermal_divergence_damping(damping, substepper, grid, Δτ), launches...))
+
+    # The next stage starts the perturbations anew, and the borrowed fields are computed again before anybody reads them
+    unread = (momentum_perturbation.u, momentum_perturbation.v, density_potential_temperature_perturbation,
+              substepper.time_averaged_velocities..., stored_rewind(substepper, model))
+    launch_together!(arch, grid, launches...; unread)
+
+    # Without walls at the sides, only w has faces beyond the cells
+    launch!(arch, grid, averaging(KernelParameters(1:Nx, 1:Ny, Nz+1:Nz+1))...)
+    fill_horizontal_velocity_halos!(averages)
     return nothing
 end
 

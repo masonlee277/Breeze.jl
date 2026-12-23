@@ -271,6 +271,8 @@ assemble_post_loop_stage_forcing!(::AcousticRungeKutta3, model, Δt) = nothing
 folds_stage_linearization(ts) = Val(false)
 folds_stage_linearization(::AcousticRungeKutta3) = Val(true)
 
+CompressibleEquations.spends_tendencies(::AcousticRungeKutta3) = true
+
 # The round-off treatment of the acoustic loop's recovery of the full state, given the stage's.
 acoustic_loop_rounding(timestepper, rounding) = rounding
 

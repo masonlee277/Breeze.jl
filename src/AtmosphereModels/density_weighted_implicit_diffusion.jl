@@ -351,12 +351,18 @@ end
 # Whether the implicit solve advances any condensate's mass at all.
 implicit_sedimentation(condensates) = any(c -> c.advection isa AIVA, condensates)
 
+# Does a kernel begin to load the fall speeds of all condensates before it looks at the first one? Then it waits for memory once,
+# and not once for each condensate that doesn't fall. Listing `F93b` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia
+# starts turns it off.
+loads_fall_speeds_together() = true
+
 @inline has_sedimentation_velocity(i, j, k, ::Tuple{}) = false
 
 @inline function has_sedimentation_velocity(i, j, k, condensates::Tuple)
     w = first(condensates).velocity
     @inbounds active = (w[i, j, k] != 0) | (w[i, j, k + 1] != 0)
-    return active || has_sedimentation_velocity(i, j, k, Base.tail(condensates))
+    active && !loads_fall_speeds_together() && return true
+    return active | has_sedimentation_velocity(i, j, k, Base.tail(condensates))
 end
 
 @inline has_implicit_sedimentation(i, j, k, grid, ::Tuple{}, wᵗ) = false
@@ -473,7 +479,8 @@ content_temperature(formulation, temperature_field) = temperature_field
 @kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
                                                microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
     i, j, k = @index(Global, NTuple)
-    if !allow_sparse_branches(eltype(φ)) || has_implicit_sedimentation(i, j, k, grid, condensates, wᵗ)
+    may_fall = !loads_fall_speeds_together() || has_sedimentation_velocity(i, j, k, condensates)
+    if !allow_sparse_branches(eltype(φ)) || (may_fall && has_implicit_sedimentation(i, j, k, grid, condensates, wᵗ))
         tendency = sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, implicit_condensate_mass_fluxes,
                                                   ρ, formulation, dynamics, constants, microphysics, microphysical_fields,
                                                   specific_prognostic_moisture, temperature)

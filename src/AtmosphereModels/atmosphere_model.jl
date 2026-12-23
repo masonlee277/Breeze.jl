@@ -3,7 +3,7 @@ using ..Thermodynamics: Thermodynamics, ThermodynamicConstants
 
 using Oceananigans: Oceananigans, AbstractModel, Center, CenterField, Clock, Field,
                     Centered, fields, prognostic_fields
-using Oceananigans.Advection: Advection, adapt_advection_order, cell_advection_timescale, materialize_advection
+using Oceananigans.Advection: Advection, adapt_advection_order, cell_advection_timescale, materialize_advection, with_tracer_lines
 using Oceananigans.AbstractOperations: @at
 using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.BoundaryConditions: FieldBoundaryConditions, regularize_field_boundary_conditions, needs_implicit_solver
@@ -26,7 +26,7 @@ atmosphere_time_stepper(name, args...; kwargs...) = TimeStepper(name, args...; k
 using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, build_closure_fields,
                                        closure_required_tracers, VerticallyImplicitTimeDiscretization
 using Oceananigans.TimeSteppers: time_discretization
-using Oceananigans.Utils: launch!, prettytime, prettykeys, with_tracers
+using Oceananigans.Utils: compress_memory!, launch!, prettytime, prettykeys, with_tracers
 
 # AtmosphereModel-specific momentum-advection validation. The compressible core advects momentum in
 # flux form (`div_𝐯u`) plus the curvilinear curvature term `U_dot_∇u_metric`, so any flux-form scheme
@@ -310,6 +310,10 @@ function AtmosphereModel(grid;
     advection = merge(momentum_advection_tuple, scalar_advection_tuple)
     thermodynamic_name = thermodynamic_density_name(formulation)
     materialized_advection = NamedTuple(name => materialize_advection_scheme(name, scheme, grid, thermodynamic_name) for (name, scheme) in pairs(advection))
+    # Cloud, rain and ice are zero in most of the air, and their limiters and fluxes leave those cells out
+    condensate_names = filter(in(prognostic_field_names(microphysics)), keys(materialized_advection))
+    condensate_advection = map(scheme -> with_tracer_lines(scheme, grid), materialized_advection[condensate_names])
+    materialized_advection = merge(materialized_advection, condensate_advection)
 
     # Microphysical fields, including a prognostic aerosol reservoir `ρnᵃ`, start at zero. `ρnᵃ`
     # holds a ρ-weighted count, so it is filled in by `set_default_aerosol_number!` at the end of
@@ -434,8 +438,22 @@ function AtmosphereModel(grid;
     # so re-seeding there would overwrite a user-supplied aerosol reservoir.
     set_default_aerosol_number!(model)
 
+    compress_memory!(arch, smooth_storage(model))
+
     return model
 end
+
+# The storage whose neighbors in x have nearly the same value or are zero, and which few kernels need at the same time. A GPU can move it
+# in fewer bytes. Winds, turbulence and tendencies change too much from cell to cell. The mixing ratios, limiters and transport
+# velocities would do, but the fluxes of the tracers go up the columns through all of them at once.
+function smooth_storage(model::AtmosphereModel)
+    rough = NamedTuple{(keys(model.momentum)..., keys(model.tracers)...)}
+    states = (prognostic_fields(model), hasproperty(model.timestepper, :U⁰) ? model.timestepper.U⁰ : (;))
+    return (map(state -> Base.structdiff(state, rough), states), fields(model.formulation), model.temperature,
+            dynamics_pressure(model.dynamics), smooth_storage(model.timestepper))
+end
+
+smooth_storage(timestepper) = ()
 
 # Extended, on `Val`s of the time stepper name, by dynamics that only one time stepper integrates
 validate_timestepper(timestepper, dynamics) = nothing

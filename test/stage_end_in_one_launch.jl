@@ -164,6 +164,23 @@ end
         @test same_bits(after_steps(went_on, 2), after_steps(first_part, 2))
     end
 
+    # A sum of two arrays in a launch that mustn't store one of them would keep the end of the stage from being one launch, and nobody would hear of it
+    Utils.joins_launches(default_arch) && @testset "The end is still one launch" begin
+        counts = Dict{Int, Int}()
+        before = collect(methods(Utils.launch_together!))
+        @eval Utils function launch_together!(arch::$(typeof(default_arch)), grid::$(RectilinearGrid), launches::Vararg{Tuple, N}; unread = ()) where N
+            joined = GC.@preserve launches unread launches_joined!(arch, grid, launches, unread)
+            joined ? ($counts[N] = get($counts, N, 0) + 1) : foreach(launch -> launch!(arch, grid, launch...), launches)
+            return nothing
+        end
+        # (on a grid with whole groups of threads, or nothing is joined)
+        joined_by(substeps) = (empty!(counts); Base.invokelatest(after_steps, moist_bubble(topology; substeps, size = (32, 16, 12)), 2); copy(counts))
+        for substeps in (1, 3, 5)
+            @test joined_by(substeps) == without(() -> joined_by(substeps)) != Dict{Int, Int}()
+        end
+        foreach(Base.delete_method, setdiff(methods(Utils.launch_together!), before))
+    end
+
     # With damping between the substeps, the sum isn't that of the momenta in memory. The others don't end in one launch.
     @testset "Where it isn't so" begin
         @test !sums_so(moist_bubble(topology; damping = DirectDivergenceDamping()))

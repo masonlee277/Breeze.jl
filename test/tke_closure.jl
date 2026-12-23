@@ -1206,3 +1206,27 @@ end
         verify_fused_matches_pointwise(ensemble_grid, mixed_closures)
     end
 end
+
+# With `F129c`, the diffusivities are computed on the way down of the mixing length
+@testset "Mixing length and diffusivities in one kernel [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size = (6, 5, 16), halo = (5, 5, 5), x = (0, 6000), y = (0, 5000), z = (0, 4000),
+                           topology = (Periodic, Periodic, Bounded))
+    waves(x, y, z) = sinpi(x / 3000) * cospi(y / 2500) * sinpi(z / 700)
+
+    for stability_functions in (ConstantStabilityFunctions(), RationalStabilityFunction())
+        model = AtmosphereModel(grid; closure = TKEBasedTurbulenceClosure(FT; stability_functions),
+                                microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()))
+        set!(model; θ = (x, y, z) -> 300 + z / 400 + waves(x, y, z), qᵗ = (x, y, z) -> 0.014 * exp(-z / 2500) * (1 + waves(x, y, z) / 3),
+             u = (x, y, z) -> z / 300 + waves(x, y, z), v = (x, y, z) -> 2waves(y, x, z), ρe = (x, y, z) -> 0.2 + waves(x, z, y) / 4)
+        closure_fields = map(name -> getproperty(model.closure_fields, name), (:Kᵘ, :Kᶜ, :Kᵉ, :N², :ℓᵐ, :ℓˢ, :Lᵉ))
+        after_update(switch) = withenv("AEOLUS_INFRA_ENABLE" => switch) do
+            foreach(field -> interior(field, :, :, 1:16) .= NaN, closure_fields)
+            update_state!(model)
+            return map(field -> Array(interior(field, :, :, 1:16)), closure_fields)
+        end
+        separate, together = after_update(nothing), after_update("F129c")
+        @test all(field -> all(isfinite, field), separate) && any(<(0), last(separate))
+        @test all(map(isequal, separate, together))
+    end
+end

@@ -49,7 +49,7 @@ using Oceananigans.TurbulenceClosures:
     _diffusive_flux_x, _diffusive_flux_y, _diffusive_flux_z
 
 using Oceananigans.TimeSteppers: time_discretization
-using Oceananigans.Utils: Utils, @apply_regionally, launch!, prettysummary, KernelParameters
+using Oceananigans.Utils: Utils, @apply_regionally, launch!, prettysummary, switched_on, KernelParameters
 
 using Breeze.Utils: @regional
 using ..AtmosphereModels: AtmosphereModels

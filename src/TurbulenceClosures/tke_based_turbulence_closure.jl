@@ -779,6 +779,12 @@ end
 @inline function fill_column_stability_and_mixing_length!(N², ℓ, ℓˢ, i, j, grid,
                                                           ml::GradientLimitedMixingLength,
                                                           closure, e, tracers, buoyancy::AtmosphereModelBuoyancy)
+    ℓˢ⁻ = fill_column_stability_and_upward_envelope!(N², ℓˢ, i, j, grid, ml, closure, e, tracers, buoyancy)
+    finish_gradient_limited_envelope!(ℓ, ℓˢ, i, j, grid, ml, closure, e, N², ℓˢ⁻)
+    return nothing
+end
+
+@inline function fill_column_stability_and_upward_envelope!(N², ℓˢ, i, j, grid, ml, closure, e, tracers, buoyancy)
     FT = eltype(grid)
     Nz = grid.Nz
     ss = closure.static_stability
@@ -806,10 +812,8 @@ end
             ℓˢ⁻ = ℓˢₖ
             w★⁻ = w★⁺
         end
+        return ℓˢ⁻
     end
-
-    finish_gradient_limited_envelope!(ℓ, ℓˢ, i, j, grid, ml, closure, e, N², ℓˢ⁻)
-    return nothing
 end
 
 @inline function fill_column_stability_and_mixing_length!(N², ℓ, ℓˢ, i, j, grid,
@@ -957,6 +961,64 @@ end
     end
 end
 
+# The gradient-limited mixing length needs a way up and one down the column. On the way down, each face has its final `ℓˢ`, so this
+# kernel computes the diffusivities and the sink there, too, with what `_compute_tke_diffusivities_and_sink!` would load again.
+# An experiment: it runs only if `F129c` is listed in the environment variable `AEOLUS_INFRA_ENABLE`.
+@kernel function _compute_tke_closure_fields_in_two_sweeps!(closure_fields, grid, closure, velocities, tracers, buoyancy)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    FT = eltype(grid)
+
+    closure_ij = getclosure(i, j, closure)
+    ml = closure_ij.mixing_length
+    e = tracers[TKE_NAME]
+    (; N², ℓˢ, Lᵉ) = closure_fields
+    ℓ = closure_fields.ℓᵐ
+    u, v = velocities.u, velocities.v
+    eᵐⁱⁿ = closure_ij.minimum_tke
+    τ = closure_ij.negative_tke_damping_time_scale
+
+    ℓˢ⁻ = fill_column_stability_and_upward_envelope!(N², ℓˢ, i, j, grid, ml, closure_ij, e, tracers, buoyancy)
+
+    @inbounds begin
+        ℓᵇ = buoyancy_penetration_depthᶜᶜᶠ(i, j, Nz + 1, grid, closure_ij, e, N²)
+        ℓˢ⁺ = min(ifelse(isnan(ℓᵇ), FT(Inf), ℓᵇ), ℓˢ⁻ + ml.ℂⁱ * Δzᶜᶜᶜ(i, j, Nz, grid))
+        ℓˢ[i, j, Nz + 1] = ℓˢ⁺
+        ℓ[i, j, Nz + 1] = min(ℓˢ⁺, ml.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, Nz + 1, grid))
+
+        N²⁺ = N²[i, j, Nz + 1]
+        S²⁺ = face_shear_squared(i, j, Nz + 1, grid, closure_ij, u, v)
+        B⁺ = -closure_fields.Kᶜ[i, j, Nz + 1] * N²⁺
+        p⁺ = peripheral_node(i, j, Nz + 1, grid, Center(), Center(), Face())
+        eᶜ = e[i, j, Nz]
+        w★ᶜ = sqrt(max(eᵐⁱⁿ, eᶜ))
+
+        for k in Nz:-1:1
+            ℓˢ⁻ = min(ℓˢ[i, j, k], ℓˢ⁺ + ml.ℂⁱ * Δzᶜᶜᶜ(i, j, k, grid))
+            ℓˢ[i, j, k] = ℓˢ⁻
+            ℓ[i, j, k] = ifelse(k == 1, zero(FT), min(ℓˢ⁻, ml.ℂˢ * height_above_bottomᶜᶜᶠ(i, j, k, grid)))
+
+            e⁻ = e[i, j, k - 1]
+            w★⁻ = sqrt(max(eᵐⁱⁿ, e⁻))
+            N²⁻ = N²[i, j, k]
+            S²⁻ = face_shear_squared(i, j, k, grid, closure_ij, u, v)
+            Kᶜ⁻ = store_face_diffusivities!(closure_fields, i, j, k, grid, closure_ij, ℓˢ⁻, (w★⁻ + w★ᶜ) / 2, N²⁻, S²⁻)
+            B⁻ = -Kᶜ⁻ * N²⁻
+            p⁻ = peripheral_node(i, j, k, grid, Center(), Center(), Face())
+
+            Bᶜ = boundary_aware_average(B⁻, B⁺, p⁻, p⁺)
+            N²ᶜ = boundary_aware_average(N²⁻, N²⁺, p⁻, p⁺)
+            S²ᶜ = boundary_aware_average(S²⁻, S²⁺, p⁻, p⁺)
+            ℓᶜ = cell_mixing_length(i, j, k, grid, ml, w★ᶜ, N²ᶜ, ℓˢ⁻, ℓˢ⁺)
+            Sᴰ = dissipation_stability_function_from_state(closure_ij, N²ᶜ, S²ᶜ)
+            ω = tke_sink_rate_from_state(eᶜ, eᵐⁱⁿ, τ, Sᴰ, ℓᶜ, Bᶜ)
+            Lᵉ[i, j, k] = -ω * !inactive_cell(i, j, k, grid)
+
+            ℓˢ⁺, N²⁺, S²⁺, B⁺, p⁺, eᶜ, w★ᶜ = ℓˢ⁻, N²⁻, S²⁻, B⁻, p⁻, e⁻, w★⁻
+        end
+    end
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -1020,6 +1082,13 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
     buoyancy = Oceananigans.TurbulenceClosures.buoyancy_force(model)
     column_parameters = column_kernel_parameters(parameters)
+
+    if closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength &&
+       buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
+        launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,
+                closure_fields, grid, closure, model.velocities, tracers, buoyancy)
+        return nothing
+    end
 
     launch!(arch, grid, column_parameters, _compute_tke_stability_and_mixing_length!,
             closure_fields.N², closure_fields.ℓᵐ, closure_fields.ℓˢ, grid, closure, tracers, buoyancy)

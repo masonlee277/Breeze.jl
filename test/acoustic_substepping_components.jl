@@ -1069,6 +1069,8 @@ for arch in arches
         avg_w_fused = ZFaceField(grid); fill!(avg_w_fused, FT(-7))
         ρ′_fused = deepcopy(substepper.density_perturbation)
         ρθ′_fused = deepcopy(substepper.density_potential_temperature_perturbation)
+        ρθ′_before = deepcopy(ρθ′_fused)
+        ρθ′_next = deepcopy(ρθ′_fused)
 
         launch!(architecture(grid), grid, :xyz, _post_solve_recovery!,
                 ρ′_ref, ρθ′_ref, substepper.momentum_perturbation.w,
@@ -1079,7 +1081,7 @@ for arch in arches
         # Reset ρw′ to its pre-solve values before running the fused kernel.
         copyto!(parent(ρw′_fused), on_architecture(arch, ρw′_before))
         launch!(architecture(grid), grid, :xy, _solve_vertical_momentum_and_recover!,
-                ρ′_fused, ρθ′_fused, ρw′_fused, avg_w_fused,
+                ρ′_fused, ρθ′_fused, ρθ′_next, ρw′_fused, avg_w_fused,
                 substepper.density_predictor, substepper.density_potential_temperature_predictor,
                 solver.factors.a, solver.factors.β, solver.t,
                 grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
@@ -1091,7 +1093,8 @@ for arch in arches
 
         @test Array(interior(ρw′_fused)) == Array(interior(substepper.momentum_perturbation.w))
         @test Array(interior(ρ′_fused))  == Array(interior(ρ′_ref))
-        @test Array(interior(ρθ′_fused)) == Array(interior(ρθ′_ref))
+        @test Array(interior(ρθ′_next)) == Array(interior(ρθ′_ref))
+        @test Array(interior(ρθ′_fused)) == Array(interior(ρθ′_before)) # the value before this substep, for its damping
         @test Array(interior(avg_w_fused))[:, :, 1:Nz] == Array(interior(avg_w_ref))[:, :, 1:Nz]
 
         # Independently verify the tridiagonal linear-system residual A * (ρw)′ ≈ rhs on an interior column
@@ -1884,10 +1887,12 @@ end
             end
             return m
         end
-        m_known, m_stored = step_from_forgotten_perturbations(nothing), step_from_forgotten_perturbations("F29")
-        for (a, b) in zip(Oceananigans.prognostic_fields(m_known), Oceananigans.prognostic_fields(m_stored))
+        # Then (ρθ)′ and the value before it take turns in two memories (`takes_turns`), where `F16t` stores a copy.
+        m_known, m_stored, m_copied = map(step_from_forgotten_perturbations, (nothing, "F29", "F16t"))
+        for (a, b, c) in zip(map(Oceananigans.prognostic_fields, (m_known, m_stored, m_copied))...)
             @test all(isfinite, Array(interior(a)))
             @test isequal(Array(interior(a)), Array(interior(b)))
+            @test isequal(Array(interior(a)), Array(interior(c)))
         end
 
         known_start(m) = Breeze.CompressibleEquations.known_start(m, nothing, Val(true))

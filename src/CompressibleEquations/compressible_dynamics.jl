@@ -241,6 +241,7 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
     else
         density = CenterField(grid)  # Use default for grid topology
     end
+    density = AtmosphereModels.shareable_field(density)
 
     pressure = CenterField(grid)  # Diagnostic pressure from equation of state
     total_density = CenterField(grid)  # Diagnosed total air density ρ = ρᵈ + Σρˣ

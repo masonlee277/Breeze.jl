@@ -197,7 +197,7 @@ end
         @test !AM.supports_green_context_microphysics(nothing)
     end
 
-    @testset "Vertical velocities share memory with their copies" begin
+    @testset "Vertical velocities and the dry density share memory with their copies" begin
         implicit = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(Float32; cfl = 1.0f-4)
         advection = Oceananigans.UpwindBiased(Float32; order = 1, time_discretization = implicit)
         function model_after_two_steps(; share, switched_off = nothing)
@@ -212,19 +212,20 @@ end
             foreach(_ -> time_step!(model, 1.0f0), 1:2)
             return model
         end
-        shares_memory(model) = map(pair -> TS.shares_memory(pair...), TS.velocities_and_copies(model))
+        shares_memory(model) = map(pair -> TS.shares_memory(pair...), TS.fields_and_copies(model))
 
         shared, copied = model_after_two_steps(share = true), model_after_two_steps(share = false)
         @test Breeze.CompressibleEquations.ends_in_one_launch(shared.timestepper.substepper, shared)
-        @test shares_memory(copied) == (false, false)
-        @test shares_memory(model_after_two_steps(share = true, switched_off = "F16w")) == (false, false)
+        @test shares_memory(copied) == (false, false, false)
+        @test shares_memory(model_after_two_steps(share = true, switched_off = "F16w")) == (false, false, true)
+        @test shares_memory(model_after_two_steps(share = true, switched_off = "F16d")) == (true, true, false)
         if isdefined(Oceananigans.Utils, :cow_pair)
-            # Three stages leave a velocity and its copy in the other memory, in a step and in one that is replayed.
+            # Three stages leave a field and its copy in the other memory, in a step and in one that is replayed.
             # The transport velocity shares its memory with its copy between steps.
-            slots(model) = map(pair -> map(w -> parent(w).active.id, pair), TS.velocities_and_copies(model))
-            @test shares_memory(shared) == (true, true)
+            slots(model) = map(pair -> map(w -> parent(w).active.id, pair), TS.fields_and_copies(model))
+            @test shares_memory(shared) == (true, true, true)
             before, snapshot = slots(shared), TS.snapshot_cow_slots(shared)
-            @test before[1][1] == before[1][2] && before[2][1] != before[2][2]
+            @test before[1][1] == before[1][2] && before[2][1] != before[2][2] && before[3][1] != before[3][2]
             time_step!(shared, 1.0f0)
             after = slots(shared)
             @test all(before .!= after)
@@ -267,9 +268,9 @@ end
         dynamical_names = TS.acoustic_prognostic_names(model_cow)
         scalar_names = TS.scalar_prognostic_names(model_cow)
 
-        # Dynamical fields (ρᵈ, ρθ, ρu, ρv, ρw) are NEVER wrapped in CoWPointerSwapArray
+        # Dynamical fields (ρθ, ρu, ρv, ρw) are NEVER wrapped in CoWPointerSwapArray. ρᵈ is, but not to swap it with U⁰
         for name in dynamical_names
-            @test !TS.is_cow_parent(parent(prognostic_fields(model_cow)[name]))
+            name === :ρᵈ || @test !TS.is_cow_parent(parent(prognostic_fields(model_cow)[name]))
             @test !TS.is_cow_parent(parent(model_cow.timestepper.U⁰[name]))
         end
 

@@ -642,12 +642,13 @@ function cow_parity(model)
     return cow_parity_bits(names, prognostic_fields(model), one(UInt64))
 end
 
-# Vertical velocities share their memory with a copy until they are computed anew (`field_with_copy`), once in each stage: the one that
-# carries the tracers (`cache_transport_velocity!`) and that of the state (`cache_advecting_state!`)
-function velocities_and_copies(model)
+# These share their memory with a copy until they are computed anew, once in each stage: the vertical velocity that carries the
+# tracers (`cache_transport_velocity!`), and that of the state and its dry density (`cache_advecting_state!`)
+function fields_and_copies(model)
     substepper = model.timestepper.substepper
     return ((substepper.time_averaged_velocities.w, substepper.time_averaged_vertical_velocity_cache),
-            (model.velocities.w, substepper.vertical_velocity_cache))
+            (model.velocities.w, substepper.vertical_velocity_cache),
+            (continuity_density(model.dynamics), substepper.density_cache))
 end
 
 shares_memory(field, copy) = is_cow_parent(parent(field)) && !isnothing(copy) && is_cow_parent(parent(copy))
@@ -655,7 +656,7 @@ shares_memory(field, copy) = is_cow_parent(parent(field)) && !isnothing(copy) &&
 function snapshot_cow_slots(model)
     names = scalar_prognostic_names(model)
     prognostic = prognostic_fields(model)
-    velocity_parents = map(pair -> shares_memory(pair...) ? map(parent, pair) : (), velocities_and_copies(model))
+    velocity_parents = map(pair -> shares_memory(pair...) ? map(parent, pair) : (), fields_and_copies(model))
     has_cow_scalar_parents(names, prognostic) || any(!isempty, velocity_parents) || return nothing
     isdefined(OceananigansUtils, :snapshot_cow_slots) || return nothing
     U⁰ = model.timestepper.U⁰
@@ -672,11 +673,11 @@ function restore_cow_slots!(model, snapshot)
 end
 
 function advance_cow_slots!(model)
-    (w̄, w̄_copy), (w, w_copy) = velocities_and_copies(model)
+    (w̄, w̄_copy), (w, w_copy), (ρᵈ, ρᵈ_copy) = fields_and_copies(model)
     for _ in 1:3      # stages
         shares_memory(w, w_copy) && copy_parent!(w_copy, w)
-        prepare_cow_write!(w̄)
-        prepare_cow_write!(w)
+        shares_memory(ρᵈ, ρᵈ_copy) && copy_parent!(ρᵈ_copy, ρᵈ)
+        foreach(prepare_cow_write!, (w̄, w, ρᵈ))
         shares_memory(w̄, w̄_copy) && copy_parent!(w̄_copy, w̄)
     end
 
@@ -761,7 +762,7 @@ function captured_acoustic_time_step!(model, timestep)
     end
 
     parity = (cow_parity(model), map(pair -> shares_memory(pair...) && map(AtmosphereModels.cow_parent_parity ∘ parent, pair),
-                                     velocities_and_copies(model)))
+                                     fields_and_copies(model)))
     green_split = AtmosphereModels.active_green_context_split(arch, ts.green_context)
     key = (timestep, entry_stage_timestep, final_stage_timestep, parity, green_split, model, ts.Gⁿ)
 

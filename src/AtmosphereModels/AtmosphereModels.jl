@@ -248,4 +248,14 @@ include("set_to_mean.jl")
 # the balance solver-agnostic.
 include("adiabatic_balance.jl")
 
+# An advection scheme with the vertical fluxes that a kernel has computed already
+struct WithVerticalFluxes{A, F}
+    advection :: A
+    below :: F
+    above :: F
+end
+
+function vertical_mass_flux end
+function vertical_mass_flux_of end
+
 end

@@ -50,4 +50,19 @@ include("potential_temperature_tendency.jl")
     @inbounds Gρθ[i, j, k] = potential_temperature_tendency(i, j, k, grid, args...)
 end
 
+# Each column from the bottom to the top. The vertical flux through a face is computed once, for the cells on both sides of it
+@kernel function _compute_potential_temperature_tendency_in_columns!(Gρθ, grid, args)
+    i, j = @index(Global, NTuple)
+    below = AtmosphereModels.vertical_mass_flux_of(i, j, 1, grid, args)
+    for k in 1:size(grid, 3)
+        above = AtmosphereModels.vertical_mass_flux_of(i, j, k + 1, grid, args)
+        with_fluxes = Base.setindex(args, AtmosphereModels.WithVerticalFluxes(args[4], below, above), 4)
+        @inbounds Gρθ[i, j, k] = potential_temperature_tendency(i, j, k, grid, with_fluxes...)
+        below = above
+    end
+end
+
+@inline AtmosphereModels.vertical_mass_flux_of(i, j, k, grid, (id, ρθ_forcing, ρE_forcing, advection, radiation, dynamics, formulation, constants, moisture, velocities)::Tuple) =
+    AtmosphereModels.vertical_mass_flux(i, j, k, grid, advection, continuity_density(dynamics), velocities, formulation.potential_temperature)
+
 end # module

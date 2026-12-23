@@ -12,9 +12,8 @@
 #####
 
 using Oceananigans.Architectures: architecture as architecture_of
-using Oceananigans.Grids: Center, Face, ZDirection, ZFlatGrid
-using Oceananigans.Solvers: Solvers, BatchedTridiagonalSolver, LoadLevels, float_eltype, get_coefficient, load_levels, load_spacings, masked_multiply,
-                            solve_columns_locally!
+using Oceananigans.Grids: ZDirection, ZFlatGrid
+using Oceananigans.Solvers: Solvers, BatchedTridiagonalSolver, float_eltype, get_coefficient, masked_multiply, solve_columns_locally!
 
 using Breeze.AtmosphereModels:
     DensityWeightedColumns,
@@ -71,22 +70,6 @@ Adapt.@adapt_structure ColumnBatch
 
 @inline Solvers.tuple_of_systems(batch::ColumnBatch) =
     map((ϕ, f, specific) -> DensityWeightedColumns(f, batch.p, batch.arguments(batch.shared, specific, ϕ)), batch.ϕ, batch.f, batch.specific)
-
-# All that the rows of the batch read, and what they have in common once. At faces in x or y they read neighbors, too
-@inline function Solvers.load_rows(i, j, k, grid, batch::ColumnBatch, ::Val{N}) where N
-    load(x, ℓx, ℓy) = load_levels(i, j, k - 2, x, ℓx, ℓy, Val(N + 3))
-    columns = batch.specific
-    (; closure_fields, density) = batch.shared
-    closure_fields = load(closure_fields, any_face(map(column -> column.ℓx, columns)...), any_face(map(column -> column.ℓy, columns)...))
-    shared = merge(batch.shared, (; closure_fields, density = load(density, Center(), Center())))
-    specific = map(column -> merge(column, (; w = load(column.w, column.ℓx, column.ℓy))), columns)
-    f = adapt(LoadLevels{N + 1}(i, j, k), batch.f)
-    return load_spacings(i, j, k - 2, grid, Val(N + 3)), ColumnBatch(batch.ϕ, f, batch.p, batch.arguments, shared, specific)
-end
-
-@inline any_face(::Center) = Center()
-@inline any_face(::Face, others...) = Face()
-@inline any_face(::Center, others...) = any_face(others...)
 
 # Solve the z-direction tridiagonal systems of `solver` for the tuple of fields `ϕ` in one kernel
 # sweeping all of them per column thread; `rhs[n]` (defaulting to `ϕ[n]`) is the right-hand side

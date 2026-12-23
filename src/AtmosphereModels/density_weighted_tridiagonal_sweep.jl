@@ -486,6 +486,10 @@ end
     return (ϕᵏ, substitute_level!(i, j, k, Base.tail(ϕ), Base.tail(ϕ⁺), tᵏ⁺¹)...)
 end
 
+# How a GPU divides in this sweep, with the scratch in global or in local memory: by a reciprocal, with a corrected quotient. Below a
+# numerator of 2⁻¹⁰⁴ (5e-32) the correction is no longer exact, so there a correctly rounded division can have another last digit.
+const tridiagonal_division = (; shared_recip = :rcp_2nr_markstein_all)
+
 @kernel function _solve_density_weighted_tridiagonal_z!(ϕ, rhs, t, grid, p, ℓz, args)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
@@ -586,7 +590,8 @@ function Solvers.solve!(ϕ, solver::DensityWeightedImplicitSolver, rhs,
     rhs_argument = rhs === ϕ ? nothing : rhs
     solver_arguments = (clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, operator, w, ρ,
                         top_bc, bottom_bc, immersed_bc, ϕ_bc, args...)
-    solve_columns_locally!((ϕ,), (DensityWeightedColumns(rhs, solver.parameters, solver_arguments),), grid) && return nothing
+    systems = (DensityWeightedColumns(rhs, solver.parameters, solver_arguments),)
+    solve_columns_locally!((ϕ,), systems, grid; hints = tridiagonal_division) && return nothing
 
     launch!(architecture(solver), grid, :xy, _solve_density_weighted_tridiagonal_z!,
             ϕ, rhs_argument, solver.t, grid, solver.parameters, ℓz, solver_arguments)

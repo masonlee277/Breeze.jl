@@ -114,3 +114,52 @@ end
         hints.override_p3_always_inline, hints.p3_always_inline, hints.p3_maxregs, hints.fastmath = saved
     end
 end
+
+# Give the CPU local memory for column sweeps, and keep the compile hints of the kernels that it launches
+const cpu_has_local_scratch = Ref(false)
+const launched_hints = Any[]
+Oceananigans.Solvers.local_scratch_size(::CPU) = cpu_has_local_scratch[] ? 10^6 : 0
+Oceananigans.Solvers.KernelInterface.sub_group_size(::Oceananigans.Utils.KernelAbstractions.CPU) = 4
+Oceananigans.Utils.with_kernel_hints(dev::Oceananigans.Utils.KernelAbstractions.CPU; hints...) = (push!(launched_hints, values(hints)); dev)
+
+@testset "Column sweeps divide alike in global and in local memory" begin
+    grid = RectilinearGrid(CPU(), Float32; size=(8, 4, 6), extent=(1, 1, 1))
+    implicit = VerticallyImplicitTimeDiscretization()
+    closure = Oceananigans.Utils.with_tracers((:c,), VerticalScalarDiffusivity(implicit, Float32; κ=1))
+    solver = Oceananigans.TurbulenceClosures.implicit_diffusion_solver(implicit, grid)
+    operator = Breeze.AtmosphereModels.DensityWeightedImplicitOperator(nothing, nothing)
+    clock = Oceananigans.TimeSteppers.Clock{Float32}(time=0)
+    ρ, w = CenterField(grid), ZFaceField(grid)
+    set!(ρ, 1)
+    bcs = ρ.boundary_conditions
+    conditions = (; top=bcs.top, bottom=bcs.bottom, immersed=bcs.immersed)
+
+    function single!(c)
+        args = (closure, nothing, Val(1), Center(), Center(), Center(), 1f0, clock, (;), operator, w, ρ, conditions..., c, nothing)
+        return Oceananigans.Solvers.solve!(c, solver, c, args...)
+    end
+
+    # A batch with one field, which has the same kernel as a single solve in local memory, but not in global memory
+    function batch!(c)
+        shared = (; closure, closure_fields=nothing, Δt=1f0, clock, model_fields=(;), density=ρ)
+        column = (; tracer_index=Val(1), ℓx=Center(), ℓy=Center(), ℓz=Center(), advection=operator, w, conditions...)
+        return Breeze.CompressibleEquations.solve_tridiagonal_columns_in_place!((c,), solver, (solver.t,), Breeze.CompressibleEquations.implicit_step_arguments,
+                                                                                shared, (column,))
+    end
+
+    for (solve!, division) in ((single!, [:rcp_2nr_markstein_all]), (batch!, []))
+        solutions = map((false, true)) do in_local_memory
+            c = CenterField(grid)
+            set!(c, (x, y, z) -> x + y + z^2)
+            fill!(solver.t, NaN)
+            empty!(launched_hints)
+            cpu_has_local_scratch[] = in_local_memory
+            solve!(c)
+            cpu_has_local_scratch[] = false
+            @test all(isnan, solver.t) == in_local_memory
+            @test [hints.shared_recip for hints in launched_hints if haskey(hints, :shared_recip)] == division
+            return Array(interior(c))
+        end
+        @test first(solutions) == last(solutions)
+    end
+end

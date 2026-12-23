@@ -97,7 +97,7 @@ const AcousticStageKernels = Union{
 @inline kernel_hints(::Union{Float32FastMathKernels, AcousticStageKernels}) = Oceananigans.Utils.math_hints()
 @inline kernel_hints(::P3HeavyKernels) = (; Oceananigans.Utils.math_hints()..., cold_outline = :body, maxregs = 128)
 @inline kernel_hints(::typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!)) = Oceananigans.Utils.math_hints()
-@inline kernel_hints(::VerticalTridiagonalKernels) = (; codegen = :llvmgpu, lsr = false, shared_recip = :rcp_2nr_markstein_all)
+@inline kernel_hints(::VerticalTridiagonalKernels) = (; codegen = :llvmgpu, lsr = false, AtmosphereModels.tridiagonal_division...)
 # (this solve has always had the compiler's default division)
 @inline kernel_hints(::typeof(CompressibleEquations._solve_density_weighted_columns_in_place_z!)) = (;)
 

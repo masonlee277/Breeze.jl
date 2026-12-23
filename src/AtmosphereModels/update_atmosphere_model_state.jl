@@ -705,7 +705,7 @@ end
     @inbounds w[i, j, k] = ρw[i, j, k] / ℑzᵃᵃᶠ(i, j, k, grid, ρ)
 end
 
-@kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
+@accuracy approximate @kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
                                                              specific_prognostic_moisture,
                                                              formulation,
                                                              dynamics,

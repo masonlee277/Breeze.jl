@@ -2,7 +2,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Fields: Center, ZeroField
 using Oceananigans.Grids: inactive_cell
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
-using Oceananigans.Utils: launch!, with_l2_persistence
+using Oceananigans.Utils: launch!, @accuracy, with_l2_persistence
 
 using Breeze.AtmosphereModels: AtmosphereModels as AM
 using Breeze.AtmosphereModels: AbstractMicrophysicalState, patankar_fraction, patankar_sink_fraction,
@@ -148,7 +148,7 @@ end
     return nothing
 end
 
-@kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
+@accuracy approximate @kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
                                             temperature_field, velocities, condensation_fields)
     i, j, k = @index(Global, NTuple)
     add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
@@ -281,7 +281,7 @@ end
     return x_warp, j, k
 end
 
-@kernel function _p3_warm_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
+@accuracy approximate @kernel function _p3_warm_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
                                              temperature_field, velocities, condensation_fields)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
@@ -296,7 +296,7 @@ end
 end
 
 # The warps of a workgroup, one for each of its `rows` along y, list themselves `together` (`list_active_warps!`), or each for itself
-@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together},
+@accuracy approximate @kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together},
                                                      G, stage, μ, formulation, dynamics, grid, constants, p3,
                                                      ρ_field, temperature_field, velocities, condensation_fields) where {rows, together}
     i, j, k = @index(Global, NTuple)
@@ -336,7 +336,7 @@ end
     end
 end
 
-@kernel function _p3_ice_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
+@accuracy approximate @kernel function _p3_ice_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field,
                                             temperature_field, velocities, condensation_fields)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
@@ -350,7 +350,7 @@ end
     end
 end
 
-@kernel function _p3_warm_tendencies_sparse_warp_kernel!(ice_warp_mask,
+@accuracy approximate @kernel function _p3_warm_tendencies_sparse_warp_kernel!(ice_warp_mask,
                                                          G, stage, μ, formulation, dynamics, grid, constants, p3,
                                                          ρ_field, temperature_field, velocities, condensation_fields)
     i, j, k = @index(Global, NTuple)
@@ -367,7 +367,7 @@ end
     end
 end
 
-@kernel function _p3_ice_tendencies_sparse_warp_kernel!(ice_warp_mask,
+@accuracy approximate @kernel function _p3_ice_tendencies_sparse_warp_kernel!(ice_warp_mask,
                                                         G, stage, μ, formulation, dynamics, grid, constants, p3,
                                                         ρ_field, temperature_field, velocities, condensation_fields)
     i, j, k = @index(Global, NTuple)
@@ -383,7 +383,7 @@ end
     end
 end
 
-@kernel function _p3_ice_tendencies_compacted_kernel!(ice_active_warps, ice_active_count,
+@accuracy approximate @kernel function _p3_ice_tendencies_compacted_kernel!(ice_active_warps, ice_active_count,
                                                       G, stage, μ, formulation, dynamics, grid, constants, p3,
                                                       ρ_field, temperature_field, velocities, condensation_fields)
     thread_index = @index(Global, Linear) - 1

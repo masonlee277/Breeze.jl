@@ -1624,7 +1624,8 @@ end
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing;
                                          no_rewind = Val(false), implicit_advection_base = nothing,
                                          linearize = Val(false), start = nothing)
-    # From here to the end of the loop, the average is built anew in every cell
+    # From here to the end of the loop, the sums are built anew in every cell. The implicit solves still read the copy that their
+    # field may share its memory with, so it takes other memory before the first substep.
     prepare_cow_write!(substepper.time_averaged_velocities.w)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
                                                   no_rewind, implicit_advection_base, linearize, start)

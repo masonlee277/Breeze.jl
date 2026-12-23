@@ -43,8 +43,8 @@ end
 # All fields that a step leaves behind, halos included
 function after_steps(model, steps)
     foreach(_ -> time_step!(model, 3), 1:steps)
-    fields_of_step = merge(Oceananigans.prognostic_fields(model), model.velocities, model.timestepper.substepper.time_averaged_velocities)
-    return map(field -> Array(Utils.active_data(parent(field))), values(fields_of_step))
+    fields_of_step = (Oceananigans.prognostic_fields(model)..., model.velocities..., model.timestepper.substepper.time_averaged_velocities...)
+    return map(field -> Array(Utils.active_data(parent(field))), fields_of_step)
 end
 
 same_bits(a, b) = all(map((x, y) -> all(isfinite, x) && x == y && signbit.(x) == signbit.(y), a, b))

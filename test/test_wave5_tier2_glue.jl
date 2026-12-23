@@ -215,6 +215,7 @@ end
         shares_memory(model) = map(pair -> TS.shares_memory(pair...), TS.velocities_and_copies(model))
 
         shared, copied = model_after_two_steps(share = true), model_after_two_steps(share = false)
+        @test Breeze.CompressibleEquations.ends_in_one_launch(shared.timestepper.substepper, shared)
         @test shares_memory(copied) == (false, false)
         @test shares_memory(model_after_two_steps(share = true, switched_off = "F16w")) == (false, false)
         if isdefined(Oceananigans.Utils, :cow_pair)

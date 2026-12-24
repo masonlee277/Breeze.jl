@@ -10,8 +10,29 @@ using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Test
 
-mutable struct ChangesUnseen
+mutable struct CanChange{T}
     n :: Int
+    more :: T
+end
+
+struct Hides
+    something :: Any
+end
+
+struct HidesArray
+    some_array :: AbstractArray
+end
+
+struct HidesField
+    some_field :: Field
+end
+
+struct HidesFunction
+    some_function :: Function
+end
+
+mutable struct Chain
+    next :: Union{Nothing, Chain}
 end
 
 @testset "Contents of a part" begin
@@ -24,15 +45,28 @@ end
     @test (r[] = 2; contents((; r)) !== kept) && (r[] = 1; contents((; r)) === kept)
     times(n) = x -> n * x
     @test contents(times(1.5)) === contents(times(1.5)) && contents(times(1.5)) !== contents(times(1.6))
-    # other objects that can change are never the same, so a step with them isn't replayed
+    # objects that can change are read through, also one inside of another. A key that keeps the object itself sees nothing
+    x = CanChange(1, (; inner = CanChange(2, a)))
+    kept, itself = contents((; x)), (; x)
+    @test contents((; x)) === kept && sees_every_change((; closure = (; x)))
+    x.more.inner.n = 3
+    @test contents((; x)) !== kept && (; x) === itself
+    x.more.inner.n = 2
+    @test contents((; x)) === kept
+    x.n = 4
+    @test contents((; x)) !== kept
+    # what can't be seen is never the same, so a step with it isn't replayed
     counting() = (n = 1; () -> (n += 1))
-    for x in (ChangesUnseen(1), counting(), Dict(:a => 1))
+    for x in (Hides(1), HidesArray(a), HidesFunction(sin), counting(), Dict(:a => 1))
         @test contents((; x)) !== contents((; x))
         @test !sees_every_change((; coriolis = 1, closure = (; x)))
     end
-    # such a step isn't recorded, and somebody is told why. The clock changes in every step, and the key knows about that
-    @test_logs (:warn, r"`model.closure.schedule`, a `ChangesUnseen`") sees_every_change((; closure = (; schedule = ChangesUnseen(1))))
-    @test sees_every_change((; clock = ChangesUnseen(1), closure = (; a, r), f = times(1.5)))
+    # one that can hold itself would never be read to its end, so nobody begins
+    @test !sees_every_change((; closure = Chain(nothing)))
+    # somebody is told why. The clock changes in every step, and the key knows about that
+    @test_logs (:warn, r"`model.closure.schedule.next`, a `Chain`") sees_every_change((; closure = (; schedule = Chain(nothing))))
+    @test sees_every_change((; clock = Chain(nothing), closure = (; a, r), f = times(1.5)))
+    @test sees_every_change((; radiation = Chain(nothing)), Val((:radiation,)))
 end
 
 @testset "Parts of a model [$FT]" for FT in test_float_types()
@@ -63,6 +97,15 @@ end
     @test contents((; field)) === before
     drag[] = 2e-3
     @test contents((; field)) !== before
+    @test !sees_every_change((; closure = HidesField(field)))
+    # and one that an operation computes with
+    scale = Ref(1.0)
+    scaled(i, j, k, grid, c, p) = @inbounds p[] * c[i, j, k]
+    operation = KernelFunctionOperation{Center, Center, Center}(scaled, grid, model.tracers.c, scale)
+    before = contents((; operation))
+    @test contents((; operation)) === before && sees_every_change((; forcing = (; operation)))
+    scale[] = 2
+    @test contents((; operation)) !== before
 
     for name in (:coriolis, :thermodynamic_constants, :dynamics, :advection, :momentum)
         old = replace!(name, getproperty(other, name))

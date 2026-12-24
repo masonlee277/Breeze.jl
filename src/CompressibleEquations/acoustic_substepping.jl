@@ -2390,15 +2390,18 @@ function run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
     return nothing
 end
 
+# The substeps see radiation and particles only in the slow tendencies
+const not_in_substeps = Val((:radiation, :particles))
+
 function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
-    if isnothing(substepper.graph_cache) || !AtmosphereModels.sees_every_change(model)
+    if isnothing(substepper.graph_cache) || !AtmosphereModels.sees_every_change(model, not_in_substeps)
         run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
     else
         # `stage.U⁰` is only read during open-boundary relaxation; omit it otherwise so
         # iteration-varying `StageStartState` rounding keys do not thrash the cache.
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
         key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing),
-               cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, model, AtmosphereModels.parts(model),
+               cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, model, AtmosphereModels.parts(model, not_in_substeps),
                model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)

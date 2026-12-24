@@ -361,7 +361,7 @@ end
 #####
 
 # The word of the falls stands behind that of somebody else, as when the diagnosis also keeps a book of its empty lines
-new_falls(grid) = AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid; levels_above = 6))
+new_falls(grid; level_last = false) = AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid; levels_above = 6, level_last))
 store_falls!(falls, i, j, k, speeds) = store_line_word!(falls.words, Val(2), i, j, k, pack_bounds(speeds))
 
 # An array that checks its bounds also where a kernel says `@inbounds`
@@ -372,8 +372,8 @@ Base.size(a::ChecksBounds) = size(a.array)
 Base.getindex(a::ChecksBounds{T, N}, I::Vararg{Int, N}) where {T, N} = (checkbounds(Bool, a.array, I...) || throw(BoundsError(a.array, I)); a.array[I...])
 
 # What the kernel of the fall speeds leaves on a GPU, from the finished fields. `scale` below one plants a fault
-function fastest_falls(grid, speeds; scale = 1, faces = grid.Nz + 1)
-    falls = new_falls(grid)
+function fastest_falls(grid, speeds; scale = 1, faces = grid.Nz + 1, level_last = false)
+    falls = new_falls(grid; level_last)
     for k in 1:faces, j in 1:grid.Ny, i₁ in 1:32:grid.Nx
         largest = map(w -> maximum(abs(w[i, j, k]) for i in i₁:(i₁ + 31)), speeds)
         store_falls!(falls, i₁, j, k, map(w -> scale * w, largest))
@@ -552,7 +552,7 @@ end
             end
             @test agree()
             @test agree(fastest_falls(grid, speeds; faces = Nz))      # nobody writes the word of the uppermost face: it says "anything"
-            @test agree(; speeds = unknown_where_nothing_falls())
+            @test agree(fastest_falls(grid, speeds; level_last = true); speeds = unknown_where_nothing_falls())
             @test share_of_levels > 0 || same(everywhere(), parent(start))
             @test share_of_levels == 0 || share < 1 || !same(everywhere(), parent(start))
             @test share_of_levels == 0 || share < 1 || !agree(fastest_falls(grid, speeds; scale = 0))      # a wrong word is noticed

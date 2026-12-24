@@ -1127,7 +1127,7 @@ p3_clc_worksteal!(enabled::Bool) = (P3_CLC_WORKSTEAL[] = enabled)
     end
 end
 
-function launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args)
+function launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args, ice_active_count)
     if p3_clc_worksteal() && isdefined(Utils, :launch_clc_worksteal!)
         getfield(Utils, :launch_clc_worksteal!)(arch, ice_dev, _p3_ice_tendencies_compacted_kernel!,
                                                 StaticSize((threads_per_block,)),
@@ -1136,7 +1136,8 @@ function launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count,
     else
         ice_loop! = _p3_ice_tendencies_compacted_kernel!(ice_dev, StaticSize((threads_per_block,)),
                                                          StaticSize((block_count * threads_per_block,)))
-        ice_loop!(ice_args...)
+        # In a recorded step only as many workgroups start as the list needs then. Its entries are warps
+        launch_for_entries(() -> ice_loop!(ice_args...), arch, ice_active_count => P3_WARP_SIZE, threads_per_block)
     end
     return nothing
 end
@@ -1193,7 +1194,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
                                                 temperature_field, vertical_velocity, condensation_fields,
                                                 Val(switched_on("F135"))))
             with_p3_l2_persistence(arch, kernel_p3) do
-                launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args)
+                launch_compacted_p3_ice!(arch, ice_dev, threads_per_block, block_count, ice_args, μ.ice_active_count)
             end
         elseif mode === :sparse_warp && haskey(μ, :ice_warp_mask)
             AM.reset_warp_mask!(μ.ice_warp_mask)

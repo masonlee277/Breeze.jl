@@ -466,9 +466,11 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
 end
 
 # With a word for each line of 32 cells, nearly all groups of a launch over cells only start, ask, and end. In place of them a warp asks the
-# words of a part of its line's levels. Needs `F144`, which makes the words. Listing `F152` in `AEOLUS_INFRA_ENABLE` turns it on.
+# words of a part of its line's levels. Needs `F144`, which makes the words.
+# Held off: with `false`, listing `F152` in the environment variable `AEOLUS_INFRA_ENABLE` changes nothing. With `true` it turns this on.
+asks_words_in_parts() = false
 asks_lines_in_parts(falls, FT) = false
-asks_lines_in_parts(::FastestFalls, FT) = allow_sparse_branches(FT) && switched_on("F152")
+asks_lines_in_parts(::FastestFalls, FT) = asks_words_in_parts() && allow_sparse_branches(FT) && switched_on("F152")
 
 # The most registers that a thread of this launch may take. With the bounds of the falls it needs 72 for all that it holds. With 64 it has to spill,
 # and the compiler would then go on to 80, where fewer groups of 128 threads run beside each other on an H100

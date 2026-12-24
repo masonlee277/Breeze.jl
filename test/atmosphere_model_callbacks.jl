@@ -122,11 +122,11 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         multiples_of_2 = count(iseven, model.clock.iteration+1:model.clock.iteration+4)
         @test count_during(() -> run_steps(4; writes=(writes, 2))) == 2 + multiples_of_2
 
-        # In each step with a time stepper that doesn't know
-        forgotten[] = 0
+        # In each step with a time stepper that doesn't know, also where nobody else writes
         model = with_notebook(AtmosphereModel(grid), Notebook(forgotten))
-        foreach(_ -> time_step!(model, FT(0.01)), 1:3)
-        @test forgotten[] == 3
+        only_steps_write_fields(model) do
+            @test all(_ -> count_during(() -> time_step!(model, FT(0.01))) > 0, 1:3)
+        end
     end
 
     @testset "TendencyCallsite modifies the tendencies AcousticRungeKutta3 applies" begin

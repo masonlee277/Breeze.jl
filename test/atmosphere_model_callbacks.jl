@@ -27,6 +27,7 @@ function with_notebook(model, notebook)
 end
 
 only_reads(model) = nothing
+only_reads(particles, model, Δt) = nothing
 Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
 
 @testset "AtmosphereModel callbacks [$FT]" for FT in test_float_types()
@@ -116,7 +117,7 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         run_steps(steps; callbacks...) = begin
             # (not until a time: the step that ended in the middle left a third of a second on the clock, and rounding makes one step more of it)
             simulation = Simulation(model; Δt=FT(1), stop_iteration=model.clock.iteration + steps, verbose=false)
-            foreach(((name, (func, interval)),) -> add_callback!(simulation, func, IterationInterval(interval); name), pairs(callbacks))
+            foreach(((name, (func, schedule)),) -> add_callback!(simulation, func, schedule isa Integer ? IterationInterval(schedule) : schedule; name), pairs(callbacks))
             run!(simulation)
         end
         writes(simulation) = (interior(simulation.model.temperature, 1, 1, 1) .= 300; nothing)
@@ -126,6 +127,24 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         @test count_during(() -> run_steps(4; reads=(only_reads, 1))) == 2
         multiples_of_2 = count(iseven, model.clock.iteration+1:model.clock.iteration+4)
         @test count_during(() -> run_steps(4; writes=(writes, 2))) == 2 + multiples_of_2
+
+        # After each question to a schedule that a user has written
+        @test count_during(() -> run_steps(4; asked=(only_reads, simulation_model -> false))) == 2 + 4
+
+        # After the `dynamics` of particles, which a user has written, unless they only read. They run once in each step, at its end
+        for (dynamics, times) in ((:none, 0), (only_reads, 0), ((particles, model, Δt) -> nothing, 1))
+            options = dynamics === :none ? (;) : (; dynamics)
+            on_architecture(x) = Oceananigans.Architectures.on_architecture(default_arch, FT[x])
+            particles = LagrangianParticles(; x=on_architecture(500), y=on_architecture(500), z=on_architecture(500), options...)
+            model = with_notebook(AtmosphereModel(acoustic_grid; dynamics=CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300),
+                                                  timestepper=:AcousticRungeKutta3, particles), Notebook(forgotten))
+            set!(model; ρ=model.dynamics.reference_state.density, θ=300)
+            time_step!(model, FT(1))
+            only_steps_write_fields(model) do
+                time_step!(model, FT(1))
+                @test count_during(() -> foreach(_ -> time_step!(model, FT(1)), 1:3)) == 3 * times
+            end
+        end
 
         # In each step with a time stepper that doesn't know, also where nobody else writes
         model = with_notebook(AtmosphereModel(grid), Notebook(forgotten))

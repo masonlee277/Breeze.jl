@@ -1014,8 +1014,13 @@ Models.boundary_condition_args(model::AtmosphereModel) =
 # current when the time steppers advect particles at the end of each step.
 @inline Models.total_velocities(model::AtmosphereModel) = model.velocities
 
-TimeSteppers.step_lagrangian_particles!(model::AtmosphereModel, Δt) =
-    step_lagrangian_particles!(model.particles, model, Δt)
+function TimeSteppers.step_lagrangian_particles!(model::AtmosphereModel, Δt)
+    particles = model.particles
+    step_lagrangian_particles!(particles, model, Δt)
+    # Their `dynamics` can be a function of a user, which gets the model
+    isnothing(particles) || !TimeSteppers.may_write_fields(particles) || TimeSteppers.fields_were_written!(model)
+    return nothing
+end
 
 function total_energy(model)
     u, v, w = model.velocities

@@ -1,4 +1,6 @@
+using KernelAbstractions: Backend
 using Oceananigans.Architectures: AbstractArchitecture
+using Oceananigans.BoundaryConditions: FieldBoundaryConditions
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: AbstractGrid
 using Oceananigans.Utils: DeviceRuntimeObject
@@ -12,11 +14,13 @@ using Oceananigans.Utils: DeviceRuntimeObject
 
 mutable struct NeverTheSame end      # (`===` tells two of them apart)
 
-# What a kernel can read of a field. (When it was computed last is no business of a kernel, and its grid is a part of the model)
-parts_that_count(T) = T <: Field ? (:data, :boundary_conditions, :operand) : fieldnames(T)
+# What a launch can depend on. Not on when a field was computed last, and its grid is a part of the model. The kernels that fill the halos
+# are made from the conditions
+parts_that_count(T) = T <: Field ? (:data, :boundary_conditions, :operand) :
+    T <: FieldBoundaryConditions ? filter(!=(:kernels), fieldnames(T)) : fieldnames(T)
 
-# Two of these are the same if they are the same object
-const ByIdentity = Union{AbstractGrid, AbstractArchitecture, DeviceRuntimeObject, Symbol, String, Module, Type}
+# Of these `===` is enough. (A backend has options for the compiler, in a `NamedTuple` whose type isn't known)
+const ByIdentity = Union{AbstractGrid, AbstractArchitecture, Backend, DeviceRuntimeObject, Symbol, String, Module, Type}
 
 # Arrays that are memory: a recorded step reads what is in it. The others, as fields, operations and views, can have parameters
 is_memory(T) = T <: AbstractArray && isconcretetype(T) && ismutabletype(T)

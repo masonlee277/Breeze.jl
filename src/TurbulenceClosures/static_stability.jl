@@ -113,7 +113,53 @@ end
     return log(density_potential_temperature(Tᵢ, p, q, pˢᵗ, buoyancy.thermodynamic_constants))
 end
 
-@inline function cell_stability_state(i, j, k, grid, ::MoistStaticStability, buoyancy, T, qᵛᵉ)
+# Does a face ask an approximate saturation first? Listing `F200` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia
+# starts turns it on.
+asks_approximate_saturation_first() = false
+
+@inline cell_stability_state(i, j, k, grid, ::MoistStaticStability, buoyancy, T, qᵛᵉ) =
+    asks_approximate_saturation_first() && allow_sparse_branches(eltype(grid)) ?
+        first_look_at_stability(i, j, k, grid, buoyancy, T, qᵛᵉ) : moist_stability_state(i, j, k, grid, buoyancy, T, qᵛᵉ)
+
+# What a face needs from a cell if the air there is surely unsaturated, and where to find the rest if it isn't. `excess` is how
+# much nonprecipitating water there is at most, less 99 % of the approximate saturation.
+struct FirstLook{FT, G, B, F, Q}
+    lnθᵨ :: FT
+    excess :: FT
+    i :: Int
+    j :: Int
+    k :: Int
+    grid :: G
+    buoyancy :: B
+    T :: F
+    qᵛᵉ :: Q
+end
+
+@inline function first_look_at_stability(i, j, k, grid, buoyancy, T, qᵛᵉ)
+    constants = buoyancy.thermodynamic_constants
+    Tᵢ, p, ρ, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
+    lnθᵨ = log(density_potential_temperature(Tᵢ, p, q, standard_pressure(buoyancy.dynamics), constants))
+    # (what falls is subtracted again, so its rounding counts against a small saturation, too: a ten-thousandth of its parts is far more)
+    qᵖ, parts = approximate_precipitating_mass_fraction(i, j, k, grid, buoyancy.microphysics, buoyancy.microphysical_fields, ρ)
+    qʷ = q.vapor + q.liquid + q.ice - qᵖ + convert(typeof(Tᵢ), 1e-4) * parts
+    ρᵗʰ = thermodynamic_state_density(i, j, k, buoyancy.dynamics, Tᵢ, q, constants)
+    equilibrium = microphysics_phase_equilibrium(buoyancy.microphysics)
+    excess = qʷ - convert(typeof(Tᵢ), 1 - 10APPROXIMATE_SATURATION_ERROR) * approximate_saturation_specific_humidity(Tᵢ, ρᵗʰ, constants, equilibrium)
+    return FirstLook(lnθᵨ, excess, i, j, k, grid, buoyancy, T, qᵛᵉ)
+end
+
+@inline exact_stability_state(s::FirstLook) =
+    merge(moist_stability_state(s.i, s.j, s.k, s.grid, s.buoyancy, s.T, s.qᵛᵉ), (; s.lnθᵨ))
+
+@inline function face_static_stability(s⁻::FirstLook, s⁺::FirstLook, Δz⁻¹ᶠ, ss::MoistStaticStability, buoyancy)
+    # The margin of 1 % is ten times the error of the approximate saturation. NaN isn't below zero, so the exact way decides
+    if s⁻.excess + s⁺.excess < 0
+        return buoyancy.thermodynamic_constants.gravitational_acceleration * ((s⁺.lnθᵨ - s⁻.lnθᵨ) * Δz⁻¹ᶠ)
+    end
+    return face_static_stability(exact_stability_state(s⁻), exact_stability_state(s⁺), Δz⁻¹ᶠ, ss, buoyancy)
+end
+
+@inline function moist_stability_state(i, j, k, grid, buoyancy, T, qᵛᵉ)
     Tᵢ, p, _, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
     pˢᵗ = standard_pressure(buoyancy.dynamics)
     lnθᵨ = log(density_potential_temperature(Tᵢ, p, q, pˢᵗ, buoyancy.thermodynamic_constants))
@@ -188,7 +234,7 @@ end
 end
 
 @inline function saturated_static_stabilityᶜᶜᶠ(i, j, k, grid, buoyancy, T, qᵛᵉ)
-    s⁻ = cell_stability_state(i, j, k-1, grid, MoistStaticStability(), buoyancy, T, qᵛᵉ)
-    s⁺ = cell_stability_state(i, j, k,   grid, MoistStaticStability(), buoyancy, T, qᵛᵉ)
+    s⁻ = moist_stability_state(i, j, k-1, grid, buoyancy, T, qᵛᵉ)
+    s⁺ = moist_stability_state(i, j, k,   grid, buoyancy, T, qᵛᵉ)
     return saturated_static_stability_from_states(s⁻, s⁺, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), buoyancy)
 end

@@ -50,8 +50,8 @@ TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendenc
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=()) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage)
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=(), behind_z=()) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage, behind_z)
 
 function compute_closure_fields_and_halos!(model)
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
@@ -62,9 +62,10 @@ function compute_closure_fields_and_halos!(model)
 end
 
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
-# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`.
+# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`. `behind_z` are launches of that stage which
+# go behind the tendency of the vertical momentum, in one launch with it if the compiler can prove that this changes nothing.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                  compute_tendencies, left_to_stage = ())
+                                  compute_tendencies, left_to_stage = (), behind_z = ())
     fix_negative_moisture!(model)  # fix negative moisture from advection
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -91,7 +92,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # bounds-preserving limiter — before the tendencies that consume it.
     @apply_regionally update_advection!(model.advection, model)
 
-    compute_tendencies && compute_tendencies!(model, callbacks)
+    compute_tendencies && compute_tendencies!(model, callbacks; behind_z)
 
     :tracer_density in left_to_stage || tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
@@ -630,10 +631,10 @@ end
         update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰₁, T, constants)
 end
 
-function compute_tendencies!(model::AtmosphereModel, callbacks=[])
+function compute_tendencies!(model::AtmosphereModel, callbacks=[]; behind_z=())
     # The closure's sources are the last that a scalar's tendency gets, so they come behind the callbacks if there are any
     sources, called = adds_sources_with_tendencies(model), any(callback -> callback.callsite isa TendencyCallsite, callbacks)
-    @apply_regionally launch_compute_tendencies!(model, sources && !called)
+    @apply_regionally launch_compute_tendencies!(model, sources && !called, behind_z)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)
@@ -644,8 +645,8 @@ function compute_tendencies!(model::AtmosphereModel, callbacks=[])
 end
 
 # The tendency kernels, launched region by region; the callbacks run once on the whole model.
-# `sources_with_heat`: whether the closure's sources go into the launch of the thermodynamic tendency
-function launch_compute_tendencies!(model, sources_with_heat = false)
+# `sources_with_heat`: whether the closure's sources go into the launch of the thermodynamic tendency. `behind_z`: see `compute_momentum_tendencies!`
+function launch_compute_tendencies!(model, sources_with_heat = false, behind_z = ())
     grid = model.grid
     arch = grid.architecture
 
@@ -660,7 +661,7 @@ function launch_compute_tendencies!(model, sources_with_heat = false)
     ##### Momentum tendencies (skip for kinematic dynamics)
     #####
 
-    compute_momentum_tendencies!(model, model_fields)
+    compute_momentum_tendencies!(model, model_fields; behind_z)
 
     advecting_velocities = transport_velocities(model)
 

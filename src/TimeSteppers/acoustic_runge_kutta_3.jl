@@ -807,12 +807,37 @@ function stage_replaces_tracers(model)
     return !any(conditions_read_tracers, values(prognostic_fields(model))) && !OceananigansUtils.switched_off("F129a")
 end
 
-# Whether the halos in x and y that no cell reads from its neighbors can wait for the end of the step. In between they hold old numbers, and NaN in
-# the tests (`SPOIL_UNREAD`): there a new kernel that reads them shows. Not with callbacks, forcings or boundary conditions that we don't know, and not beside walls, other ranks and other regions. Listing `F155`
-# in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
+# Whether the halos in x and y that no cell reads from its neighbors can wait for the end of the step. In between they hold old numbers. Not with
+# callbacks, forcings or boundary conditions that we don't know, nor with a microphysics or a closure that has a part from elsewhere, whose kernels may
+# read them, and not beside walls, other ranks and other regions. Listing `F155` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
 leaves_halos_unread(model, callbacks) =
     !OceananigansUtils.switched_off("F155") && wraps_around_itself(model.grid) && runs_only_known_code(model, callbacks) &&
+    !has_foreign_part(typeof(model.microphysics)) && !has_foreign_part(typeof(model.closure)) &&
     !isnothing(AtmosphereModels.fields_without_halos(model.closure_fields, model.closure))
+
+# In the first step that a model takes in this process they hold NaN, so that a run with a kernel that reads them all the same ends at once.
+# The clocks are known by their identity.
+const CLOCKS_THAT_HAVE_RUN = Set{UInt}()
+
+function takes_its_first_step!(model)
+    clock = objectid(model.clock)
+    clock in CLOCKS_THAT_HAVE_RUN && return false
+    push!(CLOCKS_THAT_HAVE_RUN, clock)
+    return true
+end
+
+# Whether something of type `T` has a part that neither Julia, Oceananigans nor this package defines, or of which the type doesn't say what it is
+function has_foreign_part(T, seen)
+    (T === Union{} || T in seen) && return false
+    push!(seen, T)
+    T isa Union && return has_foreign_part(T.a, seen) || has_foreign_part(T.b, seen)
+    T isa DataType && isconcretetype(T) || return true
+    T <: AbstractArray && return has_foreign_part(eltype(T), seen)
+    Base.moduleroot(parentmodule(T)) in (Core, Base, Oceananigans, Base.moduleroot(@__MODULE__)) || return true
+    return any(part -> has_foreign_part(part, seen), fieldtypes(T)) || any(part -> part isa Type && has_foreign_part(part, seen), T.parameters)
+end
+
+@generated has_foreign_part(::Type{T}) where T = has_foreign_part(T, Base.IdSet{Any}())
 
 sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top, bcs.immersed)
 
@@ -846,7 +871,7 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
 
     left_to_stage = ((stage_replaces_tracers(model) ? (:tracer_density,) : ())...,
                      (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...,
-                     (leaves_halos_unread(model, callbacks) ? (:unread_halos,) : ())...)
+                     (leaves_halos_unread(model, callbacks) ? (:unread_halos, (takes_its_first_step!(model) ? (:spoiled_halos,) : ())...) : ())...)
 
     tick_stage!(model.clock, β₁ * Δt)
     AtmosphereModels.update_atmosphere_state!(AtmosphereModels.update_radiation!, model, callbacks;

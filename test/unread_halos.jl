@@ -113,6 +113,25 @@ end
     end
 end
 
+# A scheme from elsewhere that spreads the moisture horizontally, from densities in the halos
+struct SpreadsMoisture end
+struct ForeignLength <: Breeze.TurbulenceClosures.AbstractMixingLength end
+Breeze.TurbulenceClosures.convert_eltype(::Type, length::ForeignLength) = length
+
+@testset "The first step of a model holds NaN there, and a foreign part switches the rule off" begin
+    model = turbulent_bubble()
+    @test Breeze.TimeSteppers.takes_its_first_step!(model) && !Breeze.TimeSteppers.takes_its_first_step!(model)
+    @test Breeze.TimeSteppers.takes_its_first_step!(turbulent_bubble())
+
+    foreign(x) = Breeze.TimeSteppers.has_foreign_part(typeof(x))
+    known = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
+    @test !foreign(model.microphysics) && !foreign(model.closure) && !foreign(nothing)
+    @test !foreign(BulkMicrophysics(known, nothing, nothing, nothing))
+    @test foreign(BulkMicrophysics(known, nothing, SpreadsMoisture(), nothing))
+    @test foreign(TKEBasedTurbulenceClosure(FT; mixing_length = ForeignLength()))
+    @test foreign((x -> x,)) && foreign(Any[1])
+end
+
 @testset "Where somebody else could read them, all halos are filled" begin
     model = turbulent_bubble()
     seen = Ref(0)

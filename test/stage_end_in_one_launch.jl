@@ -7,7 +7,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, SplitExplicitTimeDiscretization,
-                                    NoDivergenceDamping, DirectDivergenceDamping, ends_in_one_launch, starts_in_one_launch,
+                                    NoDivergenceDamping, DirectDivergenceDamping, UpperSponge, ends_in_one_launch, starts_in_one_launch,
                                     known_start, sums_beside
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, materialize_terrain!
 using Breeze.TimeSteppers: TimeSteppers, AcousticRungeKutta3
@@ -23,13 +23,14 @@ constants = ThermodynamicConstants(FT)
 implicit_weno(; kw...) = WENO(FT; time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//100)), kw...)
 
 # A moist bubble in shear, with an updraft that reaches all of the split vertical advection
-function moist_bubble(topology; size = (12, 10, 8), z = (0, 4kilometers), damping = nothing, advection = implicit_weno, substeps = nothing)
+function moist_bubble(topology; size = (12, 10, 8), z = (0, 4kilometers), damping = nothing, advection = implicit_weno, substeps = nothing,
+                      sponge = nothing, reference = (; reference_potential_temperature = 300))
     grid = RectilinearGrid(default_arch, FT; size = map(first, filter(p -> last(p) !== Flat, collect(zip(size, topology)))) |> Tuple,
                            halo = Tuple(5 for T in topology if T !== Flat), z,
                            (name => (-6kilometers, 6kilometers) for (name, T) in zip((:x, :y), topology) if T !== Flat)..., topology)
     z isa Tuple || materialize_terrain!(grid, topology[2] === Flat ? x -> 400exp(-x^2 / 2000^2) : (x, y) -> 400exp(-(x^2 + y^2) / 2000^2))
-    options = (; (name => value for (name, value) in pairs((; damping, substeps)) if !isnothing(value))...)
-    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; options...); reference_potential_temperature = 300),
+    options = (; (name => value for (name, value) in pairs((; damping, substeps, sponge)) if !isnothing(value))...)
+    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; options...); reference...),
                             microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()), tracers = :ρc,
                             momentum_advection = advection(), scalar_advection = advection())
     bubble(x, y, z) = exp(-(x^2 + y^2 + (z - 1500)^2) / 1500^2)
@@ -212,6 +213,15 @@ end
         end
     end
 
+    # Two more kernels of the slow tendency, and more that it reads
+    @testset "Same bits $name" for (name, options) in
+            (("with a sponge", (; sponge = UpperSponge(damping_rate = 1/100, depth = 2000))), ("without a reference state", (; reference = (; reference_state = nothing))))
+        model = moist_bubble(topology; options...)
+        @test begins(model)
+        found, plain = after_steps(model, 3), after_steps(moist_bubble(topology), 3)
+        @test same_bits(found, without(() -> after_steps(moist_bubble(topology; options...), 3))) && !same_bits(found, plain)
+    end
+
     # Nothing begins the next step: its first stage, or that of a model that is built from what is saved here, needs the tendencies
     @testset "The tendencies that a step leaves behind" begin
         tendencies(model) = (after_steps(model, 3); map(G -> Array(interior(G)), values(model.timestepper.Gⁿ)))
@@ -241,9 +251,11 @@ end
     end
 
     # A callback may read or change the tendency of ρw, so it has to find it
-    @testset "A callback behind the tendencies" begin
-        pushes(model) = (parent(model.timestepper.Gⁿ.ρw) .+= FT(1//100); nothing)
-        callbacks = [Callback(pushes, IterationInterval(1); callsite = Oceananigans.TendencyCallsite())]
+    @testset "A callback $place" for (place, callsite, pushed_field) in
+            (("behind the tendencies", Oceananigans.TendencyCallsite(), model -> model.timestepper.Gⁿ.ρw),
+             ("before the tendencies", Oceananigans.UpdateStateCallsite(), model -> model.momentum.ρw))
+        pushes(model) = (interior(pushed_field(model)) .+= FT(1//100); nothing)
+        callbacks = [Callback(pushes, IterationInterval(1); callsite)]
         steps(model; kw...) = (foreach(_ -> time_step!(model, 3; kw...), 1:2); after_steps(model, 0))
         model = moist_bubble(topology)
         @test !begins(model, callbacks)

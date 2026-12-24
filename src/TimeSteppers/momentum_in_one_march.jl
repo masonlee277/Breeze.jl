@@ -12,9 +12,10 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, Centered, excee
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: Bounded, Periodic, XYRegularRG, topology
 using Oceananigans.Operators: Δz⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ
-using Oceananigans.Solvers: can_march_columns, march_columns!, marches_columns
+using Oceananigans.Solvers: AsksOnceAColumn, can_march_columns, march_columns!, marches_columns
 using Oceananigans.TimeSteppers: time_discretization
-using Breeze.AtmosphereModels: DensityWeightedColumns, DensityWeightedImplicitOperator, DensityWeightedImplicitSolver, boundary_condition_args,
+using Oceananigans.Utils: reciprocal_is_exact
+using Breeze.AtmosphereModels: CheckedDensity, DensityWeightedColumns, DensityWeightedImplicitOperator, DensityWeightedImplicitSolver, boundary_condition_args,
                                face_densities, prepare_cow_write!
 using Breeze.CompressibleEquations: ColumnBatch, builds_scalar_tendencies_before_loop, ends_in_one_launch, field_data,
                                     implicit_step_arguments, implicit_step_column
@@ -36,7 +37,13 @@ averages_two_velocities(::Centered{1}) = true
     return exceeds_explicit_limit(wᵐᵃˣ, Δz⁻¹ * (1 + 8eps(Δz⁻¹)), discretization)
 end
 
-# The same systems without implicit advection. All of them get the density from here, so that a kernel sees that it is the same one
+# The rows of the march divide by the density of a cell, or by the mean of two, without asking for its range. So the question does
+@inline is_checked(i, j, k, density) = @inbounds reciprocal_is_exact(density[i, j, k])
+@inline march_differs(i, j, k, grid, w, discretization, density) =
+    advection_of_momentum_may_be_implicit(i, j, k, grid, w, discretization) | !(is_checked(i, j, k - 1, density) & is_checked(i, j, k, density))
+
+# The same systems without implicit advection, and with rows without masks (`AsksOnceAColumn`: the march notices a zero entry whose sign matters).
+# All of them get the density from here, so that a kernel sees that it is the same one
 # (the tenth argument is the advection, see `implicit_step_arguments`)
 struct WithoutImplicitAdvection{D} <: Function
     density :: D
@@ -45,7 +52,7 @@ end
 Adapt.@adapt_structure WithoutImplicitAdvection
 
 @inline (without::WithoutImplicitAdvection)(columns::DensityWeightedColumns) =
-    DensityWeightedColumns(columns.f, columns.p, Base.setindex(columns.args, DensityWeightedImplicitOperator(nothing, without.density), 10))
+    DensityWeightedColumns(columns.f, columns.p, Base.setindex(columns.args, DensityWeightedImplicitOperator(AsksOnceAColumn(), CheckedDensity(without.density)), 10))
 
 # The solutions, the systems, and the arrays for the ratios and the velocities
 function march_of_momentum(model, Δt)
@@ -92,6 +99,6 @@ function march_momentum!(model, Δt)
     momentum, systems, arrays = march_of_momentum(model, Δt)
     (; advection, w) = first(systems.specific)
     march_columns!(momentum, systems, model.grid; arrays..., divisors = face_densities, arguments = (density,), simpler = WithoutImplicitAdvection(first(systems.specific).advection.density),
-                   differs = advection_of_momentum_may_be_implicit, question = (w, time_discretization(vertical_scheme(advection.scheme))))
+                   differs = march_differs, question = (w, time_discretization(vertical_scheme(advection.scheme)), advection.density))
     return nothing
 end

@@ -396,6 +396,7 @@ function __init__()
     AtmosphereModels.vmm_sel48_enabled!(parse_vmm_sel48_env())
 
     !precompiling && Oceananigans.Utils.switched_on("F140") && @eval CompressibleEquations shares_sweep_without_advection() = true
+    !precompiling && Oceananigans.Utils.switched_on("F203") && @eval CompressibleEquations leaves_out_absent_base_fluxes() = true
     !precompiling && Oceananigans.Utils.switched_on("F136") && @eval Microphysics.PredictedParticleProperties clears_leftovers() = true
 
     # Redefining a function recompiles its callers, which packages can't do while they are precompiled

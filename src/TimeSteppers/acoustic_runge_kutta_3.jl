@@ -699,6 +699,12 @@ function advance_cow_slots!(model)
             prepare_cow_write!(field; overwrite_mode = :full_interior)
         end
     end
+
+    # (as `AtmosphereModels.take_tracer_densities!` does at the end of the step)
+    densities = tracers_of_step_start(model)
+    if AtmosphereModels.computes_tracer_densities(model, densities)
+        foreach(AtmosphereModels.exchange_memory!, values(model.tracers), densities)
+    end
     return nothing
 end
 
@@ -882,6 +888,13 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
     return nothing
 end
 
+# The tracers at the start of a step, which nobody reads after its last stage: `store_initial_state!` takes the next ones
+function tracers_of_step_start(model)
+    model.timestepper isa AcousticRungeKutta3 && !isempty(model.tracers) || return nothing
+    U⁰ = model.timestepper.U⁰
+    return map(name -> U⁰[name], keys(model.tracers))
+end
+
 # Finish an outer step of an `AcousticTimeStepper` after its last stage: land the clock on
 # `tⁿ⁺¹`, step the closure prognostics, rebuild the tendencies stage 1 of the next step uses,
 # apply the once-per-step microphysics update, and advect particles. `left_to_stage`: what the last
@@ -901,7 +914,8 @@ function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks, left_to_
     # Forwarding the callbacks through microphysics_model_update! would fix this and let the pass
     # always be skipped.
     skip_tendencies = skip_pre_microphysics_tendencies(model.microphysics, Δt, callbacks)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; compute_tendencies = !skip_tendencies, left_to_stage)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; compute_tendencies = !skip_tendencies, left_to_stage,
+                                                            spare_tracers = tracers_of_step_start(model))
 
     # Apply the operator-split microphysics update exactly once per step, on the post-RK
     # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.

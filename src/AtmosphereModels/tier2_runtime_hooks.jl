@@ -150,6 +150,12 @@ end
 same_memory(field, copy) = getfield(Utils, :active_data)(parent(field)) === getfield(Utils, :active_data)(parent(copy))
 same_memory(field, ::Nothing) = false
 
+# Two fields that can take each other's memory (`exchange_memory!`), and that don't have the same one now
+have_two_memories(field, copy) = isdefined(Utils, :exchange_memory!) && getfield(Utils, :can_exchange_memory)(parent(field), parent(copy)) &&
+                                 !same_memory(field, copy)
+
+exchange_memory!(field, copy) = (getfield(Utils, :exchange_memory!)(parent(field), parent(copy)); nothing)
+
 function cow_pair_scalar_field(field::Field)
     if !(field.data isa StaticStridesOffsetArray)
         initial_field = with_gpu_field_layout(:default; compressed = false) do

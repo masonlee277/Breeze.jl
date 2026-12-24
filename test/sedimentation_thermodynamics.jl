@@ -329,5 +329,28 @@ end
             imp_scale = max(maximum(abs, Δφ_ref), one(FT))
             @test isapprox(Δφ_sparse, Δφ_ref; atol=100eps(FT) * imp_scale, rtol=100eps(FT))
         end
+
+        # 4. A second condensate that falls at the speed of the first one, with something of it in one level or in none:
+        # asking first whether it is there leaves every bit as it is
+        rider_humidity = CenterField(grid)
+        rider(rides) = AM.SedimentingCondensate(condensate.velocity, rider_humidity, condensate.density,
+                                                condensate.liquid_fraction, condensate.advection, Val(rides))
+        tendency(rides, k) = @allowscalar AM.sedimentation_tendency(
+            1, 1, k, grid, (condensate, rider(rides)), wᵗ, model.formulation, model.dynamics, model.thermodynamic_constants,
+            model.microphysics, model.microphysical_fields, AM.specific_prognostic_moisture(model), model.temperature)
+        is_present(k) = @allowscalar AM.is_present(1, 1, k, grid, rider(true), Val(true), AM.explicit_condensate_mass_fluxes)
+
+        without = [tendency(false, k) for k in 1:Nz]
+        different = 0
+        for occupied in 0:Nz, value in (FT(1e-3), FT(NaN)), zeros in (zero(FT), -zero(FT))
+            fill!(rider_humidity, zeros)
+            occupied > 0 && (@allowscalar rider_humidity[1, 1, occupied] = value)
+            always = [tendency(false, k) for k in 1:Nz]
+            asked = [tendency(true, k) for k in 1:Nz]
+            @test all(asked .=== always)
+            @test [is_present(k) for k in 1:Nz] == [occupied > 0 && abs(k - occupied) <= 3 for k in 1:Nz]
+            different += count(always .!== without)
+        end
+        @test different > 4Nz
     end
 end

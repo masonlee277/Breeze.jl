@@ -86,8 +86,11 @@ TimeSteppers.remembers_fields(model::AtmosphereModel) = any(remembers_fields, va
 function run_callbacks!(callbacks, Callsite, model)
     for callback in callbacks
         callback.callsite isa Callsite || continue
-        callback(model)
-        may_write_fields(callback) && fields_were_written!(model)
+        try
+            callback(model)
+        finally      # a callback that ends with an error may have written, too
+            may_write_fields(callback) && fields_were_written!(model)
+        end
     end
     return nothing
 end

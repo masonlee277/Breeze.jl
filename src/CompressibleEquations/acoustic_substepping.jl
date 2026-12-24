@@ -4217,6 +4217,7 @@ the accumulated perturbations is rounded with the round-off treatment `rounding`
 """
 function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stage, Uᴸ, advection, rounding;
                                     refresh_velocities_and_halos = true,
+                                    stage_end_momentum = model.momentum,
                                     no_rewind = Val(false),
                                     implicit_advection_base = nothing,
                                     linearize = Val(false),
@@ -4305,7 +4306,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     prepare_cow_write!(model.dynamics.dry_density)
     recovery = (:xyz, _recover_full_state!,
                 model.dynamics.dry_density, ρᵡ,
-                model.momentum,
+                stage_end_momentum,
                 density_after(Nτ, substepper, stage),
                 substepper.density_potential_temperature_perturbation,
                 damped(substepper.momentum_perturbation.u),

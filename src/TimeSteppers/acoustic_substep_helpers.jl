@@ -465,13 +465,14 @@ postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ) = implici
 # remainder of adaptive implicit vertical advection with implicit closure diffusion in one
 # tridiagonal system, the operator split WRF and CM1 use. The advecting velocity must be the one
 # the field's slow tendency was built with (the stage-entry predictor velocities).
-implicit_substep!(model, Δt_stage) =
-    @apply_regionally implicit_substep!(model, model.timestepper.implicit_solver, Δt_stage)
+# With `marches`, the momenta are in `borrowed_momentum`, and their solve computes the velocities, too.
+implicit_substep!(model, Δt_stage, marches = Val(false)) =
+    @apply_regionally implicit_substep!(model, model.timestepper.implicit_solver, Δt_stage, marches)
 
 # No implicit solver ⇒ nothing in the model is vertically implicit.
-implicit_substep!(model, ::Nothing, Δt_stage) = nothing
+implicit_substep!(model, ::Nothing, Δt_stage, marches) = nothing
 
-function implicit_substep!(model, implicit_solver, Δt_stage)
+function implicit_substep!(model, implicit_solver, Δt_stage, marches)
     # Momentum and the thermodynamic variable are continuity-density-weighted (ρu = ρᵈ u, ρθ = ρᵈ θ).
     # Frozen stage-entry (w, ρᵈ), so the explicit and implicit halves partition one transport.
     w, ρᵈ = advecting_state(model)
@@ -500,6 +501,10 @@ function implicit_substep!(model, implicit_solver, Δt_stage)
                 (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities))
 
     scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
+    if marches isa Val{true}
+        march_momentum!(model, requests[1:3], implicit_solver, scratch, Δt, ρᵈ)
+        requests = requests[4:4]
+    end
     implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,
                              model.clock, fields(model), Δt, ρᵈ)
 

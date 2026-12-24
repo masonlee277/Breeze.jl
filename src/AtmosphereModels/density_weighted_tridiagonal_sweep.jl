@@ -528,6 +528,8 @@ end
 
 Adapt.@adapt_structure DensityWeightedColumns
 
+Solvers.with_right_hand_side(columns::DensityWeightedColumns, f) = DensityWeightedColumns(f, columns.p, columns.args)
+
 # The arguments are those of Oceananigans' implicit diffusion, with a `DensityWeightedImplicitOperator` as the advection scheme
 const lower_diagonal = VerticallyImplicitDiffusionLowerDiagonal()
 

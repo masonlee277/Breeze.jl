@@ -362,6 +362,11 @@ end
 
 StageStart(initial, current, from_initial, Δt) = StageStart(initial, current, from_initial, Δt, nothing)
 
+# In place of `from_initial`: load both values and choose one, see `load_one_of`
+struct ChoiceOfValue
+    first :: Bool
+end
+
 # `from_initial` and `Δt` are adapted too: under Reactant both are traced numbers
 # that the kernel adaptor must convert.
 Adapt.adapt_structure(to, s::StageStart) =
@@ -378,9 +383,10 @@ function StageStart(model, select)
     timestepper = model.timestepper
     grid = model.grid
     Δt = kernel_time_step(grid.architecture, grid, stage_time_step(timestepper, model.clock))
+    from_initial = stage_starts_from_initial_state(timestepper, model.clock)
     return StageStart(select_fields(select, initial_state_fields(timestepper, model)),
                       select(prognostic_fields(model)),
-                      stage_starts_from_initial_state(timestepper, model.clock),
+                      Utils.switched_off("F167b") ? ChoiceOfValue(from_initial) : from_initial,
                       Δt,
                       select_fields(select, separate_stage_tendencies(timestepper, model)))
 end
@@ -393,11 +399,14 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The value at `(i, j, k)` of the field `name` at the state the coming stage starts from.
 """
-@inline function stage_start_value(i, j, k, s::StageStart, ::Val{name}) where name
-    @inbounds initial = getproperty(s.initial, name)[i, j, k]
-    @inbounds current = getproperty(s.current, name)[i, j, k]
-    return ifelse(s.from_initial, initial, current)
-end
+@inline stage_start_value(i, j, k, s::StageStart, ::Val{name}) where name =
+    load_one_of(s.from_initial, getproperty(s.initial, name), getproperty(s.current, name), i, j, k)
+
+# With arrays of the same type the kernel chooses where to load from. If it chose between two values, it would load one of them for nothing
+# wherever it needs the other one anyway. Listing `F167b` in the environment variable `AEOLUS_INFRA_DISABLE` turns this off.
+@inline load_one_of(first::Bool, a::A, b::A, i, j, k) where A = @inbounds ifelse(first, a, b)[i, j, k]
+@inline load_one_of(first, a, b, i, j, k) = @inbounds ifelse(first, a[i, j, k], b[i, j, k])
+@inline load_one_of(first::ChoiceOfValue, a, b, i, j, k) = @inbounds ifelse(first.first, a[i, j, k], b[i, j, k])
 
 # No stage starts from the step-start fields: one load, and no second set of arrays in the kernel.
 @inline stage_start_value(i, j, k, s::StageStart{Nothing}, ::Val{name}) where name =

@@ -3,7 +3,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Test
 
 using Breeze
-using Breeze.AtmosphereModels: StageStart, accumulated_tendency, patankar_fraction, patankar_sink_fraction,
+using Breeze.AtmosphereModels: ChoiceOfValue, StageStart, stage_start_value, accumulated_tendency, patankar_fraction, patankar_sink_fraction,
                                 sequential_sink_fractions, stage_interval_is_known, stage_remainder
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions,
                              LiquidIcePotentialTemperatureState, LiquidIceDensityState,
@@ -164,6 +164,12 @@ end
     from_initial = StageStart(initial, fields, true, Δt)
     @test stage_remainder(1, 1, 1, G, from_initial, Val(:c)) ≈ 3
     @test patankar_sink_fraction(1, 1, 1, G, from_initial, Val(:c), FT(0.3)) ≈ FT(2 / 3)
+
+    # The value is the same whether the kernel chooses where to load from or between two values, and also with arrays of two types.
+    other_type = (; c = view(fill(FT(4), 1, 1, 1), :, :, :))
+    for start in (initial, other_type), first in (true, false), choice in (first, ChoiceOfValue(first))
+        @test stage_start_value(1, 1, 1, StageStart(start, fields, choice, Δt), Val(:c)) === (first ? FT(4) : FT(2))
+    end
 
     # A time stepper with no stage that starts from the step-start state holds no such fields.
     current_only = StageStart(nothing, fields, false, Δt)

@@ -16,7 +16,7 @@ using Oceananigans.Grids: halo_size, topology, wraps_around_itself, horizontally
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
-using Oceananigans.TimeSteppers: TimeSteppers, Clock, fields_were_written!, may_write_fields, remembers_fields
+using Oceananigans.TimeSteppers: TimeSteppers, Clock, fields_were_written!, left_something, may_write_fields, remembers_fields
 using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormulation,
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
@@ -72,7 +72,15 @@ end
 
 # What a scheme remembers about the microphysical fields from one stage to the next, it forgets here. It has to lie among them:
 # what a time stepper or an advection scheme remembered would stay, so whoever adds such a thing also adds it to these two lines
-TimeSteppers.fields_were_written!(model::AtmosphereModel) = foreach(fields_were_written!, values(model.microphysical_fields))
+function TimeSteppers.fields_were_written!(model::AtmosphereModel)
+    left_something(last_step_of(model.timestepper)) &&
+        throw(ArgumentError("The last time step left fields to the next one that depend on what has been written since. Call " *
+                            "Oceananigans.TimeSteppers.complete_fields!(model) before writing into a field inside of only_steps_write_fields."))
+    return foreach(fields_were_written!, values(model.microphysical_fields))
+end
+
+# The `Oceananigans.TimeSteppers.LastStep` of a time stepper that has one
+last_step_of(timestepper) = nothing
 TimeSteppers.remembers_fields(model::AtmosphereModel) = any(remembers_fields, values(model.microphysical_fields))
 
 function run_callbacks!(callbacks, Callsite, model)

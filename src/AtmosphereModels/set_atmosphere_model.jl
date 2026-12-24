@@ -3,7 +3,7 @@ using Oceananigans.BoundaryConditions: fill_halo_regions!
 # TODO: Oceananigans should make these public and move them out of the ocean model module
 using Oceananigans.Models.HydrostaticFreeSurfaceModels: intrinsic_coordinate_grid,
                                                         set_from_extrinsic_velocities!
-using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.TimeSteppers: complete_fields!, update_state!
 using Oceananigans.TurbulenceClosures: initialize_closure_fields!
 
 using .Diagnostics: SaturationSpecificHumidity
@@ -255,6 +255,7 @@ Variables are set via keyword arguments. Supported variables include:
 """
 function Fields.set!(model::AtmosphereModel; time=nothing, enforce_mass_conservation=true,
                      compute_reference_state=false, balancer=false, intrinsic_velocities=false, kw...)
+    complete_fields!(model)
     if !isnothing(time)
         model.clock.time = time
     end

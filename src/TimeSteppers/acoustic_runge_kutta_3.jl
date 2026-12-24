@@ -25,9 +25,13 @@ using Oceananigans.Utils: Utils as OceananigansUtils, GraphCache, execute_captur
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
     LastStep,
+    complete_fields!,
     continues!,
     fields_were_written!,
     finish_step!,
+    left_something,
+    nothing_is_left!,
+    only_steps_write_fields,
     next_time,
     tick_stage!,
     update_state!,
@@ -57,6 +61,7 @@ using Breeze.CompressibleEquations:
     WickerSkamarock3,
     stage_fractions,
     acoustic_rk3_substep_loop!,
+    compute_dry_mass_fraction!,
     starts_in_one_launch,
     vertical_start_launches,
     prepare_acoustic_cache!,
@@ -311,7 +316,7 @@ scalar update, and `callbacks` with a `TendencyCallsite` fire again on them. The
 of the momentum hold something else by then: the stage has used their memory.
 """
 function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ();
-                               no_rewind = Val(false), begun = Val(false))
+                               no_rewind = Val(false), begun = Val(false), takes_over = Val(false))
     ts = model.timestepper
     substepper = ts.substepper
     U⁰ = stage_start_state(ts, model)
@@ -353,7 +358,8 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     marches = marches_momentum(model, callbacks)
     stage_end_momentum = marches ? borrowed_momentum(substepper) : model.momentum
     acoustic_rk3_substep_loop!(model, substepper, Δt, β, U⁰, θ_advection, acoustic_loop_rounding(ts, rounding); stage_end_momentum,
-                               solves_compute_velocities = marches, refresh_velocities_and_halos, no_rewind, implicit_advection_base, linearize, begun)
+                               solves_compute_velocities = marches, refresh_velocities_and_halos, no_rewind, implicit_advection_base, linearize, begun,
+                               takes_over)
 
     # With `PostLoopScalarTendencies`, build the scalar tendencies now, with the transport
     # velocity this loop just averaged, and assemble the scalars' stage forcing from them
@@ -739,7 +745,7 @@ function next_step_stage_timestep(ts, clock, timestep, next_clock_time)
     return ifelse(isfinite(stage_timestep), stage_timestep, ts.β₁ * last_timestep)
 end
 
-function run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow = nothing)
+function run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow = nothing; between_steps...)
     if is_capturing_graph(arch)
         clock = model.clock
         post_eager_clock = clock_snapshot(clock)
@@ -748,7 +754,7 @@ function run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow =
         restore_cow_slots!(model, entry_cow)
         update_all_adaptive_timesteps!(values(model.advection), model)
         try
-            eager_acoustic_time_step!(model, timestep, ())
+            eager_acoustic_time_step!(model, timestep, (); between_steps...)
         finally
             restore_clock!(clock, post_eager_clock)
             restore_cow_slots!(model, post_eager_cow)
@@ -756,13 +762,13 @@ function run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow =
         end
     else
         without_graph_capture() do
-            eager_acoustic_time_step!(model, timestep, ())
+            eager_acoustic_time_step!(model, timestep, (); between_steps...)
         end
     end
     return nothing
 end
 
-function captured_acoustic_time_step!(model, timestep)
+function captured_acoustic_time_step!(model, timestep; between_steps...)
     clock = model.clock
     ts = model.timestepper
     grid = model.grid
@@ -783,10 +789,10 @@ function captured_acoustic_time_step!(model, timestep)
     end
 
     parity = (cow_parity(model), map(pair -> shares_memory(pair...) && map(AtmosphereModels.memory_number, pair), fields_and_copies(model)))
-    key = (timestep, entry_stage_timestep, final_stage_timestep, parity, model, ts.Gⁿ)
+    key = (timestep, entry_stage_timestep, final_stage_timestep, parity, model, ts.Gⁿ, values(between_steps))
 
     execute_captured!(ts.graph_cache, arch, key) do
-        run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow)
+        run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow; between_steps...)
     end
 
     if clock.iteration == entry_iteration
@@ -805,17 +811,42 @@ linearized acoustic substepping.
 function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, Δt; callbacks = ())
 
     ts = model.timestepper
-    continues!(ts.last_step, model) || fields_were_written!(model)      # before a recorded step is replayed
+    # Before a recorded step is replayed
+    goes_on = continues!(ts.last_step, model)
+    leaves = leaves_to_next_step(model, callbacks)
+    takes_over = goes_on && leaves && left_something(ts.last_step)
+    takes_over || complete_fields!(model)
+    goes_on || fields_were_written!(model)
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
     if !isnothing(ts.graph_cache) && model.clock.stage == 1 && is_autonomous_step(model, callbacks)
-        captured_acoustic_time_step!(model, Δt)
+        captured_acoustic_time_step!(model, Δt; takes_over, leaves)
     else
-        eager_acoustic_time_step!(model, Δt, callbacks)
+        eager_acoustic_time_step!(model, Δt, callbacks; takes_over, leaves)
     end
 
-    finish_step!(ts.last_step, model.clock)
+    finish_step!(ts.last_step, model.clock, leaves)
     return nothing
+end
+
+# What a step can leave to the next one, whose first stage then computes it in one launch with its start, as the other stages do. Between the
+# steps only `complete_fields!` knows that it is missing. So nobody may read or write fields there without calling it, and the step has to run only
+# code that we know. Listing `F227` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on.
+const LEFT_TO_NEXT_STEP = (:dry_mass_fraction, :transport_density_tendency)
+
+leaves_to_next_step(model, callbacks) =
+    OceananigansUtils.switched_on("F227") && only_steps_write_fields(model) && model.timestepper isa AcousticRungeKutta3 &&
+    starts_in_one_launch(model.timestepper.substepper, model) && runs_only_known_code(model, callbacks)
+
+AtmosphereModels.last_step_of(timestepper::AcousticRungeKutta3) = timestepper.last_step
+
+function OceananigansTimeSteppers.complete_fields!(model::CompressibleAcousticModel)
+    timestepper = model.timestepper
+    last_step = AtmosphereModels.last_step_of(timestepper)
+    left_something(last_step) || return nothing
+    compute_dry_mass_fraction!(model)
+    cache_transport_density_tendency!(timestepper.scalar_tendencies, timestepper.substepper, model)
+    return nothing_is_left!(last_step)
 end
 
 # Whether the next stage computes every tracer from `U⁰` and its tendency before anybody reads it, so that the tracers needn't be turned
@@ -880,7 +911,7 @@ begins_next_stage(model, callbacks) =
     !AtmosphereModels.has_flux_bc(model.momentum.ρw.boundary_conditions) &&
     :ρw ∉ AtmosphereModels.closure_tendency_names(model.closure) && !OceananigansUtils.switched_off("F179")
 
-function eager_acoustic_time_step!(model, Δt, callbacks)
+function eager_acoustic_time_step!(model, Δt, callbacks; takes_over = false, leaves = false)
     ts = model.timestepper
     β₁ = ts.β₁
     β₂ = ts.β₂
@@ -894,7 +925,7 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
     store_initial_state!(model)
 
     # Stage 1: U* = Uⁿ + (Δt/3) R(Uⁿ); U⁰ was just snapshotted from the live state (`no_rewind`).
-    acoustic_rk3_substep!(model, Δt, β₁, RoundToNearest(), callbacks; no_rewind = Val(true))
+    acoustic_rk3_substep!(model, Δt, β₁, RoundToNearest(), callbacks; no_rewind = Val(true), takes_over = Val(takes_over))
 
     left_to_stage = ((stage_replaces_tracers(model) ? (:tracer_density,) : ())...,
                      (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...,
@@ -922,7 +953,8 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
     # rounding reaches Uⁿ⁺¹, and only this stage takes the time stepper's round-off treatment.
     acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks; begun = Val(begins))
 
-    complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks, marches_momentum(model, callbacks) ? (:velocities,) : ())
+    complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks, ((marches_momentum(model, callbacks) ? (:velocities,) : ())...,
+                                                              (leaves ? LEFT_TO_NEXT_STEP : ())...))
 
     return nothing
 end
@@ -965,7 +997,7 @@ function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks, left_to_
     # tendency is the divergence of the mass flux the moisture tendencies were built with, total
     # density included. These tendencies are consumed by stage 1 of the next step, after
     # `freeze_linearization_state!` has reseeded the live field.
-    cache_transport_velocity!(model)
+    cache_transport_velocity!(model, left_to_stage)
 
     # Advect particles once per step, over the full Δt, with the velocity of the state
     # just refreshed to tⁿ⁺¹: Xⁿ⁺¹ = Xⁿ + Δt u(Xⁿ, tⁿ⁺¹) — consistent, but first order,

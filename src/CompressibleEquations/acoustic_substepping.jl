@@ -4350,7 +4350,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                                     no_rewind = Val(false),
                                     implicit_advection_base = nothing,
                                     linearize = Val(false),
-                                    begun = Val(false))
+                                    begun = Val(false),
+                                    takes_over = Val(false))
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -4381,11 +4382,12 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     #   Gˢρw = Gⁿρw − ∂z(pᴸ − pᵣ) − g (ρᴸ − ρᵣ)        (with reference state)
     #   Gˢρw = Gⁿρw − ∂z pᴸ − g ρᴸ                     (no reference state)
     # which the per-substep linearized acoustic forces add to.
-    # Where the stage starts in one launch, this is a part of it, and so is what `update_state!` has left to a stage after the first.
+    # Where the stage starts in one launch, this is a part of it, and so is what `update_state!` has left to a stage: always to one after
+    # the first, and to the first one if it `takes_over` from the last step.
     # (A stage that has begun doesn't ask again whether it may: `Gⁿ.ρw` holds the rewind now.)
     before = begun === Val(true) ? (transport_density_tendency_launch(substepper, model, averages),) :
              !starts_in_one_launch(substepper, model) ? () :
-             no_rewind === Val(true) ? (slow_vertical_momentum_tendency_launch(substepper, model, Δτ),) :
+             no_rewind === Val(true) && takes_over !== Val(true) ? (slow_vertical_momentum_tendency_launch(substepper, model, Δτ),) :
              (transport_density_tendency_launch(substepper, model, averages), slow_vertical_forcing_launches(substepper, model, Δτ)...)
     isempty(before) && @apply_regionally assemble_slow_vertical_momentum_tendency!(substepper, model, β_stage, Δτ)
 
@@ -4495,7 +4497,7 @@ has_fixed_heights(model) = true
 
 # Whether a stage starts in one launch, too: the slow tendency of the vertical momentum and the initial perturbations, which read the
 # same state. In a stage behind another one they take over what else is computed from this state, and `update_state!` leaves it to
-# them: the dry mass fraction and the transport density tendency. Between two steps nothing is left, as the state may change there.
+# them: the dry mass fraction and the transport density tendency. The first stage does so if the last step has left them.
 # Listing `F129b` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
 starts_in_one_launch(substepper, model) =
     ends_in_one_launch(substepper, model) && builds_scalar_tendencies_before_loop(model.timestepper) && !switched_off("F129b")

@@ -1,6 +1,7 @@
 using Oceananigans: Oceananigans, prognostic_fields, prognostic_state, restore_prognostic_state!
 
 function Oceananigans.prognostic_state(model::AtmosphereModel)
+    complete_fields!(model)
     return (clock          = prognostic_state(model.clock),
             particles      = prognostic_state(model.particles),
             fields         = prognostic_state(prognostic_fields(model)),
@@ -14,6 +15,7 @@ end
 timestepper_prognostic_state(timestepper, model) = prognostic_state(timestepper)
 
 function Oceananigans.restore_prognostic_state!(restored::AtmosphereModel, from)
+    complete_fields!(restored)
     fields_were_written!(restored)      # (also with the same time and iteration)
     restore_prognostic_state!(restored.clock, from.clock)
     restore_prognostic_state!(restored.particles, from.particles)

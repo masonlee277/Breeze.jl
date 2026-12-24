@@ -11,7 +11,7 @@ using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!, fill_halo_regi
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
                                        BoundaryCondition, Flux
 using Oceananigans.Fields: Field
-using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
+using Oceananigans.Grids: halo_size, topology, horizontally_extended_interior_kernel_parameters,
                           TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: getregion, launch!, launch_together!, joins_launches, switched_off, switched_on, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: getregion, join_backends, joins_launches, kernel_backend, launch!, launch_together!, with_accuracy, switched_off, switched_on, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -50,8 +50,8 @@ TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendenc
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=(), behind_z=()) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage, behind_z)
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=(), behind_z=(), spare_tracers=nothing) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage, behind_z, spare_tracers)
 
 function compute_closure_fields_and_halos!(model)
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
@@ -64,8 +64,10 @@ end
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
 # tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`. `behind_z` are launches of that stage which
 # go behind the tendency of the vertical momentum, in one launch with it if the compiler can prove that this changes nothing.
+# `spare_tracers` are fields like the tracers whose memory nobody needs any more. If there are some, the launch that converts the tracers to
+# specific values also computes the densities there that they are converted back to, and in the end both exchange their memory.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                  compute_tendencies, left_to_stage = (), behind_z = ())
+                                  compute_tendencies, left_to_stage = (), behind_z = (), spare_tracers = nothing)
     fix_negative_moisture!(model)  # fix negative moisture from advection
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -73,7 +75,10 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # and (when enabled) pressure before halo fills, batching `total_density` into the
     # auxiliary halo fill; then convert all tracers symmetrically over parent arrays.
     converted = converts_tracers_with_diagnosis(model)
-    compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true, convert_tracers = converted)
+    # (a callback may change the specific tracers, which then have to be converted back)
+    computes_densities = converted && !isnothing(spare_tracers) && isempty(callbacks) && all(map(have_two_memories, values(model.tracers), spare_tracers))
+    compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true, convert_tracers = converted,
+                                               spare_tracers = computes_densities ? spare_tracers : nothing)
     converted || tracer_density_to_specific!(model)
 
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
@@ -95,7 +100,11 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
 
     compute_tendencies && compute_tendencies!(model, callbacks; behind_z)
 
-    :tracer_density in left_to_stage || tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
+    if computes_densities
+        take_tracer_densities!(model, spare_tracers)
+    elseif :tracer_density ∉ left_to_stage
+        tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
+    end
 
     return nothing
 end
@@ -149,11 +158,27 @@ function converts_tracers_with_diagnosis(model)
     (isempty(model.tracers) || !switched_on("F188")) && return false
     grid = model.grid
     architecture(grid) === child_architecture(architecture(grid)) && is_periodic_horizontally(grid) || return false
-    return all(has_plain_boundaries, auxiliary_halo_fields(model, Val(true)))
+    return all(has_plain_boundaries, (auxiliary_halo_fields(model, Val(true))..., prognostic_fields(model)...))
 end
 
-has_plain_boundaries(field) = all(isnothing(bc) || bc.condition isa Union{Nothing, Number} for bc in sides(field.boundary_conditions))
+# (filling halos doesn't compute a flux)
+has_plain_boundaries(field) = all(isnothing(bc) || bc isa BoundaryCondition{<:Flux} || bc.condition isa Union{Nothing, Number}
+                                  for bc in sides(field.boundary_conditions))
 sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top)
+
+# The densities have been computed in `densities`, but for the halos. There they are the products of what both halos hold, as in
+# `tracer_specific_to_density!`.
+function take_tracer_densities!(model, densities)
+    grid = model.grid
+    (Nx, Ny, Nz), (Hx, Hy, Hz) = size(grid), halo_size(grid)
+    I, J, K = (1-Hx:0, Nx+1:Nx+Hx), (1-Hy:0, Ny+1:Ny+Hy), (1-Hz:0, Nz+1:Nz+Hz)
+    halos = (map(k -> KernelParameters(1-Hx:Nx+Hx, 1-Hy:Ny+Hy, k), K)...,
+             map(j -> KernelParameters(1-Hx:Nx+Hx, j, 1:Nz), J)...,
+             map(i -> KernelParameters(i, 1:Ny, 1:Nz), I)...)
+    launch!(grid.architecture, grid, halos, _tracer_densities!, densities, values(model.tracers), total_density(model.dynamics))
+    foreach(exchange_memory!, values(model.tracers), densities)
+    return nothing
+end
 
 function tracer_specific_to_density!(model::AtmosphereModel)
     isempty(model.tracers) && return nothing
@@ -308,6 +333,19 @@ end
     i, j, k = @index(Global, NTuple)
     ρ = @inbounds density[i, j, k]
     convert_tracers_to_specific!(i, j, k, ρ, tracers)
+end
+
+@inline compute_tracer_densities!(i, j, k, ρ, ::Tuple{}, ::Tuple{}) = nothing
+
+@inline function compute_tracer_densities!(i, j, k, ρ, densities::Tuple, tracers::Tuple)
+    @inbounds first(densities)[i, j, k] = first(tracers)[i, j, k] * ρ
+    return compute_tracer_densities!(i, j, k, ρ, Base.tail(densities), Base.tail(tracers))
+end
+
+@kernel function _tracer_densities!(densities, tracers, density)
+    i, j, k = @index(Global, NTuple)
+    ρ = @inbounds density[i, j, k]
+    compute_tracer_densities!(i, j, k, ρ, densities, tracers)
 end
 
 @kernel function _tracer_specific_to_density!(tracers, density)
@@ -529,31 +567,36 @@ end
 @inline total_density_halo_fields(dynamics, ::Val{false}) = ()
 @inline total_density_halo_fields(dynamics, ::Val{true}) = (total_density(dynamics),)
 
-function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel; compute_total_density = false, convert_tracers = false)
+function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel; compute_total_density = false, convert_tracers = false,
+                                                    spare_tracers = nothing)
     diagnose_ρ = (compute_total_density && needs_total_density_diagnosis(model.dynamics)) ? Val(true) : Val(false)
     flush = should_flush_p3_subfloor(model.microphysics) ? Val(true) : Val(false)
-    conversion = convert_tracers ? ((:xyz, _tracer_density_to_specific!, values(model.tracers), total_density(model.dynamics)),) : ()
-    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ, flush, conversion)
+    tracers = convert_tracers ? values(model.tracers) : ()
+    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ, flush, tracers, spare_tracers)
 end
 
-# `behind`: launches that read what this one computes in the same cell. They go into it if the compiler can prove that this changes nothing
 function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, specific_moisture,
                                                    formulation, dynamics, constants, microphysics,
                                                    μ_fields, moisture_density, diagnose_ρ, flush,
-                                                   sedimentation_mask, workgroup, behind = ())
-    diagnosis = (:xyz, _compute_auxiliary_thermodynamic_variables!,
-                 temperature, specific_moisture, formulation, dynamics, grid, constants,
+                                                   sedimentation_mask, workgroup, tracers = (), densities = nothing)
+    diagnosis = (temperature, specific_moisture, formulation, dynamics, grid, constants,
                  microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask)
-    if isempty(behind) || !isnothing(workgroup)
-        launch!(arch, grid, diagnosis...; workgroup)
-        foreach(launch -> launch!(arch, grid, launch...), behind)
+    joined = isempty(tracers) ? nothing : backends_of_diagnosis_and_tracers(arch, grid)
+    if !isnothing(joined)
+        launch!(arch, grid, :xyz, _diagnose_and_convert_tracers!, diagnosis..., tracers, densities, last(joined)...; workgroup)
     else
-        launch_together!(arch, grid, diagnosis, behind...)
+        launch!(arch, grid, :xyz, _compute_auxiliary_thermodynamic_variables!, diagnosis...; workgroup)
+        isempty(tracers) || launch!(arch, grid, :xyz, _tracer_density_to_specific!, tracers, total_density(dynamics))
+        isnothing(densities) || launch!(arch, grid, :xyz, _tracer_densities!, densities, tracers, total_density(dynamics))
     end
     return nothing
 end
 
-function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val, flush::Val = Val(false), behind = ())
+# Both launches as one: the backend, and the accuracy of the divisions of each. `nothing` where one kernel can't divide in two ways
+backends_of_diagnosis_and_tracers(arch, grid) = join_backends(kernel_backend(arch, grid, _compute_auxiliary_thermodynamic_variables!),
+                                                              kernel_backend(arch, grid, _tracer_density_to_specific!))
+
+function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val, flush::Val = Val(false), tracers = (), densities = nothing)
     grid = model.grid
     arch = grid.architecture
 
@@ -575,7 +618,8 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
                                                               flush,
                                                               sedimentation_mask,
                                                               workgroup,
-                                                              behind)
+                                                              tracers,
+                                                              densities)
 
     fill_halo_regions!(auxiliary_halo_fields(model, diagnose_ρ), boundary_condition_args(model)...)
 
@@ -614,20 +658,10 @@ end
     @inbounds w[i, j, k] = ρw[i, j, k] / ℑzᵃᵃᶠ(i, j, k, grid, ρ)
 end
 
-@kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
-                                                             specific_prognostic_moisture,
-                                                             formulation,
-                                                             dynamics,
-                                                             grid,
-                                                             constants,
-                                                             microphysics,
-                                                             microphysical_fields,
-                                                             moisture_density,
-                                                             diagnose_ρ,
-                                                             flush,
-                                                             sedimentation_mask)
-    i, j, k = @index(Global, NTuple)
-
+# Everything that this launch diagnoses in a cell. Returns the total density
+@inline function diagnose_auxiliary_thermodynamic_variables!(i, j, k, temperature, specific_prognostic_moisture, formulation, dynamics, grid,
+                                                             constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ,
+                                                             flush, sedimentation_mask)
     ρ = diagnose_total_density!(i, j, k, diagnose_ρ, dynamics, microphysics, moisture_density, microphysical_fields)
     flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush)
     compute_auxiliary_thermodynamic_variables!(formulation, dynamics, i, j, k, grid)
@@ -656,7 +690,40 @@ end
     @inbounds temperature[i, j, k] = T
     computes_pressure_with_thermodynamics(microphysics) &&
         update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰₁, T, constants)
+    return ρ
 end
+
+@kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
+                                                             specific_prognostic_moisture,
+                                                             formulation,
+                                                             dynamics,
+                                                             grid,
+                                                             constants,
+                                                             microphysics,
+                                                             microphysical_fields,
+                                                             moisture_density,
+                                                             diagnose_ρ,
+                                                             flush,
+                                                             sedimentation_mask)
+    i, j, k = @index(Global, NTuple)
+    diagnose_auxiliary_thermodynamic_variables!(i, j, k, temperature, specific_prognostic_moisture, formulation, dynamics, grid,
+                                                constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ,
+                                                flush, sedimentation_mask)
+end
+
+# With the total density in a register, the tracers are divided by it, and multiplied with it again for `densities` if there are some
+@kernel function _diagnose_and_convert_tracers!(temperature, specific_prognostic_moisture, formulation, dynamics, grid, constants, microphysics,
+                                                microphysical_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask,
+                                                tracers, densities, accuracy_of_diagnosis, accuracy_of_conversion)
+    i, j, k = @index(Global, NTuple)
+    ρ = with_accuracy(diagnose_auxiliary_thermodynamic_variables!, accuracy_of_diagnosis, i, j, k, temperature, specific_prognostic_moisture,
+                      formulation, dynamics, grid, constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ, flush,
+                      sedimentation_mask)
+    with_accuracy(convert_tracers_to_specific!, accuracy_of_conversion, i, j, k, ρ, tracers)
+    isnothing(densities) || compute_tracer_densities!(i, j, k, ρ, densities, tracers)
+end
+
+Utils.kernel_backend(arch, grid, ::typeof(_diagnose_and_convert_tracers!)) = first(backends_of_diagnosis_and_tracers(arch, grid))
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[]; behind_z=())
     # The closure's sources are the last that a scalar's tendency gets, so they come behind the callbacks if there are any

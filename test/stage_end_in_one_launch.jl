@@ -15,6 +15,7 @@ using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Units: kilometers
 using Oceananigans.Utils: Utils
+using Oceananigans: UpdateStateCallsite
 using Test
 
 FT = Float32
@@ -24,7 +25,7 @@ implicit_weno(; kw...) = WENO(FT; time_discretization = AdaptiveVerticallyImplic
 
 # A moist bubble in shear, with an updraft that reaches all of the split vertical advection
 function moist_bubble(topology; size = (12, 10, 8), z = (0, 4kilometers), damping = nothing, advection = implicit_weno, substeps = nothing,
-                      sponge = nothing, reference = (; reference_potential_temperature = 300))
+                      sponge = nothing, reference = (; reference_potential_temperature = 300), boundary_conditions = (;))
     grid = RectilinearGrid(default_arch, FT; size = map(first, filter(p -> last(p) !== Flat, collect(zip(size, topology)))) |> Tuple,
                            halo = Tuple(5 for T in topology if T !== Flat), z,
                            (name => (-6kilometers, 6kilometers) for (name, T) in zip((:x, :y), topology) if T !== Flat)..., topology)
@@ -32,7 +33,7 @@ function moist_bubble(topology; size = (12, 10, 8), z = (0, 4kilometers), dampin
     options = (; (name => value for (name, value) in pairs((; damping, substeps, sponge)) if !isnothing(value))...)
     model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; options...); reference...),
                             microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()), tracers = :ρc,
-                            momentum_advection = advection(), scalar_advection = advection())
+                            momentum_advection = advection(), scalar_advection = advection(), boundary_conditions)
     bubble(x, y, z) = exp(-(x^2 + y^2 + (z - 1500)^2) / 1500^2)
     on_grid(f) = topology[1] === Flat ? (y, z) -> f(0, y, z) : topology[2] === Flat ? (x, z) -> f(x, 0, z) : f
     set!(model; ρ = on_grid((x, y, z) -> adiabatic_hydrostatic_density(z, 101325.0, 300.0, 100000.0, constants)),
@@ -375,6 +376,55 @@ end
             @test !AtmosphereModels.converts_tracers_with_diagnosis(moist_bubble((Bounded, Periodic, Bounded)))
         end
         @test !AtmosphereModels.converts_tracers_with_diagnosis(moist_bubble(topology))
+
+        # A condition may read the tracers beside its cell when the halos of the wind are filled. A flux is computed later
+        beside(i, j, grid, clock, fields) = @inbounds fields.ρc[i-1, j, 1]
+        @testset "$(nameof(condition)) of the wind that reads a tracer" for (condition, converts) in ((ValueBoundaryCondition, false), (FluxBoundaryCondition, true))
+            conditions = (; ρu = FieldBoundaryConditions(bottom = condition(beside, discrete_form = true)))
+            function steps()
+                model = moist_bubble(topology; boundary_conditions = conditions)
+                set!(model; ρc = (x, y, z) -> 1 + x / 10kilometers)
+                return AtmosphereModels.converts_tracers_with_diagnosis(model), after_steps(model, 2)
+            end
+            (_, apart), (converted, together) = steps(), withenv(steps, "AEOLUS_INFRA_ENABLE" => "F188")
+            @test converted == converts && same_bits(together, apart)
+        end
+    end
+
+    @testset "Their densities in the memory of the step's start (F188)" begin
+        # which of the two memories of its pair each prognostic field and its copy have
+        memories(model) = [cow_id(field) for name in keys(model.timestepper.U⁰) for field in (Oceananigans.prognostic_fields(model)[name], model.timestepper.U⁰[name])]
+        cow_id(field) = parent(field) isa Utils.CoWPointerSwapArray ? Utils.slot_id(parent(field)) : 0
+        AtmosphereModels.cow_scalar_swap!(true)
+        try
+            withenv("AEOLUS_INFRA_ENABLE" => "F188") do
+                model = moist_bubble(topology)
+                tracer, start = model.tracers.ρc, model.timestepper.U⁰.ρc
+                @test same_bits(after_steps(model, 3), expected)
+                @test AtmosphereModels.have_two_memories(tracer, start)
+                # its memory comes back in each step, that of the others changes
+                before, own = memories(model), cow_id(tracer)
+                snapshot = TimeSteppers.snapshot_cow_slots(model)
+                time_step!(model, 3)
+                after = memories(model)
+                @test own != 0 && cow_id(tracer) == own && after != before
+                # a recorded step runs no code of the host when it is repeated, so `advance_cow_slots!` has to do the same
+                TimeSteppers.restore_cow_slots!(model, snapshot)
+                @test memories(model) == before
+                TimeSteppers.advance_cow_slots!(model)
+                @test memories(model) == after
+            end
+            # with a callback, which may change the tracers in between, they are converted back
+            withenv("AEOLUS_INFRA_ENABLE" => "F188") do
+                changed, plain = moist_bubble(topology), moist_bubble(topology)
+                double!(model) = (parent(model.tracers.ρc) .*= 2; nothing)
+                callback = (Callback(double!, IterationInterval(1); callsite = UpdateStateCallsite()),)
+                foreach(model -> time_step!(model, 3; callbacks = model === changed ? callback : ()), (changed, plain))
+                @test !same_bits((Array(interior(changed.tracers.ρc)),), (Array(interior(plain.tracers.ρc)),))
+            end
+        finally
+            AtmosphereModels.cow_scalar_swap!(false)
+        end
     end
 
     @testset "No first-order flux without an implicit wind (F203)" begin

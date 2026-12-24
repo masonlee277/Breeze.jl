@@ -535,8 +535,8 @@ end
         end
         parts_agree(falls = fastest_falls(grid, speeds)) = all(parts -> same(in_parts(falls, parts), cell_by_cell()), (1, 3, 4))
         agree(falls = fastest_falls(grid, speeds); right = everywhere(), options...) = all(parts -> same(by_words(falls, parts; options...), right), 1:2)
-        # NaN in the speeds at each face that lies between two levels without a fall: whoever loads them all the same stores another number.
-        # (A level has one bit for both of its faces. So at the end of a fall the speed of the next face is loaded, too, and it is 0)
+        # NaN in the speeds at each face that lies between two levels without a fall: whoever uses them stores another number. (Loading one
+        # for nothing doesn't show here. And a level has one bit for both of its faces, so at the end of a fall the 0 of the next face is used)
         function unknown_where_nothing_falls()
             map(speeds) do w
                 hidden = deepcopy(w)

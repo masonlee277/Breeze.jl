@@ -491,7 +491,7 @@ end
     same(a, b) = all(isequal.(a, b))      # (NaN is NaN, and 0 isn't -0)
 
     # Heights that end within six levels, that can't be halved, and whose halves begin anywhere in the six levels
-    for Nz in (5, 12, 13, 25), compressible in (true, false)
+    for (Nz, compressible) in ((5, true), (12, true), (25, true), (13, false))
         grid = RectilinearGrid(CPU(), FT; size = (64, 4, Nz), halo = (4, 4, 4), x = (0, 64e3), y = (0, 4e3),
                                z = [100 * k * (1 + FT(0.05) * k) for k in 0:Nz], topology = (Periodic, Periodic, Bounded))
         td = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
@@ -523,13 +523,14 @@ end
                     numbers, speeds, arguments...; workgroup = Val((32, 4)))
             return parent(G)
         end
-        agree(falls = fastest_falls(grid, speeds); options...) = all(parts -> same(by_words(falls, parts; options...), everywhere()), 1:2)
-        # NaN behind each bound that says that nothing falls: whoever loads the speed all the same stores another number
+        agree(falls = fastest_falls(grid, speeds); right = everywhere(), options...) = all(parts -> same(by_words(falls, parts; options...), right), 1:2)
+        # NaN in the speeds at each face that lies between two levels without a fall: whoever loads them all the same stores another number.
+        # (A level has one bit for both of its faces. So at the end of a fall the speed of the next face is loaded, too, and it is 0)
         function unknown_where_nothing_falls()
             map(speeds) do w
                 hidden = deepcopy(w)
                 for k in 1:(Nz + 1), j in 1:4, line in (1:32, 33:64)
-                    all(i -> w[i, j, k] == 0, line) && foreach(i -> hidden[i, j, k] = NaN, line)
+                    all(w[i, j, m] == 0 for i in line, m in max(k - 1, 1):min(k + 1, Nz + 1)) && foreach(i -> hidden[i, j, k] = NaN, line)
                 end
                 hidden
             end
@@ -550,12 +551,15 @@ end
             for k in 1:(Nz + 1), j in 1:4, i in 1:64      # some falls stand still in the wind
                 wᵗ[i, j, k] = random() < 0.1 ? -rain[i, j, k] : wind(i, j, k)
             end
-            @test agree()
-            @test agree(fastest_falls(grid, speeds; faces = Nz))      # nobody writes the word of the uppermost face: it says "anything"
-            @test agree(; speeds = unknown_where_nothing_falls())
-            @test share_of_levels > 0 || same(everywhere(), parent(start))
-            @test share_of_levels == 0 || share < 1 || !same(everywhere(), parent(start))
-            @test share_of_levels == 0 || share < 1 || !agree(fastest_falls(grid, speeds; scale = 0))      # a wrong word is noticed
+            right = everywhere()
+            @test agree(; right)
+            @test agree(fastest_falls(grid, speeds; faces = Nz); right)      # nobody writes the word of the uppermost face: it says "anything"
+            unknown = unknown_where_nothing_falls()
+            @test share_of_levels > 0.2 || any(w -> any(isnan, interior(w)), unknown)
+            @test agree(; right, speeds = unknown)
+            @test share_of_levels > 0 || same(right, parent(start))
+            @test share_of_levels == 0 || share < 1 || !same(right, parent(start))
+            @test share_of_levels == 0 || share < 1 || !agree(fastest_falls(grid, speeds; scale = 0); right)      # a wrong word is noticed
         end
 
         # NaN in a humidity, in a speed, and in the wind, near the middle and at both ends

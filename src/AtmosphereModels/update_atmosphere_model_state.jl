@@ -632,9 +632,10 @@ end
 function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, specific_moisture,
                                                    formulation, dynamics, constants, microphysics,
                                                    μ_fields, moisture_density, diagnose_ρ, flush,
-                                                   sedimentation_mask, empty_lines, workgroup, tracers = (), densities = nothing)
+                                                   sedimentation_mask, empty_lines, workgroup, tracers = (), densities = nothing,
+                                                   solve = nothing)
     diagnosis = (temperature, specific_moisture, formulation, dynamics, grid, constants,
-                 microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines)
+                 microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines, solve)
     joined = isempty(tracers) ? nothing : backends_of_diagnosis_and_tracers(arch, grid)
     if !isnothing(joined)
         launch!(arch, grid, :xyz, _diagnose_and_convert_tracers!, diagnosis..., tracers, densities; workgroup)
@@ -675,7 +676,8 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
                                                               empty_lines,
                                                               workgroup,
                                                               tracers,
-                                                              densities)
+                                                              densities,
+                                                              solves_temperature_once() ? SolvesOnce() : nothing)
 
     fill_halo_regions!(auxiliary_halo_fields(model, diagnose_ρ), boundary_condition_args(model)...)
 
@@ -716,10 +718,19 @@ end
     @inbounds w[i, j, k] = ρw[i, j, k] / ρᶻ
 end
 
+# The microphysics asks for the temperature of cells that hold cloud, for the droplets' fall speed, and the diagnosis asks for it again right behind.
+# Both solve for it by iterations, so a compiler can't join them. With `SolvesOnce` the diagnosis solves first, and the state knows its temperature.
+# It runs only if `F233` is listed in the environment variable `AEOLUS_INFRA_ENABLE`, and is held off by this value until it has been timed
+struct SolvesOnce end
+const TEMPERATURE_IS_SOLVED_ONCE = Ref(false)
+solves_temperature_once() = TEMPERATURE_IS_SOLVED_ONCE[] && switched_on("F233")
+@inline solved_state(::Nothing, 𝒰, constants) = 𝒰
+@inline solved_state(::SolvesOnce, 𝒰, constants) = Thermodynamics.with_known_temperature(𝒰, constants)
+
 # Everything that this launch diagnoses in a cell. Returns the total density
 @inline function diagnose_auxiliary_thermodynamic_variables!(i, j, k, temperature, specific_prognostic_moisture, formulation, dynamics, grid,
                                                              constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ,
-                                                             flush, sedimentation_mask, empty_lines)
+                                                             flush, sedimentation_mask, empty_lines, solve)
     diagnosed_fields = leave_out_empty_lines(microphysical_fields, empty_lines, i, j, k)
 
     ρ = diagnose_total_density!(i, j, k, diagnose_ρ, dynamics, microphysics, moisture_density, microphysical_fields)
@@ -741,7 +752,7 @@ end
     # Adjust the thermodynamic state if using a microphysics scheme
     # that invokes saturation adjustment
     μ = extract_microphysical_prognostics(i, j, k, microphysics, microphysical_fields)
-    𝒰₁ = maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ)
+    𝒰₁ = solved_state(solve, maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ), constants)
 
     update_microphysical_fields!(diagnosed_fields, i, j, k, grid,
                                  microphysics, ρ, 𝒰₁, constants, sedimentation_mask)
@@ -765,21 +776,22 @@ end
                                                              diagnose_ρ,
                                                              flush,
                                                              sedimentation_mask,
-                                                             empty_lines)
+                                                             empty_lines,
+                                                             solve)
     i, j, k = @index(Global, NTuple)
     diagnose_auxiliary_thermodynamic_variables!(i, j, k, temperature, specific_prognostic_moisture, formulation, dynamics, grid,
                                                 constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ,
-                                                flush, sedimentation_mask, empty_lines)
+                                                flush, sedimentation_mask, empty_lines, solve)
 end
 
 # With the total density in a register, the tracers are divided by it, and multiplied with it again for `densities` if there are some
 @kernel function _diagnose_and_convert_tracers!(temperature, specific_prognostic_moisture, formulation, dynamics, grid, constants, microphysics,
-                                                microphysical_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines,
+                                                microphysical_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines, solve,
                                                 tracers, densities)
     i, j, k = @index(Global, NTuple)
     ρ = with_accuracy(diagnose_auxiliary_thermodynamic_variables!, Accuracy{:approximate}(), i, j, k, temperature, specific_prognostic_moisture,
                       formulation, dynamics, grid, constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ, flush,
-                      sedimentation_mask, empty_lines)
+                      sedimentation_mask, empty_lines, solve)
     convert_tracers_to_specific!(i, j, k, ρ, tracers)
     isnothing(densities) || compute_tracer_densities!(i, j, k, ρ, densities, tracers)
 end

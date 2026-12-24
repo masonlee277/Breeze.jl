@@ -284,14 +284,18 @@ end
 # is prognostic — e.g. on the compressible core, where using the pressure-based
 # `LiquidIcePotentialTemperatureState` causes the temperature-inversion inconsistency and the
 # saturation-against-a-stale-reference-pressure error. See NumericalEarth/Breeze.jl#765.
-struct LiquidIceDensityState{FT, S, E} <: AbstractThermodynamicState{FT}
+struct LiquidIceDensityState{FT, S, E, T} <: AbstractThermodynamicState{FT}
     potential_temperature :: FT
     moisture_mass_fractions :: MoistureMassFractions{FT}
     standard_pressure :: FT          # pˢᵗ: reference pressure for potential temperature
     density :: FT                    # ρ: prognostic density (the variable the state is closed on)
     temperature_solver :: S          # solver for the θˡⁱ→T inversion (NewtonSolver, FixedIterations, or Nothing)
     exner_exponent :: E              # AbstractExnerExponent: selects κ in Π = (p / pˢᵗ)^κ
+    known_temperature :: T           # what `temperature` returns, if somebody has solved for it (`with_known_temperature`), or `nothing`
 end
+
+@inline LiquidIceDensityState(θ::FT, q::MoistureMassFractions{FT}, pˢᵗ::FT, ρ::FT, solver, exponent) where FT =
+    LiquidIceDensityState(θ, q, pˢᵗ, ρ, solver, exponent, nothing)
 
 # Convenience constructors with the default Newton solver and the default exponent — used by tests
 # and any construction site without a formulation to source them from.
@@ -342,8 +346,22 @@ end
 # for L = 12 K; the isobaric shift L would undershoot by about κ γ L, 4.7 K.
 #
 # The sensitivity runs the same steps; `temperature` passes `nothing` to skip its arithmetic.
-@inline temperature(𝒰::LiquidIceDensityState, constants::ThermodynamicConstants) =
+@inline temperature(𝒰::LiquidIceDensityState{<:Any, <:Any, <:Any, Nothing}, constants::ThermodynamicConstants) =
     first(temperature_solution(𝒰, constants, nothing))
+
+@inline temperature(𝒰::LiquidIceDensityState, constants::ThermodynamicConstants) = 𝒰.known_temperature
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the thermodynamic state `𝒰` with its temperature, for code that asks for it more than once: `temperature` solves for it once here, and
+not again. A compiler can't join two solves if they iterate. States with a closed form for their temperature stay as they are.
+"""
+@inline with_known_temperature(𝒰::AbstractThermodynamicState, constants) = 𝒰
+
+@inline with_known_temperature(𝒰::LiquidIceDensityState, constants) =
+    LiquidIceDensityState(𝒰.potential_temperature, 𝒰.moisture_mass_fractions, 𝒰.standard_pressure, 𝒰.density,
+                          𝒰.temperature_solver, 𝒰.exner_exponent, temperature(𝒰, constants))
 
 # (T, θ ∂T/∂θ) at fixed density and composition, the sensitivity of the returned T. Scaling by θ
 # keeps the uninitialized θ = 0 finite, with zero sensitivity.

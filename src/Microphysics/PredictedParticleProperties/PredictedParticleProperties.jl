@@ -125,7 +125,7 @@ using Oceananigans: Oceananigans
 using Oceananigans.Architectures: Architectures, CPU, ReactantState, array_type,
                                   child_architecture, convert_to_device, on_architecture
 using Oceananigans.Utils: Utils, EmptyLines, LineWords, approximate_inverse, get_active_cells_map, isregional,
-                          list_active_warps!, list_workgroup_size, supports_empty_lines, supports_warp_compaction,
+                          launch_for_entries, list_active_warps!, list_workgroup_size, supports_empty_lines, supports_warp_compaction,
                           supports_warp_maximum, switched_off, switched_on, warp_ballot
 using Breeze.AtmosphereModels: allow_sparse_branches, prognostic_field_names
 using Breeze.Microphysics: thermodynamic_adjustment_factor

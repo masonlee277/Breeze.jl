@@ -1038,7 +1038,7 @@ for arch in arches
             compare(marked = nothing, aliased = true)
             compare(marked = nothing, in_place = true)
             # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
-            compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
+            @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
         finally
             together(false)
             Base.delete_method(which(Oceananigans.Solvers.column_scratch_width, Tuple{CPU, Any, Any, Any}))

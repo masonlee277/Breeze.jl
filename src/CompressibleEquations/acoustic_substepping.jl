@@ -3619,6 +3619,10 @@ end
 ##### launch solves again, each field with its own system, where a face of a column may be implicit in that field. The right-hand
 ##### sides must not be the solutions, because the second launch needs them again.
 #####
+##### LIMIT: this isn't done where today one field would be alone in the last batch, so with 1, 4, 7, ... fields that no shared
+##### operator takes. Such a field divides with a common reciprocal, and its last digits could change in a sweep that divides
+##### exactly. `warn_that_one_field_is_alone` says so once.
+#####
 
 # (`F140` switches it on)
 shares_sweep_without_advection() = false
@@ -3657,6 +3661,13 @@ end
     args = implicit_step_arguments(shared, implicit_step_column(without_advection(first(group))...), nothing)
     solve_columns_locally!((ϕ,), (DensityWeightedColumns(rhs, p, args),), grid) || error("The columns of $(summary(grid)) have no room in local memory")
     solve_columns_locally!(ϕ, ColumnBatch(ϕ, rhs, p, implicit_step_arguments, shared, columns), grid; marks)
+    return nothing
+end
+
+@noinline function warn_that_one_field_is_alone(keys, fields)
+    count(!isnothing, keys) > 1 || return nothing
+    @warn "Tracers that differ only in their fall are NOT solved with one sweep: of $fields fields, one is alone in its batch, " *
+          "and it would get other last digits. Add or remove a field, or solve it with others." maxlog = 1
     return nothing
 end
 
@@ -3768,16 +3779,22 @@ function dispatch_implicit_requests!(needed::Tuple, implicit_solver::BatchedTrid
                 typeof(request_rhs(request)))
     end
     singles_mask = dispatch_shared_groups!(needed, op_keys, Val(shared_column_solve_batch_size), implicit_solver, shared)
+    singles_mask == 0 && return nothing
+
     batch_size = min(column_solve_batch_size, length(scratch))
-    # (a field that is alone in the last batch divides in another way)
-    if shares_sweep_without_advection() && batch_size == 3 && count_ones(singles_mask) % 3 != 1
+    if shares_sweep_without_advection() && batch_size == 3
         keys = map(request -> common_sweep_key(implicit_closure, implicit_closure_fields, request...), needed)
-        left = dispatch_common_sweeps!(needed, keys, singles_mask, Val(shared_column_solve_batch_size), implicit_solver, scratch, shared)
-        if left != singles_mask
-            left == 0 || solve_mask_in_batches!(needed, Val(left), Val(3), implicit_solver, scratch, shared)
-            return nothing
+        if count_ones(singles_mask) % 3 == 1
+            warn_that_one_field_is_alone(keys, count_ones(singles_mask))
+        else
+            left = dispatch_common_sweeps!(needed, keys, singles_mask, Val(shared_column_solve_batch_size), implicit_solver, scratch, shared)
+            if left != singles_mask
+                left == 0 || solve_mask_in_batches!(needed, Val(left), Val(3), implicit_solver, scratch, shared)
+                return nothing
+            end
         end
     end
+
     if batch_size <= 1 || size(implicit_solver.grid, 3) < 2
         dispatch_singles_one_by_one!(needed, singles_mask, implicit_solver, shared)
     elseif batch_size == 2

@@ -968,6 +968,7 @@ for arch in arches
     # reads `(ρw)′` at faces k−1, k, k+1, so the fused sweep must keep prior `(ρw)′` values in
     # registers to match an explicit operator assembly + `solve!` and satisfy `A * (ρw)′ = rhs`.
     # A processor has no local memory for the sweeps. Here it gets some, in groups of one column
+    @inline diffusivity_of_level(i, j, k, grid, args...) = 5 + k
     @testset "One sweep for tracers that differ in their fall [$(arch), $(FT), $Nz levels]" for FT in (arch isa CPU ? as_test_float_types(arch) : ()), Nz in (9, 4)
         Nx, Ny = 6, 4
         grid = RectilinearGrid(arch, FT; size=(Nx, Ny, Nz), halo=(3, 3, 3), x=(0, 120), y=(0, 80), z=(0, 180), topology=(Periodic, Periodic, Bounded))
@@ -996,8 +997,8 @@ for arch in arches
         end
 
         starts, tendencies = ntuple(_ -> some_field(FT(-1), FT(2)), 6), ntuple(_ -> some_field(FT(-0.1), FT(0.1)), 6)
-        function solutions(; in_place = false, aliased = false, windowed = false, velocities = velocities)
-            fields = map(start -> (f = CenterField(grid); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
+        function solutions(; in_place = false, aliased = false, windowed = false, velocities = velocities, closure = closure, closure_fields = closure_fields, number_type = FT)
+            fields = map(start -> (f = CenterField(grid, number_type); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
             # a field whose array has another type than the others
             windowed && (fields = Base.setindex(fields, CenterField(grid; indices = (1:Nx, 1:Ny, :)), 1))
             requests = ntuple(6) do n
@@ -1060,6 +1061,14 @@ for arch in arches
                 # the second solve would read what the first one has written, so nothing changes for these
                 compare(marked = nothing, aliased = true)
                 compare(marked = nothing, in_place = true)
+                # What a sweep in local memory can't solve is solved as before: with a diffusivity that Oceananigans doesn't know to be independent of
+                # the solution, and with another type of number than the grid's. (Six falls, so that no two fields have the same system)
+                six_falls = Base.setindex(velocities, falling(ZFaceField(grid)), 6)
+                for (κ, options) in ((some_field(FT(5), FT(6)), (;)), (diffusivity_of_level, (; discrete_form = true, loc = (Center, Center, Face))), (FT(5), (;)))
+                    diffusion = with_tracers(names, VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(), FT; κ, ν = 5, options...))
+                    compare(marked = κ isa Number ? 0 : nothing, sharing = 6, velocities = six_falls, closure = diffusion, closure_fields = build_closure_fields(grid, clock, names, NamedTuple(), diffusion))
+                end
+                compare(marked = nothing, number_type = FT === Float64 ? Float32 : Float64)
                 # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
                 @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
             end

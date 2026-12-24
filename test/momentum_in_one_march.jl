@@ -5,10 +5,11 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization
+using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, SplitExplicitTimeDiscretization
 using Breeze.TimeSteppers: TimeSteppers, marches_momentum, momentum_can_march
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Grids: halo_size
 using Oceananigans.Units: kilometers
 using Oceananigans.Utils: Utils
 using Test
@@ -47,6 +48,15 @@ function after_spoiled_steps(model, steps)
     end
 end
 
+function spoil_halo!(field)
+    values = Utils.active_data(parent(field))
+    inside = map((n, h) -> h .+ (1:n), size(field), halo_size(field.grid))
+    kept = values[inside...]
+    fill!(values, NaN)
+    values[inside...] = kept
+    return nothing
+end
+
 same_bits(a, b) = all(map((x, y) -> all(isfinite, x) && x == y && signbit.(x) == signbit.(y), a, b))
 
 # `f()` with the march also where it hasn't been timed
@@ -81,5 +91,18 @@ end
         @test same_bits(found, expected)
         @test same_bits(spoiled, expected)
         @test !same_bits(after_steps(rising_bubble(; cfl), 2), expected)
+    end
+
+    # The march reads the density beside its columns, which is filled once at the end of a stage. NaN in front of that fill are gone, so
+    # nobody has read the halo before. NaN behind it are read, so the march needs the fill
+    @testset "The halo of the density" begin
+        expected = after_steps(rising_bubble(), 2)
+        steps_with_march() = with_march(() -> after_steps(rising_bubble(), 2))
+        @eval CompressibleEquations fill_residual_halos!(residual, model) = $spoil_halo!(model.dynamics.dry_density)
+        @test same_bits(steps_with_march(), expected)
+        @eval CompressibleEquations fill_residual_halos!(residual, model) = nothing
+        @eval TimeSteppers compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = $spoil_halo!(model.dynamics.dry_density)
+        @test !same_bits(steps_with_march(), expected)
+        @eval TimeSteppers compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = nothing
     end
 end

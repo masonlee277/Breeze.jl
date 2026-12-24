@@ -353,7 +353,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     marches = marches_momentum(model, callbacks)
     stage_end_momentum = marches ? borrowed_momentum(substepper) : model.momentum
     acoustic_rk3_substep_loop!(model, substepper, Δt, β, U⁰, θ_advection, acoustic_loop_rounding(ts, rounding); stage_end_momentum,
-                               refresh_velocities_and_halos, no_rewind, implicit_advection_base, linearize, begun)
+                               solves_compute_velocities = marches, refresh_velocities_and_halos, no_rewind, implicit_advection_base, linearize, begun)
 
     # With `PostLoopScalarTendencies`, build the scalar tendencies now, with the transport
     # velocity this loop just averaged, and assemble the scalars' stage forcing from them

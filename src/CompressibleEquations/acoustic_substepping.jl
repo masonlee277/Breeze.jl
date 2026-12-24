@@ -3787,8 +3787,10 @@ end
 ##### exactly. `warn_that_one_field_is_alone` says so once.
 #####
 
-# (`F140` switches it on)
-shares_sweep_without_advection() = false
+# `F140` switches it on. (Only host code asks. So it's a value and not a method: a method that `__init__` replaces throws away the host code
+# that was built with it.)
+const SHARES_SWEEP_WITHOUT_ADVECTION = Ref(false)
+shares_sweep_without_advection() = SHARES_SWEEP_WITHOUT_ADVECTION[]
 
 # Fields with the same key, which isn't `nothing`, have the same system but for its advection
 common_sweep_key(implicit_closure, implicit_closure_fields, field, tracer_index, advection, velocities, rhs = nothing) = nothing

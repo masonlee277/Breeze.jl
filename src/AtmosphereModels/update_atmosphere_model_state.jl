@@ -1264,7 +1264,9 @@ end
 # Listing `F165` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts does it. It is a choice, because it moves the
 # sources to the state that the other tendencies are computed from: if something changes the state between two time steps, `set!` for
 # example, the next stage adds the sources of the state before that, and not of the new one.
-sources_go_with_heat() = false
+# (Only host code asks, so it's a value: a method that `__init__` replaces throws away the host code that was built with it.)
+const SOURCES_GO_WITH_HEAT = Ref(false)
+sources_go_with_heat() = SOURCES_GO_WITH_HEAT[]
 adds_sources_with_tendencies(model) =
     sources_go_with_heat() && joins_launches(model.grid.architecture) && sources_can_follow_fluxes(model)
 

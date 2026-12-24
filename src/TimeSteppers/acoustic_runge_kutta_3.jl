@@ -54,6 +54,7 @@ using Breeze.BoundaryConditions: BulkDragFunction, BulkSensibleHeatFluxFunction,
 
 using Breeze.CompressibleEquations:
     CompressibleEquations,
+    linearization_for_diagnosis,
     CompressibleDynamics,
     SplitExplicitTimeDiscretization,
     TerrainCompressibleDynamics,
@@ -316,7 +317,7 @@ scalar update, and `callbacks` with a `TendencyCallsite` fire again on them. The
 of the momentum hold something else by then: the stage has used their memory.
 """
 function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ();
-                               no_rewind = Val(false), begun = Val(false), takes_over = Val(false))
+                               no_rewind = Val(false), begun = Val(false), takes_over = Val(false), linearized = false)
     ts = model.timestepper
     substepper = ts.substepper
     U⁰ = stage_start_state(ts, model)
@@ -325,7 +326,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # to the current RK stage-entry state; the substep perturbations are
     # initialized with a rewind term inside the substep loop so the
     # WS-RK3 invariant still starts from Uⁿ.
-    linearize = folds_stage_linearization(ts)
+    linearize = linearized ? Val(:diagnosed) : folds_stage_linearization(ts)
     linearize === Val(false) && @noinline refresh_stage_linearization!(ts, substepper, model)
     @noinline cache_advecting_state!(model)
 
@@ -942,25 +943,28 @@ function eager_acoustic_time_step!(model, Δt, callbacks; takes_over = false, le
                      (leaves_halos_unread(model, callbacks) ? (:unread_halos, (takes_its_first_step!(model) ? (:spoiled_halos,) : ())...) : ())...)
     begins = begins_next_stage(model, callbacks)
     behind_z = begins ? vertical_start_launches(ts.substepper, model, stage_start_state(ts, model), Δt) : ()
+    # (between two stages nobody writes what the linearization is made of, if only known code runs there)
+    linearization = :unread_halos in left_to_stage ? linearization_for_diagnosis(ts.substepper, model) : nothing
+    linearized = !isnothing(linearization)
 
     tick_stage!(model.clock, β₁ * Δt)
     AtmosphereModels.update_atmosphere_state!(AtmosphereModels.update_radiation!, model, callbacks;
-                                              compute_tendencies = true, left_to_stage, behind_z)
+                                              compute_tendencies = true, left_to_stage, behind_z, linearization)
     # Freeze the transport velocity the scalar tendencies were just built with; the next
     # stage's acoustic loop overwrites the live field before `scalar_substep!` reads it.
     # (With `PostLoopScalarTendencies` the stage refreezes it after its own loop.)
     cache_transport_velocity!(model, left_to_stage)
 
     # Stage 2: U** = Uⁿ + (Δt/2) R(U*)
-    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks; begun = Val(begins))
+    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks; begun = Val(begins), linearized)
 
     tick_stage!(model.clock, (β₂ - β₁) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; left_to_stage, behind_z)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; left_to_stage, behind_z, linearization)
     cache_transport_velocity!(model, left_to_stage)
 
     # Stage 3: Uⁿ⁺¹ = Uⁿ + Δt R(U**). Every stage restarts from Uⁿ, so only this stage's
     # rounding reaches Uⁿ⁺¹, and only this stage takes the time stepper's round-off treatment.
-    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks; begun = Val(begins))
+    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks; begun = Val(begins), linearized)
 
     complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks, ((marches_momentum(model, callbacks) ? (:velocities,) : ())...,
                                                               (leaves ? LEFT_TO_NEXT_STEP : ())...))

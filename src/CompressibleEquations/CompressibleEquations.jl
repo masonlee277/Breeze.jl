@@ -75,7 +75,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_
                                base_pressure, standard_pressure, thermodynamic_density,
                                thermodynamic_density_name, specific_prognostic_moisture,
                                moisture_prognostic_name, condensate_field_names, condensate_liquid_fraction,
-                               prognostic_moisture_phase_fractions, saturation_adjusted_equilibrium,
+                               prognostic_moisture_phase_fractions, saturation_adjusted_equilibrium, keeps_diagnosed_moisture_fractions, solves_temperature_once, held_off,
                                total_condensate_density, kernel_time_step, fill_horizontal_velocity_halos!,
                                copy_parent!
 using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation

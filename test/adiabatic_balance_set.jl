@@ -170,6 +170,7 @@ end
             scheme in ("explicit", "native")
 
         balancer = scheme == "explicit" ? AdiabaticBalancer(Δt = 0.5) : AdiabaticBalancer(Δt = 0.5, time_stepping = nothing)
+        state(model) = map(field -> Array(interior(field)), Oceananigans.prognostic_fields(model))
         function balanced(shares)
             AtmosphereModels.cow_scalar_swap!(shares)
             model = try
@@ -182,9 +183,9 @@ end
             set!(model; θ = bubble, ρ = model.dynamics.reference_state.density, u = (x, y, z) -> 5 + z / 1e3, v = 2, qᵗ = (x, y, z) -> 1e-3 * exp(-z / 2e3))
             time_step!(model, 1)           # so that the start state has been used
             set!(model; balancer)
-            behind = map(field -> Array(interior(field)), Oceananigans.prognostic_fields(model))
+            right_behind = state(model)    # (another name than outside: a function shares the variables of the scope around it)
             time_step!(model, 1)
-            return takes_turns, behind, map(field -> Array(interior(field)), Oceananigans.prognostic_fields(model))
+            return takes_turns, right_behind, state(model)
         end
         shares, behind, later = balanced(true)
         shares_too, behind_apart, later_apart = balanced(false)

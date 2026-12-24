@@ -66,13 +66,13 @@ function ask_together(args...)
     return needs_ice || answers
 end
 
-function answers(ask, model, stage, G)
+function answers(ask, model, stage, G, lines...)
     (; grid, formulation, dynamics, temperature, thermodynamic_constants) = model
     p3 = PPP.warm_only_p3(model.microphysics)
     μ = PPP.p3_warm_microphysical_fields(model.microphysics, model.microphysical_fields)
     ρ = AM.total_density(dynamics)
     return map(CartesianIndices(size(grid))) do cell
-        ask(Tuple(cell)..., grid, p3, μ, formulation, dynamics, thermodynamic_constants, ρ[cell], temperature[cell], μ.qᵛ[cell], stage, G)
+        ask(Tuple(cell)..., grid, p3, μ, formulation, dynamics, thermodynamic_constants, ρ[cell], temperature[cell], μ.qᵛ[cell], stage, G, lines...)
     end
 end
 
@@ -90,4 +90,29 @@ end
         present = AM.StageStart(stage.current, stage.current, true, stage.Δt)
         @test count(today .!== answers(ask_together, model, present, G)) > 100
     end
+end
+
+# Takes the water that is there now, and its tendencies, out of every second line. Returns the words that say which lines still have some
+function dry_lines!(stage, G)
+    lines = zeros(UInt32, 1, 1, 16)
+    for j in 1:16, k in 1:8
+        if isodd(j + k)
+            lines[1, 1, j] |= UInt32(1) << (k - 1)
+        else
+            foreach(name -> (interior(stage.current[name])[:, j, k] .= 0; interior(G[name])[:, j, k] .= -0.0), map(PPP.name_of, PPP.WATER))
+        end
+    end
+    return lines
+end
+
+@testset "A line without water asks only what the stage starts from [$FT, from the start of the step: $from_initial]" for FT in all_float_types(), from_initial in (true, false)
+    model, stage, G = storm_and_stage(FT, MersenneTwister(164))
+    lines = dry_lines!(stage, G)
+    stage = AM.StageStart(stage.initial, stage.current, from_initial, stage.Δt)
+    today = answers(ask_one_by_one, model, stage, G)
+    @test all(today .=== answers(ask_together, model, stage, G, lines))
+    @test count(today .!== answers(ask_together, model, stage, G, zero(lines))) > 100       # with all lines called dry
+    # What was there at the start matters if the stage starts from it, and otherwise nobody asks
+    nothing_begun = AM.StageStart(map(zero ∘ interior, stage.initial), stage.current, from_initial, stage.Δt)
+    @test (count(today .!== answers(ask_together, model, nothing_begun, G, lines)) > 100) == from_initial
 end

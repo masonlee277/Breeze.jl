@@ -2,7 +2,7 @@ using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
 using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
 using Oceananigans.Advection: AbstractUpwindBiasedAdvectionScheme, BoundsPreservingWENO, FluxFormAdvection,
-                              WENO, batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!,
+                              WENO, batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!, forget_lines!, tracer_lines,
                               momentum_weno_flux_divergence!, update_adaptive_timestep!, update_advection!,
                               use_async_horizontal_weno, use_streaming_vertical_weno
 using Oceananigans.Architectures: ReactantState, child_architecture
@@ -91,6 +91,11 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # Refresh per-scheme advection state — the adaptive-implicit split time step and any
     # bounds-preserving limiter — before the tendencies that consume it.
     @apply_regionally update_advection!(model.advection, model)
+
+    # The lines without a tracer are found from its mass fraction. A callback may have changed its density since, which the microphysics reads
+    if any(callback -> callback.callsite isa UpdateStateCallsite, callbacks)
+        foreach(scheme -> forget_lines!(tracer_lines(scheme)), values(model.advection))
+    end
 
     compute_tendencies && compute_tendencies!(model, callbacks; behind_z)
 

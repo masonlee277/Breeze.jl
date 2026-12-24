@@ -5,8 +5,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization, implicit_step_scratch
-using Breeze.TimeSteppers: TimeSteppers, borrowed_momentum, marches_momentum, momentum_can_march
+using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization
+using Breeze.TimeSteppers: TimeSteppers, marches_momentum, momentum_can_march
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Units: kilometers
@@ -29,15 +29,22 @@ function rising_bubble(FT = Float32; Nz = 16, x = (-6kilometers, 6kilometers), t
     return model
 end
 
-# All fields that the steps leave behind, halos included. `spoil`: before each step nobody needs what the solve has borrowed
-function after_steps(model, steps; spoil = false)
-    substepper, solver = model.timestepper.substepper, model.timestepper.implicit_solver
-    for _ = 1:steps
-        spoil && foreach(field -> fill!(parent(field), NaN), (borrowed_momentum(substepper)..., implicit_step_scratch(substepper, solver)[1:3]...))
-        time_step!(model, 3)
-    end
-    fields_of_step = (Oceananigans.prognostic_fields(model)..., model.velocities..., model.dynamics.pressure, substepper.time_averaged_velocities...)
+# All fields that the steps leave behind, halos included
+function after_steps(model, steps)
+    foreach(_ -> time_step!(model, 3), 1:steps)
+    fields_of_step = (Oceananigans.prognostic_fields(model)..., model.velocities..., model.dynamics.pressure,
+                      model.timestepper.substepper.time_averaged_velocities...)
     return map(field -> Array(Utils.active_data(parent(field))), fields_of_step)
+end
+
+# Behind each launch, what nobody may read is full of NaN: also the momenta that the end of a stage has stored elsewhere
+function after_spoiled_steps(model, steps)
+    Utils.SPOIL_UNREAD[] = true
+    try
+        return after_steps(model, steps)
+    finally
+        Utils.SPOIL_UNREAD[] = false
+    end
 end
 
 same_bits(a, b) = all(map((x, y) -> all(isfinite, x) && x == y && signbit.(x) == signbit.(y), a, b))
@@ -69,7 +76,7 @@ end
         found, spoiled = with_march() do
             model = rising_bubble(; cfl)
             @test Base.invokelatest(marches_momentum, model, ())
-            after_steps(model, 3), after_steps(rising_bubble(; cfl), 3; spoil = true)
+            after_steps(model, 3), after_spoiled_steps(rising_bubble(; cfl), 3)
         end
         @test same_bits(found, expected)
         @test same_bits(spoiled, expected)

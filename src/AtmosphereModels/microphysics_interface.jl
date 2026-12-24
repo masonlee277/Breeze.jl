@@ -817,7 +817,8 @@ end
 # Is a cell below the top outside of the walls, or inside of the ground? (Not `inactive_cell`: in a loop up a column that begins above the
 # ground the compiler sees that this one is false, and loads nothing for the other case)
 @inline behind_wall(i, j, k, grid) = (k < 1) | outside(i, topology(grid, 1), grid.Nx) | outside(j, topology(grid, 2), grid.Ny)
-@inline behind_wall(i, j, k, grid::ImmersedBoundaryGrid) = inactive_cell(i, j, k, grid)
+# (`inactive_cell` takes the first cell beyond an open side for a part of the domain)
+@inline behind_wall(i, j, k, grid::ImmersedBoundaryGrid) = inactive_cell(i, j, k, grid) | behind_wall(i, j, k, grid.underlying_grid)
 @inline outside(i, ::Type{<:Union{Periodic, Flat}}, N) = false
 @inline outside(i, topology, N) = (i < 1) | (i > N)
 

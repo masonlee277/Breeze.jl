@@ -9,6 +9,7 @@ using Breeze.AtmosphereModels: AtmosphereModelBuoyancy, total_density
 using Breeze.Thermodynamics: saturation_specific_humidity
 using Breeze.TurbulenceClosures: MoistStaticStability, moist_stateᶜᶜᶜ, saturation_specific_humidityᶜᶜᶜ
 using Oceananigans
+using Oceananigans.Grids: Open
 using Oceananigans.TurbulenceClosures: buoyancy_force, buoyancy_tracers
 using Random: Xoshiro
 using Test
@@ -85,14 +86,17 @@ using Test
     end
 
     # Outside of the walls the densities follow the user's boundary conditions, and the stored fractions are copies of the first cells inside
-    @testset "halos behind walls" begin
-        grid = RectilinearGrid(default_arch, FT; size=(4, 32), x=(0, 400), z=(0, 3200), topology=(Bounded, Flat, Bounded))
-        base = buoyancy_force(AtmosphereModel(grid; microphysics=SaturationAdjustment(FT), advection=nothing))
+    # (no model runs with open sides, so the fields are those of a periodic box. Only what asks for the walls gets the other grid)
+    box(X) = RectilinearGrid(default_arch, FT; size=(4, 32), x=(0, 400), z=(0, 3200), topology=(X, Flat, Bounded))
+    with_ground(X) = ImmersedBoundaryGrid(box(X), GridFittedBottom(x -> 250))
+    @testset "halos behind walls, $name" for (name, grid) in ("walls" => box(Bounded), "open sides" => box(Open), "ground and walls" => with_ground(Bounded),
+                                                               "ground and open sides" => with_ground(Open))
+        base = buoyancy_force(AtmosphereModel(box(Periodic); microphysics=SaturationAdjustment(FT), advection=nothing))
         p3 = P3Microphysics(FT(1e-14), FT(1e-16), nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing)
         densities, ratios = (:ρqʳ, :ρqⁱ, :ρqʷⁱ), (:qʳ, :qⁱ, :qʷⁱ)
-        μ = NamedTuple{(:ρqᶜˡ, densities..., ratios...)}(ntuple(_ -> CenterField(grid), 7))
+        μ = NamedTuple{(:ρqᶜˡ, densities..., ratios...)}(ntuple(_ -> CenterField(box(Periodic)), 7))
         buoyancy = AtmosphereModelBuoyancy(base.dynamics, base.formulation, base.thermodynamic_constants, p3, μ)
-        T, qᵛ, ρ = CenterField(grid), CenterField(grid), total_density(base.dynamics)
+        T, qᵛ, ρ = CenterField(box(Periodic)), CenterField(box(Periodic)), total_density(base.dynamics)
         ss, rng, sure = MoistStaticStability(), Xoshiro(2), 0
         other(looks, exact) = TC.face_static_stability(looks..., FT(0.01), ss, buoyancy) !== TC.face_static_stability(exact..., FT(0.01), ss, buoyancy)
         for wall_value in FT.((0, 0.01, -0.01)), falling in FT.((0, 0.005))

@@ -6,12 +6,13 @@ using Oceananigans.Advection: AbstractUpwindBiasedAdvectionScheme, BoundsPreserv
                               momentum_weno_flux_divergence!, update_adaptive_timestep!, update_advection!,
                               use_async_horizontal_weno, use_streaming_vertical_weno
 using Oceananigans.Architectures: ReactantState, child_architecture
+using Oceananigans.Fields: forget_halo_regions!
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!, fill_halo_regions!,
                                        compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
                                        BoundaryCondition, Flux
 using Oceananigans.Fields: Field
-using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
+using Oceananigans.Grids: topology, wraps_around_itself, horizontally_extended_interior_kernel_parameters,
                           TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
@@ -21,7 +22,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization, switched_off
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -115,9 +116,14 @@ function compute_tracer_scalar_tendencies!(model, model_fields, advecting_veloci
     return nothing
 end
 
-function compute_closure_fields_and_halos!(model)
+function compute_closure_fields_and_halos!(model, left_to_stage = ())
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
-        @apply_regionally compute_horizontally_extended_closure_fields!(model)
+        if :unread_halos in left_to_stage
+            compute_closure_fields!(model.closure_fields, model.closure, model; parameters = :xyz)
+            foreach(field -> forget_halo_regions!((field,); only_rim = true), fields_without_halos(model.closure_fields, model.closure))
+        else
+            @apply_regionally compute_horizontally_extended_closure_fields!(model)
+        end
         fill_halo_regions!(model.closure_fields; only_local_halos=true)
     end
     return nothing
@@ -125,7 +131,7 @@ end
 
 function run_green_context_hbm_branch!(model, model_fields, advecting_velocities, thermodynamic_args,
                                        tracer_vertical_velocity, defer_closure, stage_prep!, left_to_stage)
-    defer_closure && compute_closure_fields_and_halos!(model)
+    defer_closure && compute_closure_fields_and_halos!(model, left_to_stage)
     if !isempty(model.tracers)
         tracer_advection = NamedTuple{keys(model.tracers)}(model.advection)
         update_subset_limiters!(tracer_advection, model)
@@ -145,7 +151,7 @@ function update_atmosphere_state_green_context!(update_radiation_fluxes!, model,
     compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true)
     tracer_density_to_specific!(model)
 
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...; left_to_stage)
     fill_density = !continuity_density_is_prognostic(model.dynamics)
     defer_closure = can_defer_closure_fields(model)
     compute_auxiliary_variables!(model; fill_momentum = false, fill_density,
@@ -184,7 +190,8 @@ function update_atmosphere_state_green_context!(update_radiation_fluxes!, model,
 end
 
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
-# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`.
+# tracers keep the specific values that `update_state!` works with, `:dry_mass_fraction`, and `:unread_halos`, which hold NaN until the
+# end of the step.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
                                   compute_tendencies, stage_prep! = nothing, left_to_stage = ())
     if use_green_context_update(model, callbacks, compute_tendencies)
@@ -200,7 +207,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true)
     tracer_density_to_specific!(model)
 
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...; left_to_stage)
     # Momentum is a prognostic field, filled just above, and so is the continuity density
     # unless it is a reference profile (anelastic dynamics).
     fill_density = !continuity_density_is_prognostic(model.dynamics)
@@ -388,7 +395,10 @@ end
 end
 
 function launch_tracer_density_to_specific!(grid, tracers::Tuple, density)
-    params = KernelParameters(axes(first(tracers).data)...)      # with halos
+    x, y, z = axes(first(tracers).data)      # with halos
+    # In a domain that wraps around itself, the halo fill behind this launch copies whole columns into the halos in x and y
+    in_columns = wraps_around_itself(grid) && !switched_off("F155")
+    params = in_columns ? KernelParameters(1:size(grid, 1), 1:size(grid, 2), z) : KernelParameters(x, y, z)
     launch!(grid.architecture, grid, params, _tracer_density_to_specific!, tracers, density)
     return nothing
 end
@@ -614,12 +624,17 @@ function compute_auxiliary_variables!(model; fill_momentum = true, fill_density 
     # field-less closures (a per-column ensemble of e.g. `VerticalScalarDiffusivity`, for which
     # `closure_fields === nothing`); there is nothing to compute or fill, so skip it. Field-carrying
     # closure arrays (e.g. CATKE) have non-`nothing` closure fields and are handled as usual.
-    compute_closure && compute_closure_fields_and_halos!(model)
+    compute_closure && compute_closure_fields_and_halos!(model, left_to_stage)
 
     # TODO: should we mask the auxiliary variables? They can also be masked in the kernel
 
     return nothing
 end
+
+# The fields of a `closure` whose halos `fill_halo_regions!` leaves out, because no cell reads them from its neighbors. `nothing` if that isn't known
+# to be all: then the closure is computed one cell past the interior, and what it reads there needs halos.
+fields_without_halos(closure_fields, closure) = nothing
+fields_without_halos(::Nothing, ::Nothing) = ()
 
 # Closure fields are computed one cell past the interior in x and y, from inputs whose halos are
 # already filled, so that across a seam between ranks only local halos need filling.

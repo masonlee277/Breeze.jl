@@ -12,7 +12,7 @@ using Oceananigans.Fields: AbstractField, ConstantField, Field, ZeroField
 using Oceananigans.Forcings: DirectionalMask, LinearTarget, MultipleForcings, Relaxation,
                              onefunction, zerofunction
 using Oceananigans.Architectures: ReactantState, child_architecture
-using Oceananigans.Grids: AbstractGrid, Center
+using Oceananigans.Grids: AbstractGrid, Center, wraps_around_itself
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: div_xyᶜᶜᶜ
@@ -593,9 +593,14 @@ is_autonomous_step(model, callbacks = ()) = false
 function is_autonomous_step(model::CompressibleAcousticModel, callbacks = ())
     arch = architecture(model.grid)
     supports_graphs(arch) || return false
-    is_autonomous_grid(model.grid) || return false
     model.timestepper isa AcousticRungeKutta3 || return false
     model.timestepper.rounding isa RoundToNearest || return false
+    return runs_only_known_code(model, callbacks)
+end
+
+# Whether nothing takes part in a step that a user has written, or that depends on the time
+function runs_only_known_code(model, callbacks)
+    is_autonomous_grid(model.grid) || return false
     isnothing(model.radiation) || return false
     isnothing(model.particles) || return false
     has_field_time_series(typeof(model)) && return false
@@ -831,6 +836,13 @@ function stage_replaces_tracers(model)
     return !any(conditions_read_tracers, values(prognostic_fields(model))) && !OceananigansUtils.switched_off("F129a")
 end
 
+# Whether the halos in x and y that no cell reads from its neighbors can wait for the end of the step. In between they hold NaN: a new kernel that reads
+# them shows. Not with callbacks, forcings or boundary conditions that we don't know, and not beside walls, other ranks and other regions. Listing `F155`
+# in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
+leaves_halos_unread(model, callbacks) =
+    !OceananigansUtils.switched_off("F155") && wraps_around_itself(model.grid) && runs_only_known_code(model, callbacks) &&
+    !isnothing(AtmosphereModels.fields_without_halos(model.closure_fields, model.closure))
+
 sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top, bcs.immersed)
 
 # Whether something of type `T` has a part of type `S`, or may have one because the type of a part isn't known
@@ -865,7 +877,8 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
     stage_prep! = hoist ? hoist_acoustic_stage_prep! : nothing
     stage_prep_hoisted = hoist ? Val(true) : Val(false)
     left_to_stage = ((stage_replaces_tracers(model) ? (:tracer_density,) : ())...,
-                     (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...)
+                     (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...,
+                     (leaves_halos_unread(model, callbacks) ? (:unread_halos,) : ())...)
 
     tick_stage!(model.clock, β₁ * Δt)
     AtmosphereModels.update_atmosphere_state!(AtmosphereModels.update_radiation!, model, callbacks;

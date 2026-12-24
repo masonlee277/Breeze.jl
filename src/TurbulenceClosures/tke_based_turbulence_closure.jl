@@ -477,6 +477,8 @@ function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...
     return nothing
 end
 
+AtmosphereModels.fields_without_halos(fields::TKEClosureFields, ::FlavorOfTKEClosure) = (fields.N², fields.ℓᵐ, fields.ℓˢ, fields.Lᵉ)
+
 needs_separate_stratification_envelope(closure::TKEBasedTurbulenceClosure) = closure.mixing_length isa GradientLimitedMixingLength
 needs_separate_stratification_envelope(closures::TKEClosureArray) = any(needs_separate_stratification_envelope, closures)
 

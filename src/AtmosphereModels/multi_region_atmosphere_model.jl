@@ -126,12 +126,27 @@ end
 # Dynamics without prognostic momentum carry an empty momentum tuple
 fill_horizontal_velocity_halos!(::NamedTuple{()}, args...; kwargs...) = nothing
 
-function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any, N}; kwargs...) where N
+# With `:unread_halos` in `left_to_stage`, the densities that no cell reads from its neighbors get NaN there, and only their bottom and top are filled.
+function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any, N}; left_to_stage = (), kwargs...) where N
     momentum = model.momentum
     fill_horizontal_velocity_halos!(momentum, args...; kwargs...)
     scalars = Base.structdiff(prognostic_fields(model), momentum)
+
+    if :unread_halos in left_to_stage
+        unread = values(scalars[densities_of_other_fields(model, scalars)])
+        scalars = Base.structdiff(scalars, scalars[densities_of_other_fields(model, scalars)])
+        forget_halo_regions!(unread)
+        fill_bottom_and_top_halo!(unread, args...; kwargs...)
+    end
+
     fill_halo_regions!(scalars, args...; kwargs...)
     return nothing
+end
+
+# The densities of `scalars` whose specific value lies in another field. Neighbors read that one: the fluxes, the limiters and the closures.
+function densities_of_other_fields(model, scalars)
+    specific = specific_closure_scalar_fields(model)
+    return filter(name -> haskey(specific, name) && specific[name] !== scalars[name], keys(scalars))
 end
 
 #####

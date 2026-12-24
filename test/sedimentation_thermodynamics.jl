@@ -363,7 +363,7 @@ end
         fall() = (r = random(); r < 0.5 ? zero(FT) : r < 0.98 ? -random() : r < 0.99 ? -40random() :
                                 -limit * (1 + 4eps(FT) * (2random() - 1)) - w[i, j, k])
         line_falls = isodd((i - 1) ÷ 32 + j + k)
-        quiet = i > 32 && j == 2 && k < 3
+        quiet = i > 32 && ((j == 2 && k < 3) || (j == 4 && 4 < k < 8))
         cloud[i, j, k], rain[i, j, k], ice[i, j, k] = 0, line_falls && !quiet ? fall() : 0, j > 4 ? fall() : 0
     end
 
@@ -388,6 +388,17 @@ end
     @test implicit(64, 2, 1)
     @test hidden(falls) > 0
     @test hidden(fastest_falls(grid, speeds)) == 0
+
+    # A state from a file, whose rain falls faster than that of the storm that stood in memory before: the numbers are those of the
+    # old speeds, until somebody doubts them
+    falls = fastest_falls(grid, speeds)
+    for i in 33:64
+        rain[i, 4, 6] = -45
+    end
+    @test hidden(falls) > 0
+    AM.doubt_fastest_falls!(falls)
+    @test hidden(falls) == 0
+    @test all(c -> question(falls)(c...), cells)
 
     # NaN says "yes" for all of its line
     ice[33, 1, 5] = FT(NaN)

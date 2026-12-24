@@ -104,8 +104,8 @@ end
 ##### from one number for 32 cells whether it has to load the speeds. Whoever computes new speeds writes these with them.
 ##### `FastestFalls` stands where a mask of active warps does, and says more.
 #####
-##### NOT SAFE YET after a restart from a file, or a callback that writes the fall speeds itself: the first stage then reads
-##### the numbers of the speeds before. They have to say "anything may fall" there (`Inf`), which nobody sets so far.
+##### After a restart from a file, or a callback that may write the fall speeds itself, `doubt_fastest_falls!` has to run before
+##### the next launch that reads them. NOBODY CALLS IT YET, so the switch F144 isn't safe there.
 #####
 
 """
@@ -129,6 +129,16 @@ function FastestFalls{M}(arch, grid, speeds) where M
 end
 
 reset_warp_mask!(::FastestFalls) = nothing      # every line is written anew
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Say that anything may fall in every line. This is always right, and it costs one stage in which every line is looked at. It has to
+run after something other than the microphysics may have written the fall speeds: a restart from a file, or a callback. It is a
+launch on the device, so it also belongs before a step that is replayed.
+"""
+doubt_fastest_falls!(falls::FastestFalls) = (fill!(falls.array, convert(eltype(falls.array), Inf)); nothing)
+doubt_fastest_falls!(mask) = nothing
 
 @inline line_of_cell(i) = (i - 1) >> 5 + 1
 

@@ -61,7 +61,8 @@ function compute_closure_fields_and_halos!(model)
     return nothing
 end
 
-# What a scheme remembers about the microphysical fields from one stage to the next, it forgets here
+# What a scheme remembers about the microphysical fields from one stage to the next, it forgets here. It has to lie among them:
+# what a time stepper or an advection scheme remembered would stay, so whoever adds such a thing also adds it to these two lines
 TimeSteppers.fields_were_written!(model::AtmosphereModel) = foreach(fields_were_written!, values(model.microphysical_fields))
 TimeSteppers.remembers_fields(model::AtmosphereModel) = any(remembers_fields, values(model.microphysical_fields))
 

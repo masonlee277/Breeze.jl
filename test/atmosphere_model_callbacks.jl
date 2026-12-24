@@ -99,7 +99,7 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
             @test count_during(() -> step(callbacks = [Callback(only_reads, IterationInterval(1); callsite)])) == 0
         end
 
-        # In a run: when it begins, and after each callback that may write. Not after the three that every simulation has (stop time,
+        # In a run: when it begins, when it ends, and after each callback that may write. Not after the three that every simulation has (stop time,
         # stop iteration, wall time), and not after one that only reads
         run_steps(steps; callbacks...) = begin
             simulation = Simulation(model; Δt=FT(1), stop_time=model.clock.time + steps, verbose=false)
@@ -108,11 +108,11 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         end
         writes(simulation) = (interior(simulation.model.temperature, 1, 1, 1) .= 300; nothing)
         first_iteration = model.clock.iteration
-        @test count_during(() -> run_steps(4)) == 1
+        @test count_during(() -> run_steps(4)) == 2
         @test model.clock.iteration == first_iteration + 4
-        @test count_during(() -> run_steps(4; reads=(only_reads, 1))) == 1
+        @test count_during(() -> run_steps(4; reads=(only_reads, 1))) == 2
         multiples_of_2 = count(iseven, model.clock.iteration+1:model.clock.iteration+4)
-        @test count_during(() -> run_steps(4; writes=(writes, 2))) == 1 + multiples_of_2
+        @test count_during(() -> run_steps(4; writes=(writes, 2))) == 2 + multiples_of_2
 
         # In each step with a time stepper that doesn't know
         forgotten[] = 0

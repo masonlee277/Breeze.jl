@@ -96,6 +96,22 @@ qᵛ⁺ᵐ = Breeze.Thermodynamics.saturation_specific_humidity(T, ρ, constants
     return pᵛ⁺ / (ρ * Rᵛ * T)
 end
 
+# How far the approximate saturation can be from the exact one, as a part of it: far more than was found between 128 and 512 K
+const APPROXIMATE_SATURATION_ERROR = 1e-3
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+[`saturation_specific_humidity`](@ref) over the surface of `equilibrium` at temperature `T`, to within a thousandth, from
+approximate functions of the processor. Other saturation curves than that of Clausius and Clapeyron are evaluated exactly.
+"""
+@inline function approximate_saturation_specific_humidity(T, ρ, constants, equilibrium)
+    pᵛ⁺ = approximate_saturation_vapor_pressure(T, constants, equilibrated_surface(equilibrium, T))
+    return pᵛ⁺ * approximate_inverse(T) / vapor_gas_constant(constants) * approximate_inverse(ρ)
+end
+
+@inline approximate_saturation_vapor_pressure(T, constants, surface) = saturation_vapor_pressure(T, constants, surface)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

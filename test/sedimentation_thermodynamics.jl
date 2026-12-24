@@ -5,7 +5,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, BoundsPreservingWENO
 using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: fields_were_written!, update_state!
-using Oceananigans.Utils: LineWords, SumOfArrays, launch!, pack_bounds, store_line_word!
+using Oceananigans.Utils: KernelParameters, LineWords, SumOfArrays, launch!, pack_bounds, store_line_word!
 
 const AM = Breeze.AtmosphereModels
 const TH = Breeze.Thermodynamics
@@ -361,7 +361,7 @@ end
 #####
 
 # The word of the falls stands behind that of somebody else, as when the diagnosis also keeps a book of its empty lines
-new_falls(grid) = AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid))
+new_falls(grid) = AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid; levels_above = 6))
 store_falls!(falls, i, j, k, speeds) = store_line_word!(falls.words, Val(2), i, j, k, pack_bounds(speeds))
 
 # An array that checks its bounds also where a kernel says `@inbounds`
@@ -372,9 +372,9 @@ Base.size(a::ChecksBounds) = size(a.array)
 Base.getindex(a::ChecksBounds{T, N}, I::Vararg{Int, N}) where {T, N} = (checkbounds(Bool, a.array, I...) || throw(BoundsError(a.array, I)); a.array[I...])
 
 # What the kernel of the fall speeds leaves on a GPU, from the finished fields. `scale` below one plants a fault
-function fastest_falls(grid, speeds; scale = 1)
+function fastest_falls(grid, speeds; scale = 1, faces = grid.Nz + 1)
     falls = new_falls(grid)
-    for k in 1:(grid.Nz + 1), j in 1:grid.Ny, i₁ in 1:32:grid.Nx
+    for k in 1:faces, j in 1:grid.Ny, i₁ in 1:32:grid.Nx
         largest = map(w -> maximum(abs(w[i, j, k]) for i in i₁:(i₁ + 31)), speeds)
         store_falls!(falls, i₁, j, k, map(w -> scale * w, largest))
     end
@@ -480,4 +480,108 @@ end
     @test all(question(falls)(i, 1, k) for i in 33:64, k in 4:5)
     @test hidden(falls) == 0
     @test marks((falls, speeds)) == marks(nothing)
+end
+
+@testset "Visiting only the levels where something falls changes no bit [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    constants = ThermodynamicConstants(FT)
+    seed = UInt64(232)
+    random() = (seed = seed * 6364136223846793005 + 1442695040888963407; FT((seed >> 11) / 2^53))
+    random!(field) = map!(_ -> random(), parent(field), parent(field))
+    same(a, b) = all(isequal.(a, b))      # (NaN is NaN, and 0 isn't -0)
+
+    # Heights that end within six levels, that can't be halved, and whose halves begin anywhere in the six levels
+    for Nz in (5, 12, 13, 25), compressible in (true, false)
+        grid = RectilinearGrid(CPU(), FT; size = (64, 2, Nz), halo = (4, 4, 4), x = (0, 64e3), y = (0, 2e3),
+                               z = [100 * k * (1 + FT(0.05) * k) for k in 0:Nz], topology = (Periodic, Periodic, Bounded))
+        td = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
+        advection = WENO(FT; order = 5, bounds = (zero(FT), one(FT)), time_discretization = td)
+        dynamics = compressible ? CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature = 290) :
+                                  AnelasticDynamics(ReferenceState(grid, constants; base_pressure = 1e5, potential_temperature = 290))
+        model = AtmosphereModel(grid; dynamics, formulation = compressible ? :LiquidIcePotentialTemperature : :StaticEnergy,
+                                thermodynamic_constants = constants, microphysics = SedimentationOnly(Val(:liquid), FT(3), false),
+                                scalar_advection = (; ρqʳ = advection))
+        set!(model; T = (x, y, z) -> 295 - FT(0.01) * z + sin(x), qᵛ = FT(0.008), qʳ = (x, y, z) -> FT(1e-3) * (1 + cos(x)),
+             (compressible ? (; ρ = 1) : (;))...)
+        update_state!(model)
+        fall = first(values(model.sedimentation))
+        fall.advection.time_discretization.Δt[] = 12      # so that a part of the fast falls is left to the implicit solve
+        random!(fall.advection.bounds.limiter)
+
+        cloud, rain, ice, wᵗ = (Field{Center, Center, Face}(grid) for _ in 1:4)
+        humidities = ntuple(_ -> CenterField(grid), 4)
+        condensates = map((w, q, f) -> AM.SedimentingCondensate(w, q, fall.density, f, fall.advection), (cloud, rain, ice, ice), humidities, (1, 1, 0, 1))
+        speeds, numbers = (cloud, rain, ice), (Val(1), Val(2), Val(3), Val(3))
+        start = CenterField(grid)
+        arguments = (wᵗ, model.formulation, model.dynamics, model.thermodynamic_constants, model.microphysics, model.microphysical_fields,
+                     AM.specific_prognostic_moisture(model), model.temperature)
+
+        everywhere() = (G = deepcopy(start); launch!(CPU(), grid, :xyz, AM._add_sedimentation_tendency!, G, grid, condensates, arguments..., nothing); parent(G))
+        function by_words(falls, parts; speeds = speeds)
+            G = deepcopy(start)
+            launch!(CPU(), grid, KernelParameters((64, 2, parts), (0, 0, 0)), AM._visit_falling_levels!, G, grid, Val(parts), falls, condensates,
+                    numbers, speeds, arguments...; workgroup = Val((32, 4)))
+            return parent(G)
+        end
+        agree(falls = fastest_falls(grid, speeds); options...) = all(parts -> same(by_words(falls, parts; options...), everywhere()), 1:2)
+        # NaN behind each bound that says that nothing falls: whoever loads the speed all the same stores another number
+        function unknown_where_nothing_falls()
+            map(speeds) do w
+                hidden = deepcopy(w)
+                for k in 1:(Nz + 1), j in 1:2, line in (1:32, 33:64)
+                    all(i -> w[i, j, k] == 0, line) && foreach(i -> hidden[i, j, k] = NaN, line)
+                end
+                hidden
+            end
+        end
+
+        foreach(random!, (start, humidities...))
+        wind(i, j, k) = k == 1 ? 0 : 20random() - 10
+        fast(share) = random() < share ? -FT(30) * random()^3 : -zero(FT)
+        for share_of_levels in (0, 0.2, 0.6, 1), share in (0.1, 1)
+            for k in 1:(Nz + 1), j in 1:2, line in (1:32, 33:64), w in speeds
+                falls_here = random() < share_of_levels
+                foreach(i -> w[i, j, k] = falls_here ? fast(share) : 0, line)
+            end
+            for q in humidities, k in -3:(Nz + 4), j in 1:2, i in 1:64      # layers with nothing, and with a zero of either sign
+                r = random()
+                q[i, j, k] = isodd(fld(k, 5)) ? copysign(zero(FT), r - FT(0.5)) : r / 100
+            end
+            for k in 1:(Nz + 1), j in 1:2, i in 1:64      # some falls stand still in the wind
+                wᵗ[i, j, k] = random() < 0.1 ? -rain[i, j, k] : wind(i, j, k)
+            end
+            @test agree()
+            @test agree(fastest_falls(grid, speeds; faces = Nz))      # nobody writes the word of the uppermost face: it says "anything"
+            @test agree(; speeds = unknown_where_nothing_falls())
+            @test share_of_levels > 0 || same(everywhere(), parent(start))
+            @test share_of_levels == 0 || share < 1 || !same(everywhere(), parent(start))
+            @test share_of_levels == 0 || share < 1 || !agree(fastest_falls(grid, speeds; scale = 0))      # a wrong word is noticed
+        end
+
+        # NaN in a humidity, in a speed, and in the wind, near the middle and at both ends
+        for (w, q) in ((rain, humidities[2]), (ice, humidities[4])), k in (1, cld(Nz, 2), cld(Nz, 2) + 1, Nz)
+            old = q[40, 1, k], w[7, 2, k], wᵗ[50, 2, k]
+            q[40, 1, k], w[7, 2, k], wᵗ[50, 2, k] = NaN, NaN, NaN
+            @test any(isnan, everywhere())
+            @test agree()
+            q[40, 1, k], w[7, 2, k], wᵗ[50, 2, k] = old
+        end
+    end
+
+    # Only where the words are there, and only for transport that the loaded form knows
+    grid = RectilinearGrid(CPU(), FT; size = (64, 8, 12), extent = (1, 1, 1))
+    speeds = ntuple(_ -> Field{Center, Center, Face}(grid), 5)
+    condensate(speed, advection) = AM.SedimentingCondensate(speed, nothing, nothing, 1, advection)
+    bounded = WENO(FT; order = 5, bounds = (zero(FT), one(FT)))
+    known, other, speed_of_a_number = condensate(speeds[2], bounded), condensate(speeds[2], WENO(FT; order = 5)), condensate(speeds[4], bounded)
+    visits(falls, condensates...) = AM.visits_falling_levels(grid, falls, condensates, speeds, FT)
+    @test !visits(new_falls(grid), known)      # switched off
+    withenv("AEOLUS_INFRA_ENABLE" => "F232") do
+        @test visits(new_falls(grid), known, known) == AM.goes_up_by_words()
+        @test !visits(new_falls(grid), known, other)
+        @test !visits(new_falls(grid), known, speed_of_a_number)
+        @test !visits(AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid)), known)      # without room for the words of six levels
+        @test !visits(nothing, known)
+        @test !visits(AM.allocate_warp_mask(CPU(), grid), known)
+    end
 end

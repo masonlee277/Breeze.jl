@@ -25,7 +25,7 @@ using Oceananigans.Utils: Utils as OceananigansUtils, GraphCache, execute_captur
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
     LastStep,
-    continues,
+    continues!,
     fields_were_written!,
     finish_step!,
     next_time,
@@ -791,7 +791,7 @@ linearized acoustic substepping.
 function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, Δt; callbacks = ())
 
     ts = model.timestepper
-    continues(ts.last_step, model.clock) || fields_were_written!(model)      # before a recorded step is replayed
+    continues!(ts.last_step, model.clock) || fields_were_written!(model)      # before a recorded step is replayed
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
     if !isnothing(ts.graph_cache) && model.clock.stage == 1 && is_autonomous_step(model, callbacks)

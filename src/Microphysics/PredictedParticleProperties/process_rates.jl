@@ -270,7 +270,7 @@ struct P3ProcessRates{FT}
 end
 
 @inline function p3_phase1_rates(p3, ρ, ℳ, constants, state::P3DerivedState,
-                                 temperature_tendency, pressure_tendency, Γ = nothing, replaced = false)
+                                 temperature_tendency, pressure_tendency, Γ = nothing)
     FT = typeof(ρ)
 
     # Unpack derived state (field access on concrete struct — GPU-safe)
@@ -299,16 +299,12 @@ end
                                                       transport, q,
                                                       state.μᶜˡ, state.λᶜˡ, state.nᶜˡ,
                                                       temperature_tendency, pressure_tendency,
-                                                      state.lookups, Γ, replaced)
+                                                      state.lookups, Γ)
     condensation = vapor_rates.condensation
 
     # Cloud droplet activation
-    activation = if replaced && !explicit_exchange_is_read(p3, total_ice_mass(ℳ.qⁱ, qʷⁱ), vapor_rates.ice_relaxation)
-        (; mass = zero(FT), number = zero(FT))
-    else
-        compute_cloud_droplet_activation(p3.aerosol, p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.nᵃ,
-                                         seed_vapor(p3.aerosol, Γ, qᵛ), qᵛ⁺ˡ, T, ρ, constants)
-    end
+    activation = compute_cloud_droplet_activation(p3.aerosol, p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.nᵃ,
+                                                  seed_vapor(p3.aerosol, Γ, qᵛ), qᵛ⁺ˡ, T, ρ, constants)
     ccn_activation_mass = activation.mass
     ccn_activation_number = activation.number
 
@@ -731,10 +727,8 @@ end
     Γ = cloud_condensation_correlation(p3.condensation, subgrid_statistics, qᵛ, qᵛ⁺ˡ,
                                        ℳ_adjusted.qᶜˡ, T, P, ρ, constants)
 
-    # Whether implicit rates take the place of the explicit exchange, so that it is only computed where it is read
-    replaced = asks(ask_first, ρ) && liquid_relaxation_is_active(liquid_stage)
     phase1 = p3_phase1_rates(p3, ρ, ℳ_adjusted, constants, state,
-                             temperature_tendency, pressure_tendency, Γ, replaced)
+                             temperature_tendency, pressure_tendency, Γ)
     phase2 = p3_phase2_rates(p3, ρ, ℳ_adjusted, constants, state, phase1)
 
     # === EXTRACT RATES INTO LOCAL VARIABLES FOR SINK LIMITING ===
@@ -852,15 +846,11 @@ end
     # budgets, so the cloud/rain/ice budgets below must see the final vapor-limited
     # rates.
     qᵗ = q.vapor + q.liquid + q.ice
-    liquid_rates = if replaced && !explicit_exchange_is_read(p3, total_ice_mass(qⁱ, qʷⁱ), phase1.ice_relaxation)
-        (; cond = condensation, ccn_activation_mass, ccn_activation_number, rain_cond = rain_condensation,
-         rain_evap = rain_evaporation, coat_cond = coating_condensation, coat_evap = coating_evaporation)
-    else
-        limit_liquid_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
-                                 rain_condensation, rain_evaporation, coating_condensation, coating_evaporation,
-                                 qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
-                                 temperature_tendency, pressure_tendency, Γ)
-    end
+    liquid_rates = limit_liquid_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                            rain_condensation, rain_evaporation, coating_condensation,
+                                            coating_evaporation,
+                                            qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
+                                            temperature_tendency, pressure_tendency, Γ)
     # On the grid, the liquid vapor exchange and activation are instead advanced implicitly over
     # the coming stage (see `implicit_liquid_relaxation.jl`); the explicit caps above stay the
     # gridless path and the fallback before the first time step.

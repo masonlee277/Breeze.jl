@@ -757,7 +757,7 @@ function captured_acoustic_time_step!(model, timestep)
 
     parity = (cow_parity(model), map(pair -> shares_memory(pair...) && map(AtmosphereModels.cow_parent_parity ∘ parent, pair),
                                      fields_and_copies(model)))
-    key = (timestep, entry_stage_timestep, final_stage_timestep, parity, model, ts.Gⁿ)
+    key = (timestep, entry_stage_timestep, final_stage_timestep, parity, model, AtmosphereModels.parts(model), ts.Gⁿ)
 
     execute_captured!(ts.graph_cache, arch, key) do
         run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow)

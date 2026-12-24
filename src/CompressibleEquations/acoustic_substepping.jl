@@ -1632,8 +1632,14 @@ end
 #####
 
 # Not where the difference gets a residual, or the start state is computed when it is read. Listing `F142` in `AEOLUS_INFRA_DISABLE` turns it off.
-starts_from_difference(start, residual, U⁰) = false
-starts_from_difference(::KnownStart{false}, ::Nothing, U⁰) = U⁰.ρu isa Field && U⁰.ρv isa Field && !switched_off("F142")
+# Nor where the perturbations are stored in another type of number, which rounds the difference.
+starts_from_difference(start, residual, U⁰, momentum_perturbation) = false
+
+function starts_from_difference(::KnownStart{false}, ::Nothing, U⁰, momentum_perturbation)
+    (; u, v) = momentum_perturbation
+    return U⁰.ρu isa Field && U⁰.ρv isa Field && eltype(u) === eltype(U⁰.ρu) && eltype(v) === eltype(U⁰.ρv) && !switched_off("F142")
+end
+
 starts_from_difference(stage::NamedTuple) = get(stage, :starts_from_difference, Val(false)) === Val(true)
 
 # The substepper for the first horizontal step of a stage
@@ -1875,7 +1881,7 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
     # substep (see `fused_divergence_damping`) then adds exactly zero.
     ρᵡ = thermodynamic_density(model.formulation)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
-    differs = starts_from_difference(start, residual, Uᴸ_outer)
+    differs = starts_from_difference(start, residual, Uᴸ_outer, substepper.momentum_perturbation)
     launch_stage_start!(substepper, model, before, _ ->
            (:xyz, _initialize_stage_perturbations!,
             substepper.density_perturbation,
@@ -4009,7 +4015,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Nτ, Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)),
              sums_beside = Val(sums_beside(start, substepper.damping, at_once)),
-             starts_from_difference = Val(starts_from_difference(start, start_residual, Uᴸ)))
+             starts_from_difference = Val(starts_from_difference(start, start_residual, Uᴸ, substepper.momentum_perturbation)))
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)

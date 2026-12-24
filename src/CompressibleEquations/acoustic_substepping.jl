@@ -3389,13 +3389,15 @@ function factor_implicit_advection!(model, substepper, advection::AdaptiveImplic
     return nothing
 end
 
-# A factorized solver with the coefficients of the model's implicit solver (`implicit_diffusion_solver`)
+# A factorized solver with the coefficients of the model's implicit solver (`implicit_diffusion_solver`). The kernel
+# that reads its factors asks `is_identity` for each column.
 factorized_implicit_solver(grid) =
     BatchedTridiagonalSolver(grid;
                              lower_diagonal = VerticallyImplicitDiffusionLowerDiagonal(),
                              diagonal       = VerticallyImplicitDiffusionDiagonal(),
                              upper_diagonal = VerticallyImplicitDiffusionUpperDiagonal(),
-                             factorized = true)
+                             factorized = true,
+                             leave_out_identity = true)
 
 # The coefficient arguments `Oceananigans.TimeSteppers.implicit_step!` passes to `solve!`: the vertically
 # implicit closures (`nothing` for the substep's solve, which integrates advection alone), the advection

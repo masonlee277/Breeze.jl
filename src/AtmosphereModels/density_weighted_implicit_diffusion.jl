@@ -40,13 +40,14 @@ using Oceananigans.Advection:
     densityᶜᶜᶠ,
     implicit_vertical_velocity,
     implicit_vertical_velocityᶜᶜᶠ,
+    may_be_implicitᶜᶜᶠ,
     implicit_advection_upper_diagonal,
     implicit_advection_lower_diagonal,
     implicit_advection_diagonal
 
 using Oceananigans.Grids: Center, Face, ZDirection
 using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume
-using Oceananigans.Utils: SumOfArrays
+using Oceananigans.Utils: SumOfArrays, line_bound, switched_on
 using Oceananigans.TurbulenceClosures:
     ScalarDiffusivity,
     VerticallyImplicitDiffusionLowerDiagonal,
@@ -391,6 +392,33 @@ end
     return lower_active | upper_active
 end
 
+# Can a condensate fall implicitly in this cell? Asked with the fastest fall of the line of 32 cells: |w + wˢ| is at most |w| plus
+# that, also after rounding, so where the answer is no `has_implicit_sedimentation` is false, and the speeds needn't be loaded.
+# Without these numbers, from a mask of the warps in which something falls, or from nothing.
+@inline may_fall_implicitly(falls, i, j, k, grid, condensates, speed_numbers, wᵗ) = warp_active(falls, i, j, k, grid.Nx, grid.Ny)
+
+@inline function may_fall_implicitly(falls::FastestFalls, i, j, k, grid, condensates, speed_numbers, wᵗ)
+    word⁻, word⁺ = fastest_falls(falls, i, j, k)
+    mass_falls(falls, word⁻ | word⁺) || return false
+    @inbounds w⁻, w⁺ = abs(wᵗ[i, j, k]), abs(wᵗ[i, j, k + 1])
+    return reduce(|, map((condensate, n) -> condensate_may_fall_implicitly(i, j, k, grid, condensate.advection, n, word⁻, word⁺, w⁻, w⁺),
+                         condensates, speed_numbers))
+end
+
+@inline condensate_may_fall_implicitly(i, j, k, grid, advection, speed_number, word⁻, word⁺, w⁻, w⁺) = false
+@inline function condensate_may_fall_implicitly(i, j, k, grid, advection::AIVA, n, word⁻, word⁺, w⁻, w⁺)
+    scheme = vertical_scheme(advection)
+    td = time_discretization(scheme)
+    F⁻, F⁺ = line_bound(word⁻, n, eltype(grid)), line_bound(word⁺, n, eltype(grid))
+    return ((F⁻ != 0) & may_be_implicitᶜᶜᶠ(i, j, k, grid, scheme, td, w⁻ + F⁻)) |
+           ((F⁺ != 0) & may_be_implicitᶜᶜᶠ(i, j, k + 1, grid, scheme, td, w⁺ + F⁺))
+end
+
+# Which of the `speeds` of the microphysics is that of each condensate? Two can fall with the same one, as ice and the water on it
+condensate_speed_numbers(::Any, condensates, speeds) = nothing
+condensate_speed_numbers(::FastestFalls{M}, condensates, speeds) where M =
+    map(c -> Val(something(findfirst(w -> w === c.velocity, speeds[1:M]))), condensates)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -421,11 +449,13 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     φ = thermodynamic_density(model.formulation)
     microphysics = sedimentation_microphysics(model.microphysics)
     microphysical_fields = sedimentation_microphysical_fields(model.microphysics, model.microphysical_fields)
+    falls = switched_on("F144") ? sedimentation_active_warps(model.microphysics, model.microphysical_fields) : nothing
+    speed_numbers = condensate_speed_numbers(falls, condensates, fall_speeds(model.microphysics, model.microphysical_fields))
     launch!(arch, grid, :xyz, _implicit_sedimentation_step!,
             φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w, ρ,
             formulation, model.dynamics, model.thermodynamic_constants, microphysics,
             microphysical_fields, specific_prognostic_moisture(model),
-            content_temperature(formulation, model.temperature))
+            content_temperature(formulation, model.temperature), falls, speed_numbers)
     return nothing
 end
 
@@ -477,8 +507,10 @@ which the tracers' solves have moved away from the one the temperature field was
 content_temperature(formulation, temperature_field) = temperature_field
 
 @kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
-                                               microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
+                                               microphysics, microphysical_fields, specific_prognostic_moisture, temperature,
+                                               falls, speed_numbers)
     i, j, k = @index(Global, NTuple)
+    may_fall_implicitly(falls, i, j, k, grid, condensates, speed_numbers, wᵗ) || return nothing
     may_fall = !loads_fall_speeds_together() || has_sedimentation_velocity(i, j, k, condensates)
     if !allow_sparse_branches(eltype(φ)) || (may_fall && has_implicit_sedimentation(i, j, k, grid, condensates, wᵗ))
         tendency = sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, implicit_condensate_mass_fluxes,

@@ -1314,7 +1314,7 @@ $(TYPEDFIELDS)
 A condensate mass that sediments, as `model.sedimentation` holds it: one for every name in
 [`condensate_field_names`](@ref) with a [`sedimentation_velocity`](@ref), keyed by that name.
 """
-struct SedimentingCondensate{W, Q, D, P, A}
+struct SedimentingCondensate{W, Q, D, P, A, R}
     "Signed vertical sedimentation velocity field [m s⁻¹], negative for downward motion"
     velocity :: W
     "Specific humidity field of the condensate [kg kg⁻¹]"
@@ -1325,11 +1325,16 @@ struct SedimentingCondensate{W, Q, D, P, A}
     liquid_fraction :: P
     "Advection scheme that transports the condensate mass"
     advection :: A
+    "Whether it falls at the speed of another condensate, so that it can be absent where it falls: `Val(true)` or `Val(false)`"
+    rides :: R
 end
+
+SedimentingCondensate(velocity, specific_humidity, density, liquid_fraction, advection) =
+    SedimentingCondensate(velocity, specific_humidity, density, liquid_fraction, advection, Val(false))
 
 Adapt.adapt_structure(to, c::SedimentingCondensate) =
     SedimentingCondensate(adapt(to, c.velocity), adapt(to, c.specific_humidity), adapt(to, c.density),
-                          adapt(to, c.liquid_fraction), adapt(to, c.advection))
+                          adapt(to, c.liquid_fraction), adapt(to, c.advection), c.rides)
 
 Base.summary(c::SedimentingCondensate) = string("SedimentingCondensate(", liquid_fraction_summary(c.liquid_fraction), ", ", summary(c.advection), ")")
 Base.show(io::IO, c::SedimentingCondensate) = print(io, summary(c))
@@ -1376,7 +1381,9 @@ function sedimenting_condensate(microphysics, μ, advection, ::Val{name}) where 
                             "so its latent heat could not follow the falling mass."))
     specific_humidity = getproperty(μ, specific_field_name(name))
     density = getproperty(μ, name)
-    return SedimentingCondensate(velocity, specific_humidity, density, liquid_fraction, getproperty(advection, name))
+    # Listing `F202` in the environment variable `AEOLUS_INFRA_ENABLE` lets kernels ask whether such a condensate is there at all
+    rides = Utils.switched_on("F202") && sedimentation_velocity_key(microphysics, Val(name)) !== Val(name)
+    return SedimentingCondensate(velocity, specific_humidity, density, liquid_fraction, getproperty(advection, name), Val(rides))
 end
 
 #####
@@ -1553,7 +1560,7 @@ end
         @inbounds wˢ⁺ = w[i, j, k + 1]
         active = (wˢ⁻ != 0) | (wˢ⁺ != 0)
     end
-    if active
+    if active && is_present(i, j, k, grid, condensate, condensate.rides, mass_fluxes)
         f = condensate.liquid_fraction
         F⁻, F⁺ = mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
         χ = liquid_fraction_content(f, c⁰.χ)
@@ -1628,6 +1635,20 @@ mirrors the solve's coefficients (see `density_weighted_implicit_diffusion.jl`).
 
 @inline implicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ) =
     implicit_sedimentation_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.density, ρ)
+
+# Is there anything of a condensate that falls at the speed of another one, in the levels from which `mass_fluxes` through
+# both faces of the cell are reconstructed? Without any, all of them are zero. The values are loaded for the fluxes anyway
+@inline is_present(i, j, k, grid, condensate, rides, mass_fluxes) = true
+
+@inline function is_present(i, j, k, grid, condensate, ::Val{true}, ::typeof(explicit_condensate_mass_fluxes))
+    allow_sparse_branches(eltype(grid)) || return true
+    q, reach = condensate.specific_humidity, levels_read(vertical_scheme(condensate.advection))
+    return @inbounds reduce(|, ntuple(n -> (Base.@_inline_meta; q[i, j, k + n - 1 - reach] != 0), Val(2reach + 1)))
+end
+
+# How many levels on each side of a face a scheme reads
+@inline levels_read(::Oceananigans.Advection.AbstractAdvectionScheme{N}) where N = N
+@inline levels_read(::Nothing) = 0
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

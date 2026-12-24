@@ -394,6 +394,13 @@ end
     @test last(question_of_marks((falls, speeds), falling(speeds))) == (Val(1), Val(2), Val(3), nothing)
     @test marks((falls, speeds)) == marks(nothing)
     @test marks((fastest_falls(grid, speeds; scale = 1/2), speeds)) != marks(nothing)
+    # one test for all fields if they have the same limit, and one for each if not
+    @test question_of_marks((falls, speeds), falling(speeds))[3] === td
+    tight = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.2)); tight.Δt[] = 8
+    limits = (td, tight, td, tight)
+    apart(asked) = [CE.advection_may_be_implicit(c..., grid, CE.question_of_marks(asked, falling(speeds), limits)...) for c in cells]
+    @test CE.question_of_marks((falls, speeds), falling(speeds), limits)[3] === limits
+    @test apart((falls, speeds)) == apart(nothing) != marks(nothing)
     # where a bound decides, no speed is loaded: NaN in its place would be a yes
     unknown = map(speed -> fill!(similar(speed), NaN), speeds)
     @test count(!any, marks((falls, unknown), falling(unknown))) > 1000

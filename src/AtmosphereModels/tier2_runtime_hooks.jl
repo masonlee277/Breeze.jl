@@ -4,7 +4,6 @@
 
 using Oceananigans: instantiated_location
 using Oceananigans.Architectures: ReactantState, architecture, array_type, child_architecture
-using Oceananigans.BoundaryConditions: BoundaryCondition, DistributedCommunication, Flux, Gradient, Mixed, MultiRegionCommunication, NormalFlow, Periodic, Value, Zipper
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: Grids, offset_data
 using Oceananigans.Utils: Utils, StaticStridesOffsetArray, isregional, rewrap
@@ -159,8 +158,11 @@ function keeps_state_outside(field)
     return !isnothing(bcs) && any(keeps_state, (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top))
 end
 
-const Stateless = Union{Periodic, Flux, Gradient, Mixed, Value{Nothing}, NormalFlow{Nothing}, DistributedCommunication, MultiRegionCommunication, Zipper}
-keeps_state(::Union{Nothing, BoundaryCondition{<:Stateless}}) = false
+# (`Periodic` is also the name of a topology.)
+const StatelessClassification = Union{BoundaryConditions.Periodic, BoundaryConditions.Flux, BoundaryConditions.Gradient, BoundaryConditions.Mixed,
+                                      BoundaryConditions.Value{Nothing}, BoundaryConditions.NormalFlow{Nothing}, BoundaryConditions.Zipper,
+                                      BoundaryConditions.DistributedCommunication, BoundaryConditions.MultiRegionCommunication}
+keeps_state(::Union{Nothing, BoundaryConditions.BoundaryCondition{<:StatelessClassification}}) = false
 keeps_state(boundary_condition) = true
 
 function cow_pair_scalar_field(field::Field)

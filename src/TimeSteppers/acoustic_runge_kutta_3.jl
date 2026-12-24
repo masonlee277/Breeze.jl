@@ -695,10 +695,13 @@ function advance_cow_slots!(model)
         if is_cow_parent(parent(field))
             copy_parent!(U⁰[name], field)
             prepare_cow_write!(field; overwrite_mode = :full_interior)
-            # (the diagnosis has computed the densities of the tracers in the memory of `U⁰`, see `take_tracer_densities!`)
-            name in keys(model.tracers) && AtmosphereModels.converts_tracers_with_diagnosis(model) &&
-                AtmosphereModels.have_two_memories(field, U⁰[name]) && AtmosphereModels.exchange_memory!(field, U⁰[name])
         end
+    end
+
+    # (as `AtmosphereModels.take_tracer_densities!` does at the end of the step)
+    densities = tracers_of_step_start(model)
+    if AtmosphereModels.computes_tracer_densities(model, densities)
+        foreach(AtmosphereModels.exchange_memory!, values(model.tracers), densities)
     end
     return nothing
 end

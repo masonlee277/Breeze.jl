@@ -75,8 +75,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # and (when enabled) pressure before halo fills, batching `total_density` into the
     # auxiliary halo fill; then convert all tracers symmetrically over parent arrays.
     converted = converts_tracers_with_diagnosis(model)
-    # (a callback may change the specific tracers, which then have to be converted back)
-    computes_densities = converted && !isnothing(spare_tracers) && isempty(callbacks) && all(map(have_two_memories, values(model.tracers), spare_tracers))
+    computes_densities = isempty(callbacks) && computes_tracer_densities(model, spare_tracers)
     compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true, convert_tracers = converted,
                                                spare_tracers = computes_densities ? spare_tracers : nothing)
     converted || tracer_density_to_specific!(model)
@@ -165,6 +164,12 @@ end
 has_plain_boundaries(field) = all(isnothing(bc) || bc isa BoundaryCondition{<:Flux} || bc.condition isa Union{Nothing, Number}
                                   for bc in sides(field.boundary_conditions))
 sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top)
+
+# Whether the diagnosis also converts the tracers back, in the memory of `spare_tracers`, so that both exchange it. (A callback may change
+# the specific tracers. Then they have to be converted later.)
+computes_tracer_densities(model, ::Nothing) = false
+computes_tracer_densities(model, spare_tracers) =
+    converts_tracers_with_diagnosis(model) && all(map(have_two_memories, values(model.tracers), spare_tracers))
 
 # The densities have been computed in `densities`, but for the halos. There they are the products of what both halos hold, as in
 # `tracer_specific_to_density!`.

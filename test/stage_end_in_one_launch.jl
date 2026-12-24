@@ -212,6 +212,12 @@ end
         end
     end
 
+    # Nothing begins the next step: its first stage, or that of a model that is built from what is saved here, needs the tendencies
+    @testset "The tendencies that a step leaves behind" begin
+        tendencies(model) = (after_steps(model, 3); map(G -> Array(interior(G)), values(model.timestepper.Gⁿ)))
+        @test same_bits(tendencies(moist_bubble(topology)), without(() -> tendencies(moist_bubble(topology))))
+    end
+
     # What the stage finds is what it would have computed, and none of it is left from the stage before
     @testset "The launches behind the tendency" begin
         model = moist_bubble(topology)

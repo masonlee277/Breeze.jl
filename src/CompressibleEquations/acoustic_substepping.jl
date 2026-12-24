@@ -3998,9 +3998,10 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     #   Gˢρw = Gⁿρw − ∂z pᴸ − g ρᴸ                     (no reference state)
     # which the per-substep linearized acoustic forces add to.
     # Where the stage starts in one launch, this is a part of it, and so is what `update_state!` has left to a stage after the first.
-    before = !starts_in_one_launch(substepper, model) ? () :
+    # (A stage that has begun doesn't ask again whether it may: `Gⁿ.ρw` holds the rewind now.)
+    before = begun === Val(true) ? (transport_density_tendency_launch(substepper, model, averages),) :
+             !starts_in_one_launch(substepper, model) ? () :
              no_rewind === Val(true) ? (slow_vertical_momentum_tendency_launch(substepper, model, Δτ),) :
-             begun === Val(true) ? (transport_density_tendency_launch(substepper, model, averages),) :
              (transport_density_tendency_launch(substepper, model, averages), slow_vertical_forcing_launches(substepper, model, Δτ)...)
     isempty(before) && @apply_regionally assemble_slow_vertical_momentum_tendency!(substepper, model, β_stage, Δτ)
 

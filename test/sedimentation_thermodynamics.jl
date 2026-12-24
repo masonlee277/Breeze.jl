@@ -5,7 +5,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, BoundsPreservingWENO
 using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: fields_were_written!, update_state!
-using Oceananigans.Utils: SumOfArrays, launch!
+using Oceananigans.Utils: SumOfArrays, bounds_of_line, launch!
 
 const AM = Breeze.AtmosphereModels
 const TH = Breeze.Thermodynamics
@@ -341,7 +341,7 @@ function fastest_falls(grid, speeds; scale = 1)
     falls = AM.FastestFalls{3}(CPU(), grid)
     for k in 1:(grid.Nz + 1), j in 1:grid.Ny, i₁ in 1:32:grid.Nx
         largest = map(w -> maximum(abs(w[i, j, k]) for i in i₁:(i₁ + 31)), speeds)
-        AM.store_fastest_falls!(falls, i₁, j, k, map(w -> scale * w, largest))
+        falls.words.array[1, k, i₁ ÷ 32 + 1, j] = bounds_of_line(map(w -> scale * w, largest))      # (a CPU knows no whole lines)
     end
     return falls
 end
@@ -406,7 +406,7 @@ end
     @test all(active(i, j, k) == any(w[l, j, m] != 0 for w in speeds, l in (32 * ((i - 1) ÷ 32) + 1):(32 * ((i - 1) ÷ 32) + 32), m in k:(k + 1))
               for i in (1, 40), j in 1:8, k in 1:12)
     numbers_only = AM.FastestFalls{3}(CPU(), grid)
-    foreach(k -> AM.store_fastest_falls!(numbers_only, 1, 1, k, (0f0, 0f0, 0f0, 5f0, 5f0)), 1:2)
+    numbers_only.words.array[1, 1:2, 1, 1] .= bounds_of_line((0f0, 0f0, 0f0, 5f0, 5f0))
     @test !AM.warp_active(numbers_only, 1, 1, 1, grid.Nx, grid.Ny)
 
     # NaN says "yes" for all of its line

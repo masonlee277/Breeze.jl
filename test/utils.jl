@@ -122,8 +122,10 @@ Oceananigans.Utils.with_kernel_hints(dev::Oceananigans.Utils.KernelAbstractions.
 
 # What `@accuracy` says in the definition of a kernel, and what a kernel that is merged by hand says of its parts
 function accuracies_in(kernel!)
-    source = string(Base.code_lowered(getfield(parentmodule(kernel!), Symbol(:gpu_, nameof(kernel!)))))
-    return sort!(unique(Symbol(m[1]) for m in eachmatch(r"Accuracy\{:(\w+)\}", source)))
+    # (a kernel without local memory has its body in a function of its own)
+    names = filter(name -> isdefined(parentmodule(kernel!), name), Symbol.((:gpu_, :__coarsened_body_), nameof(kernel!)))
+    source = join(string(Base.code_lowered(getfield(parentmodule(kernel!), name))) for name in names)
+    return [name for name in Oceananigans.Utils.ACCURACIES if occursin(Regex(":$name\\b"), source)]
 end
 
 @testset "Kernels say how accurate they divide" begin

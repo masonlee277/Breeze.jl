@@ -1080,7 +1080,7 @@ end
 
 # The most registers that a thread of the launch with two sweeps may take. `nothing` leaves it to the compiler, which goes from 64 to 80 if it
 # had to spill
-const REGISTERS_OF_TWO_SWEEPS = nothing
+const REGISTERS_OF_TWO_SWEEPS = 64
 
 function launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
     grid = model.grid

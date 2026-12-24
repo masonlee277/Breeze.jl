@@ -154,14 +154,14 @@ same_memory(field, ::Nothing) = false
 # Whether a field holds something outside of its cells that nobody can compute again, and that it would lose with other memory. A boundary
 # condition with a scheme like `PerturbationAdvection` keeps its state there, in the halo or at the last face. These are the conditions
 # that keep nothing, because each fill of the halos writes all of it. Of any other one, like a scheme of a user, it isn't known.
-keeps_state_outside(field) = any(keeps_state, sides(field.boundary_conditions))
+function keeps_state_outside(field)
+    bcs = field.boundary_conditions
+    return !isnothing(bcs) && any(keeps_state, (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top))
+end
 
 const Stateless = Union{Periodic, Flux, Gradient, Mixed, Value{Nothing}, NormalFlow{Nothing}, DistributedCommunication, MultiRegionCommunication, Zipper}
 keeps_state(::Union{Nothing, BoundaryCondition{<:Stateless}}) = false
 keeps_state(boundary_condition) = true
-
-sides(::Nothing) = ()
-sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top)
 
 function cow_pair_scalar_field(field::Field)
     if !(field.data isa StaticStridesOffsetArray) || keeps_state_outside(field)

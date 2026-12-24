@@ -92,7 +92,12 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
             state = deepcopy(Oceananigans.prognostic_state(model))
             @test count_during(() -> Oceananigans.restore_prognostic_state!(model, state)) == 1
             @test count_during(step) == 0
+            # and when a callback has written and then failed, for whoever catches the error and goes on: once at the beginning, once after the callback
             fails(m) = error("a step that ends in the middle")
+            @test count_during() do
+                failing = [Callback(fails, IterationInterval(1); callsite=UpdateStateCallsite())]
+                @test_throws ErrorException Oceananigans.TimeSteppers.update_state!(model, failing)
+            end == 2
             @test_throws ErrorException step(callbacks = [Callback(fails, IterationInterval(1); callsite=UpdateStateCallsite())])
             @test count_during(step) == 1
 

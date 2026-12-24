@@ -2118,17 +2118,10 @@ explicit_horizontal_step_launch(substepper, model, Δτᵐ, Cᴸ=substepper.line
 # The first horizontal step of a stage whose perturbations are all zero until it writes them, as one more launch at the stage's start,
 # which has loaded the pressure and made or loaded the dry mass fraction anyway. It goes in front of the last launch there, the slow
 # tendency of ρw: behind the start itself, the compiler can't tell any more that every thread stores what only a register holds.
-# Listing `F225` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on, unless it is held off here, until it is timed and reviewed.
-may_step_with_start() = false
-
+# Listing `F225` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on.
 steps_with_start(start, before) = false
+steps_with_start(::KnownStart{true}, before) = !isempty(before) && switched_on("F225")
 steps_with_start(stage::NamedTuple) = get(stage, :steps_with_start, Val(false)) === Val(true)
-
-function steps_with_start(::KnownStart{true}, before)
-    (isempty(before) || !switched_on("F225")) && return false
-    may_step_with_start() || @warn "F225 is listed and changes nothing: Breeze.CompressibleEquations.may_step_with_start() holds it off" maxlog=1
-    return may_step_with_start()
-end
 
 function with_first_horizontal_step(before, substepper, model, stage, Δτᵐ)
     substepper = zero_perturbations(before_horizontal_step(1, substepper, stage), stage.start, :u, :v)

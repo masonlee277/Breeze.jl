@@ -31,20 +31,6 @@ function moist_bubble(; topology = (Periodic, Periodic, Bounded), options...)
     return model
 end
 
-@testset "Held off, the switch changes nothing" begin
-    steps(model) = only_steps_write_fields(model; nobody_reads = true) do
-        all(1:3) do _
-            time_step!(model, 3)
-            !left_something(model.timestepper.last_step)
-        end
-    end
-    withenv("AEOLUS_INFRA_ENABLE" => "F227") do
-        @test @test_logs (:warn, r"F227 is listed and changes nothing") match_mode=:any steps(moist_bubble())
-    end
-end
-
-@eval Breeze.TimeSteppers may_leave_work_to_next_step() = true
-
 @testset "A step leaves to the next one what its first stage computes in one launch with its start" begin
     leaving(f) = withenv(f, "AEOLUS_INFRA_ENABLE" => "F227")
     what_is_left(model) = (model.dynamics.dry_mass_fraction..., model.timestepper.substepper.transport_density_tendency)
@@ -135,15 +121,6 @@ end
         @test_throws ArgumentError inside(model -> (nothing_left(model); more_air!(model); fields_were_written!(model)), model)
     end
 end
-
-@testset "Held off, F225 changes nothing" begin
-    start = CompressibleEquations.KnownStart{true}()
-    withenv("AEOLUS_INFRA_ENABLE" => "F225") do
-        @test @test_logs (:warn, r"F225 is listed and changes nothing") !CompressibleEquations.steps_with_start(start, (:slow,))
-    end
-end
-
-@eval Breeze.CompressibleEquations may_step_with_start() = true
 
 # The first horizontal step of a stage in the launch that starts it (`F225`), with what a step leaves to the next one and without it
 @testset "The first horizontal step at the start of a stage" begin

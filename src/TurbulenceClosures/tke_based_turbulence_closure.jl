@@ -1087,10 +1087,9 @@ struct NotStored end
 
 # The two sweeps compute with `ℓˢ`, and `ℓᵐ` is for those who look at the model after a step. So it is only stored by the last stage
 # (a step that ends with an error between its stages leaves the `ℓᵐ` of the step before)
-# It runs only if `F231` is listed in the environment variable `AEOLUS_INFRA_ENABLE`, and is held off by this value until it has been timed
-const MIXING_LENGTH_WAITS = Ref(false)
+# It runs only if `F231` is listed in the environment variable `AEOLUS_INFRA_ENABLE`.
 function AtmosphereModels.closure_fields_between_stages(fields::TKEClosureFields, closure::FlavorOfTKEClosure, model)
-    MIXING_LENGTH_WAITS[] && switched_on("F231") && computes_in_two_sweeps(closure, Oceananigans.TurbulenceClosures.buoyancy_force(model)) || return fields
+    switched_on("F231") && computes_in_two_sweeps(closure, Oceananigans.TurbulenceClosures.buoyancy_force(model)) || return fields
     (; Kᵘ, Kᶜ, Kᵉ, N², ℓˢ, Lᵉ) = fields
     return (; Kᵘ, Kᶜ, Kᵉ, N², ℓᵐ = NotStored(), ℓˢ, Lᵉ)
 end

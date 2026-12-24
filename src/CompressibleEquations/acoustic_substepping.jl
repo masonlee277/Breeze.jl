@@ -613,7 +613,8 @@ linearization_coefficients(substepper) =
     θ  = 𝒰.potential_temperature
     θ̂  = ifelse(θ == 0, one(θ), θ)
     T, θ∂T∂θ = linearization_temperature_and_sensitivity(𝒰, constants, T₀)
-    C  = pressure_slope(𝒰, θ∂T∂θ, ρ̂ᵈ, ρ, θ̂, constants)
+    Rᵐ = mixture_gas_constant(q, constants)
+    C  = ρ * Rᵐ * θ∂T∂θ / (ρ̂ᵈ * θ̂)
     λᴴ = fixed_composition_sensitivity(formulation, 𝒰, T, constants)
 
     # Where the scheme adjusts the partition of its moisture and the cell holds cloud, the
@@ -622,14 +623,6 @@ linearization_coefficients(substepper) =
     equilibrium = saturation_adjusted_equilibrium(microphysics)
     σ, E = adjusted_partition_response(equilibrium, formulation, i, j, k, grid, 𝒰, T, ρᵈ, qᵛᵉ,
                                        microphysics, microphysical_fields, constants)
-    store_linearization!(i, j, k, θᴸ, Cᴸ, Λᴴ, θ, C, λᴴ, σ, E)
-    return nothing
-end
-
-@inline pressure_slope(𝒰, θ∂T∂θ, ρ̂ᵈ, ρ, θ̂, constants) =
-    ρ * mixture_gas_constant(𝒰.moisture_mass_fractions, constants) * θ∂T∂θ / (ρ̂ᵈ * θ̂)
-
-@inline function store_linearization!(i, j, k, θᴸ, Cᴸ, Λᴴ, θ, C, λᴴ, σ, E)
     ζ = 1 / (1 + C * σ)
     θ⁺ = θ + λᴴ
     θ̂⁺ = ifelse(θ⁺ == 0, one(θ⁺), θ⁺)
@@ -640,39 +633,6 @@ end
         Λᴴ[i, j, k] = λᴴ
         Cᴸ[i, j, k] = ζ * C * (1 + E / θ̂⁺)
     end
-    return nothing
-end
-
-# The diagnosis between two stages solves for the temperature of each cell, from the state that the next stage linearizes about. With these fields
-# it stores the linearization as well, and the stage doesn't solve again. Not for a scheme that adjusts the partition of its moisture, nor for one
-# that hasn't said that a stage finds the moisture fractions that the diagnosis had (`keeps_diagnosed_moisture_fractions`): `nothing`.
-# The bits stay only if both kernels compute alike: with `BREEZE_FASTMATH=true`, which lets only the diagnosis take fast math, they change.
-# It runs only if `F234` is listed in the environment variable `AEOLUS_INFRA_ENABLE` and the diagnosis solves once (F233), and `HOLD_OFF_F234=1` turns it
-# off again. (Until it has been timed, the value below holds it off as well)
-const DIAGNOSIS_LINEARIZES = Ref(false)
-function linearization_for_diagnosis(substepper, model)
-    known = DIAGNOSIS_LINEARIZES[] && switched_on("F234") && !held_off("F234") && solves_temperature_once() && model.formulation isa LiquidIcePotentialTemperatureFormulation &&
-            isnothing(saturation_adjusted_equilibrium(model.microphysics)) && keeps_diagnosed_moisture_fractions(model.microphysics)
-    known || return nothing
-    return (; θᴸ = substepper.linearization_potential_temperature, Cᴸ = substepper.linearization_pressure_coefficient,
-              Λᴴ = substepper.fixed_composition_sensitivity, ρᵈ = model.dynamics.dry_density)
-end
-
-@inline function AtmosphereModels.linearize_diagnosed_state!(linearization::NamedTuple, i, j, k, grid, formulation, 𝒰::LiquidIceDensityState,
-                                                             θ∂T∂θ, ρ, constants)
-    (; θᴸ, Cᴸ, Λᴴ) = linearization
-    ρᵈ = @inbounds linearization.ρᵈ[i, j, k]
-    ρ̂ᵈ = ifelse(ρᵈ == 0, one(ρᵈ), ρᵈ)
-    q  = 𝒰.moisture_mass_fractions
-    θ  = 𝒰.potential_temperature
-    θ̂  = ifelse(θ == 0, one(θ), θ)
-    T  = temperature(𝒰, constants)
-    # (without condensate the closed form is exact, as in `linearization_temperature_and_sensitivity`)
-    γ  = 1 / (1 - exner_exponent(𝒰.exner_exponent, q, constants))
-    dry = (q.liquid == 0) & (q.ice == 0) & (θ > 0) & (T > 0)
-    C  = pressure_slope(𝒰, ifelse(dry, γ * T, θ∂T∂θ), ρ̂ᵈ, ρ, θ̂, constants)
-    λᴴ = fixed_composition_sensitivity(formulation, 𝒰, T, constants)
-    store_linearization!(i, j, k, θᴸ, Cᴸ, Λᴴ, θ, C, λᴴ, zero(T), zero(T))
     return nothing
 end
 
@@ -1783,7 +1743,6 @@ damped(ρu′::StoredBeside) = ρu′.new
 written_beside(ρu′) = ()
 written_beside(ρu′::StoredBeside) = (ρu′.new,)
 
-# (`linearize = Val(:diagnosed)`: the diagnosis has refreshed them, see `linearization_for_diagnosis`)
 # With `linearize = Val(true)`, the same launch first refreshes θᴸ, Cᴸ and Λᴴ in each cell, from the state
 # it reads for the moisture content anyway (`moisture_content_state`).
 # Perturbations that the first substep knows without reading them are not stored (`known_start`).
@@ -1795,7 +1754,7 @@ function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_
     prepare_cow_write!(substepper.time_averaged_velocities.w)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
                                                   no_rewind, implicit_advection_base, linearize, start, before, begun)
-    linearize === Val(false) || fill_linearization_halos!(substepper)      # (also if the diagnosis has filled the inside)
+    linearize === Val(true) && fill_linearization_halos!(substepper)
     fill_initial_perturbation_halos!(model.dynamics, substepper, model)
     return nothing
 end

@@ -1243,10 +1243,6 @@ warming evaporates condensate, and the acoustic substep loop linearizes that pre
 """
 @inline saturation_adjusted_equilibrium(microphysics) = nothing
 
-# Whether `grid_moisture_fractions` gives a stage of a time stepper the same mass fractions, bit by bit, as the diagnosis had before it. Each scheme says so itself
-keeps_diagnosed_moisture_fractions(microphysics) = false
-keeps_diagnosed_moisture_fractions(::Nothing) = true
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

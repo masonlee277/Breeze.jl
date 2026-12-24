@@ -114,8 +114,6 @@ end
 end
 
 @testset "The mixing length is only stored by the last stage" begin
-    before = Breeze.TurbulenceClosures.MIXING_LENGTH_WAITS[]
-    Breeze.TurbulenceClosures.MIXING_LENGTH_WAITS[] = true
     enabled(f, names) = withenv(f, "AEOLUS_INFRA_ENABLE" => names)
     # A step leaves the same behind, also if the mixing length holds NaN when it begins
     function steps_from_NaN(model)
@@ -143,7 +141,6 @@ end
         @test missing_numbers == (is_stored ? 0 : all_numbers)
         @test different(fields, control) == (is_stored ? () : (:ℓᵐ,))
     end
-    Breeze.TurbulenceClosures.MIXING_LENGTH_WAITS[] = before
 end
 
 # A scheme from elsewhere that spreads the moisture horizontally, from densities in the halos

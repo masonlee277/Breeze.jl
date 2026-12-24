@@ -1149,10 +1149,12 @@ closure_source_launches(Gⁿ, closure_fields, closure, model, accumulate) = ()
 
 # Whether the sources of the closure can be added in `compute_tendencies!` with the same sums as at the start of the next stage:
 # nothing else is added to these scalars in between, and the closure doesn't read the tracers, which hold specific values there.
+# The scalars, and the microphysics with them, come before the thermodynamic tendency then, so the microphysics has to leave that alone.
 # It follows from the model alone, so that all who ask agree.
 function sources_can_follow_fluxes(model)
     names = closure_tendency_names(model.closure)
     return !isempty(names) && scalar_tendencies_in_update_state(model.timestepper) && !closure_tendencies_read_tracers(model.closure) &&
+           leaves_thermodynamic_tendency_alone(model.microphysics) &&
            !any(name -> has_flux_bc(getregion(prognostic_fields(model)[name].boundary_conditions, 1)), names)
 end
 

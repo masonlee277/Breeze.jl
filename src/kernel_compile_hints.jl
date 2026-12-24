@@ -89,23 +89,12 @@ const P3HeavyKernels = Union{
     typeof(Microphysics.PredictedParticleProperties._p3_ice_tendencies_sparse_warp_kernel!),
 }
 
-const AcousticStageKernels = Union{
-    typeof(CompressibleEquations._compute_linearization_basic_state!),
-    typeof(CompressibleEquations._initialize_stage_perturbations!),
-    typeof(CompressibleEquations._initialize_stage_perturbations_no_rewind!),
-}
-
-# Options for the compiler. `Oceananigans.Utils.approximate_math!` chooses the accuracy of the divisions and functions in `math_hints`.
-@inline kernel_hints(::Union{Float32FastMathKernels, AcousticStageKernels}) = Oceananigans.Utils.math_hints()
-@inline kernel_hints(::P3HeavyKernels) = (; Oceananigans.Utils.math_hints()..., cold_outline = :body, maxregs = 128)
-@inline kernel_hints(::typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!)) = Oceananigans.Utils.math_hints()
-@inline kernel_hints(::VerticalTridiagonalKernels) = (; codegen = :llvmgpu, lsr = false, AtmosphereModels.tridiagonal_division...)
-# (this solve has always had the compiler's default division)
-@inline kernel_hints(::typeof(CompressibleEquations._solve_density_weighted_columns_in_place_z!)) = (;)
+# Options for the compiler that don't change bits. How accurate the divisions of a kernel are says `@accuracy` beside its definition.
+@inline kernel_hints(::Float32FastMathKernels) = (;)
+@inline kernel_hints(::P3HeavyKernels) = (; cold_outline = :body, maxregs = 128)
+@inline kernel_hints(::typeof(Microphysics.PredictedParticleProperties._p3_add_tendencies_kernel!)) = (;)
 
 @inline hinted_device(arch, kernel!) = Oceananigans.Utils.with_kernel_hints(Oceananigans.Architectures.device(arch); kernel_hints(kernel!)...)
-
-@inline Oceananigans.Utils.kernel_backend(arch, grid, kernel!::AcousticStageKernels) = hinted_device(arch, kernel!)
 
 @inline function Oceananigans.Utils.kernel_backend(arch, grid, kernel!::P3HeavyKernels)
     backend = hinted_device(arch, kernel!)

@@ -201,7 +201,7 @@ end
     h⁻ = ifelse(k == 1,       c⁰.h, AM.condensate_content(i, j, k - 1, args...).h)
     h⁺ = ifelse(k == grid.Nz, c⁰.h, AM.condensate_content(i, j, k + 1, args...).h)
     F⁻, F⁺ = flux_fn(i, j, k, grid, condensate, wᵗ, ρ)
-    f = condensate.liquid_fraction
+    f = condensate.liquid_fraction[]
     χ = AM.liquid_fraction_content(f, c⁰.χ)
     below_h = AM.liquid_fraction_content(f, h⁻)
     h⁰ = AM.liquid_fraction_content(f, c⁰.h)
@@ -492,7 +492,7 @@ end
 
     # Heights that end within six levels, that can't be halved, and whose halves begin anywhere in the six levels
     for Nz in (5, 12, 13, 25), compressible in (true, false)
-        grid = RectilinearGrid(CPU(), FT; size = (64, 2, Nz), halo = (4, 4, 4), x = (0, 64e3), y = (0, 2e3),
+        grid = RectilinearGrid(CPU(), FT; size = (64, 4, Nz), halo = (4, 4, 4), x = (0, 64e3), y = (0, 4e3),
                                z = [100 * k * (1 + FT(0.05) * k) for k in 0:Nz], topology = (Periodic, Periodic, Bounded))
         td = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
         advection = WENO(FT; order = 5, bounds = (zero(FT), one(FT)), time_discretization = td)
@@ -519,7 +519,7 @@ end
         everywhere() = (G = deepcopy(start); launch!(CPU(), grid, :xyz, AM._add_sedimentation_tendency!, G, grid, condensates, arguments..., nothing); parent(G))
         function by_words(falls, parts; speeds = speeds)
             G = deepcopy(start)
-            launch!(CPU(), grid, KernelParameters((64, 2, parts), (0, 0, 0)), AM._visit_falling_levels!, G, grid, Val(parts), falls, condensates,
+            launch!(CPU(), grid, KernelParameters((64, 4, parts), (0, 0, 0)), AM._visit_falling_levels!, G, grid, Val(parts), falls, condensates,
                     numbers, speeds, arguments...; workgroup = Val((32, 4)))
             return parent(G)
         end
@@ -528,7 +528,7 @@ end
         function unknown_where_nothing_falls()
             map(speeds) do w
                 hidden = deepcopy(w)
-                for k in 1:(Nz + 1), j in 1:2, line in (1:32, 33:64)
+                for k in 1:(Nz + 1), j in 1:4, line in (1:32, 33:64)
                     all(i -> w[i, j, k] == 0, line) && foreach(i -> hidden[i, j, k] = NaN, line)
                 end
                 hidden
@@ -539,15 +539,15 @@ end
         wind(i, j, k) = k == 1 ? 0 : 20random() - 10
         fast(share) = random() < share ? -FT(30) * random()^3 : -zero(FT)
         for share_of_levels in (0, 0.2, 0.6, 1), share in (0.1, 1)
-            for k in 1:(Nz + 1), j in 1:2, line in (1:32, 33:64), w in speeds
+            for k in 1:(Nz + 1), j in 1:4, line in (1:32, 33:64), w in speeds
                 falls_here = random() < share_of_levels
                 foreach(i -> w[i, j, k] = falls_here ? fast(share) : 0, line)
             end
-            for q in humidities, k in -3:(Nz + 4), j in 1:2, i in 1:64      # layers with nothing, and with a zero of either sign
+            for q in humidities, k in -3:(Nz + 4), j in 1:4, i in 1:64      # layers with nothing, and with a zero of either sign
                 r = random()
                 q[i, j, k] = isodd(fld(k, 5)) ? copysign(zero(FT), r - FT(0.5)) : r / 100
             end
-            for k in 1:(Nz + 1), j in 1:2, i in 1:64      # some falls stand still in the wind
+            for k in 1:(Nz + 1), j in 1:4, i in 1:64      # some falls stand still in the wind
                 wᵗ[i, j, k] = random() < 0.1 ? -rain[i, j, k] : wind(i, j, k)
             end
             @test agree()

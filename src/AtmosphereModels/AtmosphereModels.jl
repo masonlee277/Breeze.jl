@@ -177,7 +177,7 @@ using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Operators: Δzᶜᶜᶜ, ∂zᶜᶜᶜ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
 using Oceananigans.Solvers: Solvers
 using Oceananigans.TimeSteppers: TimeSteppers
-using Oceananigans.Utils: prettysummary, launch!, @apply_regionally
+using Oceananigans.Utils: prettysummary, launch!, @accuracy, @apply_regionally
 
 # Convert Δt to the kernel-compatible time type for `grid`'s architecture.
 # Metal cannot load Float64 kernel arguments, so we must convert at the launch

@@ -494,7 +494,7 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     return nothing
 end
 
-@kernel function _add_sedimentation_tendency!(G, grid, condensates, wᵗ, formulation, dynamics, constants,
+@accuracy approximate @kernel function _add_sedimentation_tendency!(G, grid, condensates, wᵗ, formulation, dynamics, constants,
                                               microphysics, microphysical_fields, specific_prognostic_moisture,
                                               temperature, sedimentation_mask)
     i, j, k = @index(Global, NTuple)
@@ -516,7 +516,7 @@ which the tracers' solves have moved away from the one the temperature field was
 """
 content_temperature(formulation, temperature_field) = temperature_field
 
-@kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
+@accuracy approximate @kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
                                                microphysics, microphysical_fields, specific_prognostic_moisture, temperature,
                                                falls, speed_numbers)
     i, j, k = @index(Global, NTuple)

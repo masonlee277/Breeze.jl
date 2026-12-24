@@ -587,7 +587,7 @@ end
 # that adjusts the partition of its moisture, Cᴸ is the slope of the adjusted pressure along the
 # loop's flux instead. The divisors are zero only before `set!`; there they are replaced by one,
 # and θ = 0 has zero sensitivity.
-@kernel function _compute_linearization_basic_state!(grid, coefficients, state)
+@accuracy approximate @kernel function _compute_linearization_basic_state!(grid, coefficients, state)
     i, j, k = @index(Global, NTuple)
     linearize_basic_state!(i, j, k, grid, coefficients, state)
 end
@@ -1863,7 +1863,7 @@ end
     @inbounds field[i, j, k] = 0
 end
 
-@kernel function _initialize_stage_perturbations_no_rewind!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, ρw′, sum_at_lid,
+@accuracy approximate @kernel function _initialize_stage_perturbations_no_rewind!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, ρw′, sum_at_lid,
                                                             Gˢρᵡ, content, Gρᵡ, ρᴸ, ρθᴸ,
                                                             grid, state, densities, forcing_interval,
                                                             implicit_advection_base, coefficients)
@@ -1946,7 +1946,7 @@ end
 # of its rate, and, where the slow path was scaled to the loop's coefficient (a scheme that adjusts
 # the partition of its moisture, Section 3b), what the scaling added to the slow path ρᵡˢ of the
 # thermodynamic density. The end of the stage takes it off (`_remove_moisture_content!`).
-@kernel function _initialize_stage_perturbations!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, Gˢρᵡ, content, Gρᵡ,
+@accuracy approximate @kernel function _initialize_stage_perturbations!(ρ′, ρθ′, ρθ′ˢ⁻, ρu′, ρv′, Gˢρᵡ, content, Gρᵡ,
                                                   ρ_outer, ρθ_outer, ρu_outer, ρv_outer,
                                                   ρ_stage, ρθ_stage, ρu_stage, ρv_stage,
                                                   grid, state, densities, forcing_interval, residual,
@@ -2525,7 +2525,7 @@ end
 
 # Fused face-level RHS evaluation and factorized Thomas column solve for `(ρw)′ᵐ⁺`.
 # Keeps a 2-register `(ρw⁻, ρw⁰)` window so in-place writes never clobber `∂z²(ρw)′` at `k + 1`.
-@kernel function _solve_vertical_momentum!(ρw′, ρ′★, ρθ′★, ρ′, ρθ′, a, β, t,
+@accuracy corrected_divisions @kernel function _solve_vertical_momentum!(ρw′, ρ′★, ρθ′★, ρ′, ρθ′, a, β, t,
                                            grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, g, dˢ⁻,
                                            fw, Gˢρw, sponge)
     i, j = @index(Global, NTuple)
@@ -2634,7 +2634,7 @@ end
 # Fused Step C + Step D for height-coordinate grids (where the forward sweep is strictly
 # column-local): solves the factorized Thomas system for `(ρw)′`, then fuses recovery of
 # `ρ′, ρθ′` and `w̄` accumulation directly into the backward substitution sweep.
-@kernel function _solve_vertical_momentum_and_recover!(ρ′, ρθ′, ρθ′ⁿ, ρw′, w̄,
+@accuracy corrected_divisions @kernel function _solve_vertical_momentum_and_recover!(ρ′, ρθ′, ρθ′ⁿ, ρw′, w̄,
                                                        ρ′★, ρθ′★, a, β, t,
                                                        grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
                                                        θᴸ, Cᴸ, g, dˢ⁻,
@@ -3447,7 +3447,7 @@ end
 # Fused predictor build and factorized implicit vertical advection column sweep: solves
 # `(I + Δτ Lⁱ)(ρθ′★ − θᴸ ρ′★)` in the upward/downward sweeps and restores `+ θᴸ ρ′★`.
 # Where the whole column is explicit, the solution is the right-hand side.
-@kernel function _build_and_solve_implicit_advection_predictors!(ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄,
+@accuracy corrected_divisions @kernel function _build_and_solve_implicit_advection_predictors!(ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄,
                                                                  ρ′, ρθ′, ρw′, ρu′, ρv′,
                                                                  a, β, t, identity,
                                                                  grid, Δτ, δτˢ⁻,
@@ -3530,7 +3530,7 @@ end
     density_of_march(i, j, k, grid, arguments[1], TwoLevels(k, ρw⁻, ρw⁺), arguments[3])
 
 # `predictors` and `solve`: the arguments of the two kernels that this one replaces
-@kernel function _predict_and_solve_in_one_march!(predictors, solve, coefficients, dᵐ⁺, makes_factors)
+@accuracy corrected_divisions @kernel function _predict_and_solve_in_one_march!(predictors, solve, coefficients, dᵐ⁺, makes_factors)
     i, j = @index(Global, NTuple)
     ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, ρ′, ρθ′, ρw′ᵒ, ρu′, ρv′, a★, β★, t★, identity, grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep = predictors
     density_memory, _, _, ρw′, _, _, _, a, β, t, _, dynamics, _, δτᵐ⁺, _, _, Cᴸ, g, dˢ⁻, fw, Gˢρw, sponge, _ = solve

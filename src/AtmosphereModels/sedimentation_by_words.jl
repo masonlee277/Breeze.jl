@@ -32,7 +32,7 @@ function launch_falling_levels!(G, model, falls::FastestFalls{M}, condensates, s
     return nothing
 end
 
-@kernel function _visit_falling_levels!(G, grid, ::Val{parts}, falls::FastestFalls{M}, condensates, numbers, speeds, wᵗ,
+@accuracy approximate @kernel function _visit_falling_levels!(G, grid, ::Val{parts}, falls::FastestFalls{M}, condensates, numbers, speeds, wᵗ,
                                         formulation, dynamics, constants, microphysics, microphysical_fields,
                                         specific_prognostic_moisture, temperature) where {parts, M}
     i, j, part = @index(Global, NTuple)

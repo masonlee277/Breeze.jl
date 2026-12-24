@@ -43,10 +43,8 @@ end
         if default_arch isa GPU && dev isa CUDA.CUDABackend && CUDA.functional()
             ice_kernel = Breeze.Microphysics.PredictedParticleProperties._p3_ice_tendencies_compacted_kernel!
             @test kernel_backend(grid32, ice_kernel).maxregs == 128
-            @test kernel_backend(grid32, thermo_kernel).options == (; prec_div=nothing, math_diet=:exact_0ulp)
-            @test kernel_backend(grid32, tridiag_kernel).codegen === :llvmgpu
-            @test kernel_backend(grid32, Breeze.CompressibleEquations._solve_density_weighted_columns_in_place_z!) === dev
-            @test kernel_backend(grid32, tridiag_kernel).options == (; lsr=false, shared_recip=:rcp_2nr_markstein_all)
+            # (how accurate they divide stands in the kernels, see below. A hint about that would hold in place of it)
+            @test all(kernel! -> kernel_backend(grid32, kernel!) === dev, (thermo_kernel, tridiag_kernel))
         else
             @test all(kernel! -> kernel_backend(grid32, kernel!) === dev, (p3_kernel, thermo_kernel, tridiag_kernel))
         end
@@ -122,6 +120,27 @@ Oceananigans.Solvers.local_scratch_size(::CPU) = cpu_has_local_scratch[] ? 10^6 
 Oceananigans.Solvers.KernelInterface.sub_group_size(::Oceananigans.Utils.KernelAbstractions.CPU) = 4
 Oceananigans.Utils.with_kernel_hints(dev::Oceananigans.Utils.KernelAbstractions.CPU; hints...) = (push!(launched_hints, values(hints)); dev)
 
+# What `@accuracy` says in the definition of a kernel, and what a kernel that is merged by hand says of its parts
+function accuracies_in(kernel!)
+    # (a kernel without local memory has its body in a function of its own)
+    names = filter(name -> isdefined(parentmodule(kernel!), name), Symbol.((:gpu_, :__coarsened_body_), nameof(kernel!)))
+    source = join(string(Base.code_lowered(getfield(parentmodule(kernel!), name))) for name in names)
+    return [name for name in Oceananigans.Utils.ACCURACIES if occursin(Regex(":$name\\b"), source)]
+end
+
+@testset "Kernels say how accurate they divide" begin
+    (; _compute_auxiliary_thermodynamic_variables!, _diagnose_and_convert_tracers!, _add_sedimentation_tendency!, _visit_falling_levels!, _implicit_sedimentation_step!,
+       _solve_density_weighted_tridiagonal_z!, _compute_velocities!) = Breeze.AtmosphereModels
+    (; _predict_and_solve_in_one_march!, _solve_tridiagonal_columns_in_place_z!, _solve_density_weighted_columns_in_place_z!) = Breeze.CompressibleEquations
+    for kernel! in (_compute_auxiliary_thermodynamic_variables!, _diagnose_and_convert_tracers!, _add_sedimentation_tendency!, _visit_falling_levels!, _implicit_sedimentation_step!)
+        @test accuracies_in(kernel!) == [:approximate]
+    end
+    for kernel! in (_solve_density_weighted_tridiagonal_z!, _predict_and_solve_in_one_march!, _solve_tridiagonal_columns_in_place_z!)
+        @test accuracies_in(kernel!) == [:corrected_divisions]
+    end
+    @test isempty(accuracies_in(_compute_velocities!)) && isempty(accuracies_in(_solve_density_weighted_columns_in_place_z!))
+end
+
 @testset "Column sweeps divide alike in global and in local memory" begin
     grid = RectilinearGrid(CPU(), Float32; size=(8, 4, 6), extent=(1, 1, 1))
     implicit = VerticallyImplicitTimeDiscretization()
@@ -147,6 +166,7 @@ Oceananigans.Utils.with_kernel_hints(dev::Oceananigans.Utils.KernelAbstractions.
                                                                                 shared, (column,))
     end
 
+    # (in global memory the kernel says it itself, and in local memory the hint of the solve)
     for (solve!, division) in ((single!, [:rcp_2nr_markstein_all]), (batch!, []))
         solutions = map((false, true)) do in_local_memory
             c = CenterField(grid)
@@ -157,7 +177,7 @@ Oceananigans.Utils.with_kernel_hints(dev::Oceananigans.Utils.KernelAbstractions.
             solve!(c)
             cpu_has_local_scratch[] = false
             @test all(isnan, solver.t) == in_local_memory
-            @test [hints.shared_recip for hints in launched_hints if haskey(hints, :shared_recip)] == division
+            @test [hints.shared_recip for hints in launched_hints if haskey(hints, :shared_recip)] == (in_local_memory ? division : [])
             return Array(interior(c))
         end
         @test first(solutions) == last(solutions)

@@ -28,6 +28,20 @@ function moist_bubble(topology = (Periodic, Periodic, Bounded))
     return model
 end
 
+@testset "Held off, the switch changes nothing" begin
+    steps(model) = only_steps_write_fields(model; nobody_reads = true) do
+        all(1:3) do _
+            time_step!(model, 3)
+            !left_something(model.timestepper.last_step)
+        end
+    end
+    withenv("AEOLUS_INFRA_ENABLE" => "F227") do
+        @test @test_logs (:warn, r"F227 is listed and changes nothing") match_mode=:any steps(moist_bubble())
+    end
+end
+
+@eval Breeze.TimeSteppers may_leave_work_to_next_step() = true
+
 @testset "A step leaves to the next one what its first stage computes in one launch with its start" begin
     leaving(f) = withenv(f, "AEOLUS_INFRA_ENABLE" => "F227")
     what_is_left(model) = (model.dynamics.dry_mass_fraction..., model.timestepper.substepper.transport_density_tendency)

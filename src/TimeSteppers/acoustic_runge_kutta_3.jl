@@ -834,9 +834,18 @@ end
 # code that we know. Listing `F227` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on.
 const LEFT_TO_NEXT_STEP = (:dry_mass_fraction, :transport_density_tendency)
 
-leaves_to_next_step(model, callbacks) =
-    OceananigansUtils.switched_on("F227") && only_steps_touch_fields(model) && model.timestepper isa AcousticRungeKutta3 &&
-    starts_in_one_launch(model.timestepper.substepper, model) && runs_only_known_code(model, callbacks)
+# Held off: with `false`, listing `F227` changes nothing, until it has been timed beside kernels that are compiled for known numbers (F181)
+may_leave_work_to_next_step() = false
+
+function leaves_to_next_step(model, callbacks)
+    OceananigansUtils.switched_on("F227") && only_steps_touch_fields(model) || return false
+    if !may_leave_work_to_next_step()
+        @warn "F227 is listed and changes nothing: Breeze.TimeSteppers.may_leave_work_to_next_step() holds it off" maxlog=1
+        return false
+    end
+    return model.timestepper isa AcousticRungeKutta3 && starts_in_one_launch(model.timestepper.substepper, model) &&
+           runs_only_known_code(model, callbacks)
+end
 
 AtmosphereModels.last_step_of(timestepper::AcousticRungeKutta3) = timestepper.last_step
 

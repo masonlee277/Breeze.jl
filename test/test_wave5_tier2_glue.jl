@@ -124,14 +124,27 @@ end
         largest = FT(P3State.LARGEST_LEFTOVER)
         cleared = [largest, -largest, prevfloat(largest), FT(1e-30), -nextfloat(zero(FT)), -zero(FT)]
         kept = [nextfloat(largest), -nextfloat(largest), FT(1e-20), FT(-3e-9), one(FT), FT(NaN), zero(FT)]
-        values = [cleared; kept]
+        numbers = [cleared; kept]
         names = (:ρqᶜˡ, :ρqʳ, :ρnʳ, :ρqⁱ, :ρnⁱ, :ρqᶠ, :ρbᶠ, :ρqʷⁱ)
-        μ = NamedTuple{names}(ntuple(_ -> reshape(copy(values), :, 1, 1), 8))
-        foreach(i -> P3State.clear_leftovers!(P3State.water_fields(μ), i, 1, 1), eachindex(values))
+        μ = NamedTuple{names}(ntuple(_ -> reshape(copy(numbers), :, 1, 1), 8))
+        foreach(i -> P3State.clear_leftovers!(P3State.water_fields(μ), i, 1, 1), eachindex(numbers))
         for field in μ       # each for itself, and all others keep every bit
             @test all(x -> x === zero(FT), field[eachindex(cleared)])
             @test all(field[length(cleared)+1:end] .=== kept)
         end
+
+        # The diagnosis does it with and without the flush of small masses, if F136 is on, and not at all if it is off
+        p3 = P3Microphysics(FT)
+        was_on = P3State.clears_leftovers()
+        for on in (true, false), flush in (Val(false), Val(true))
+            @eval P3State clears_leftovers() = $on
+            μ = NamedTuple{names}(ntuple(_ -> reshape(fill(-largest, 1), 1, 1, 1), 8))
+            ρqᵛ = fill(FT(0.01), 1, 1, 1)
+            Base.invokelatest(AM.flush_p3_subfloor!, 1, 1, 1, p3, μ, ρqᵛ, one(FT), flush)
+            @test all(field -> only(field) === (on ? zero(FT) : -largest), μ)
+            @test only(ρqᵛ) === FT(0.01)
+        end
+        @eval P3State clears_leftovers() = $was_on
     end
 
     @testset "VerticalTridiagonalKernels and compile hints" begin

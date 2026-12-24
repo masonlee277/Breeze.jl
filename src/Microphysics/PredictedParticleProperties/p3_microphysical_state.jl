@@ -390,6 +390,10 @@ clears_leftovers() = false
 
 @inline water_fields(μ) = (μ.ρqᶜˡ, μ.ρqʳ, μ.ρnʳ, μ.ρqⁱ, μ.ρnⁱ, μ.ρqᶠ, μ.ρbᶠ, μ.ρqʷⁱ)
 
+# (leftovers are cleared with and without the flush of small masses, which `BREEZE_P3_FLOOR_FLUSH` turns on)
+@inline AM.flush_p3_subfloor!(i, j, k, p3::P3, μ, ρqᵛ, ρ, ::Val{false}) =
+    (clears_leftovers() && clear_leftovers!(water_fields(μ), i, j, k); nothing)
+
 @inline function AM.flush_p3_subfloor!(i, j, k, p3::P3, μ, ρqᵛ, ρ, ::Val{true})
     zero_density = zero(ρ)
     threshold = ρ * convert(typeof(ρ), p3.minimum_mass_mixing_ratio)

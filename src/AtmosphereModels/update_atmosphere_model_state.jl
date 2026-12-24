@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: getregion, launch!, launch_together!, joins_launches, switched_off, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: getregion, launch!, launch_together!, joins_launches, switched_off, switched_on, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -93,7 +93,8 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     @apply_regionally update_advection!(model.advection, model)
 
     # The lines without a tracer are found from its mass fraction. A callback may have changed its density since, which the microphysics reads
-    if any(callback -> callback.callsite isa UpdateStateCallsite, callbacks)
+    # if it leaves out lines (`F164`)
+    if switched_on("F164") && any(callback -> callback.callsite isa UpdateStateCallsite, callbacks)
         foreach(scheme -> forget_lines!(tracer_lines(scheme)), values(model.advection))
     end
 

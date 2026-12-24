@@ -459,6 +459,10 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     return nothing
 end
 
+# The most registers that a thread of this launch may take. With the bounds of the falls it needs 72 for all that it holds. With 64 it has to spill,
+# and the compiler would then go on to 80, where fewer groups of 128 threads run beside each other on an H100
+const REGISTERS_OF_SEDIMENTATION_TENDENCY = 72
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -480,7 +484,8 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     launch!(grid.architecture, grid, :xyz, _add_sedimentation_tendency!,
             G, grid, condensates, tracer_transport_velocity, model.formulation, model.dynamics,
             model.thermodynamic_constants, microphysics, microphysical_fields,
-            specific_prognostic_moisture(model), model.temperature, sedimentation_mask; workgroup)
+            specific_prognostic_moisture(model), model.temperature, sedimentation_mask;
+            workgroup, maxregs = REGISTERS_OF_SEDIMENTATION_TENDENCY)
     return nothing
 end
 

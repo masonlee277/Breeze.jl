@@ -3788,16 +3788,11 @@ end
 # (`F140` switches it on)
 shares_sweep_without_advection() = false
 
-# A field with a diffusivity of its own shares no matrix. Beside others that have a sweep in common it gets one, too: the marks and the second launch
-# are there already, and without advection there is less to load and to compute. Listing `F213` in `AEOLUS_INFRA_ENABLE` switches it on.
+# Three more kinds of sweeps, each switched on by its number in `AEOLUS_INFRA_ENABLE`: for a field with a diffusivity of its own, beside those of others,
+# whose marks and second launch it shares; for fields that have one matrix with their fall, too, which divide like the solve that this replaces; and
+# sweeps that ask once a column, and not at every level, what `Oceananigans.Solvers.AsksOnceAColumn` leaves out.
 takes_groups_of_one() = switched_on("F213")
-
-# Fields with one matrix, transport included, are solved together (`dispatch_shared_groups!`). Where their fall is explicit, their sweep needs no velocity
-# either. It divides like the solve that it replaces. Listing `F214` in `AEOLUS_INFRA_ENABLE` switches it on.
 takes_groups_with_one_matrix() = switched_on("F214")
-
-# Whether the common sweeps ask once a column, and not at every level, what `Oceananigans.Solvers.AsksOnceAColumn` leaves out. The columns that can't
-# do without go to the second launch. Listing `F209` in `AEOLUS_INFRA_ENABLE` switches it on.
 asks_once_a_column() = switched_on("F209")
 
 # Fields with the same key, which isn't `nothing`, have the same system but for its advection
@@ -3820,24 +3815,6 @@ without_advection((field, tracer_index, advection, velocities, rhs), scheme = no
     return map((w, td) -> exceeds_explicit_limit(@inbounds(w[i, j, k]), Δz⁻¹, td), ws, time_discretizations)
 end
 
-# The same question for systems of which some have a velocity in common: it is asked once for each velocity, and `P[n]` says which one system `n` has
-struct AsksOnceAVelocity{P} end
-
-@inline function (::AsksOnceAVelocity{P})(i, j, k, grid, ws, time_discretizations) where P
-    answers = advection_may_be_implicit(i, j, k, grid, ws, time_discretizations)
-    return ntuple(n -> answers[P[n]], Val(length(P)))
-end
-
-function mark_columns_with_implicit_advection!(marks, grid, columns)
-    ws = map(column -> column.w, columns)
-    time_discretizations = map(column -> time_discretization(vertical_scheme(column.advection.scheme)), columns)
-    keys = map(column -> implicit_advection_operator_key(column.advection.scheme, (Center, Center, Center), column.w), columns)
-    places = map(key -> findfirst(other -> other === key, keys), keys)
-    different = Tuple(unique(places))
-    question = different == places ? advection_may_be_implicit : AsksOnceAVelocity{map(place -> findfirst(==(place), different), places)}()
-    return mark_columns!(marks, grid, Val(length(columns)), question, map(n -> ws[n], different), map(n -> time_discretizations[n], different))
-end
-
 # The solver's own scratch in global memory has room for the marks, a level for each field of all groups: it is free while the sweeps
 # have theirs in local memory. `MASKS` has one mask for each group of fields that have the same matrix without advection, and `ONE_MATRIX` for those
 # that have it with advection, too.
@@ -3846,34 +3823,32 @@ end
     all_masks = (MASKS..., ONE_MATRIX...)
     groups = ntuple(n -> select_by_mask(needed, Val(all_masks[n])), Val(length(all_masks)))
     requests = foldl((a, b) -> (a..., b...), groups)
-    mark_columns_with_implicit_advection!(marks, grid, map(request -> implicit_step_column(request...), requests))
+    columns = map(request -> implicit_step_column(request...), requests)
+    time_discretizations = map(column -> time_discretization(vertical_scheme(column.advection.scheme)), columns)
+    mark_columns!(marks, grid, Val(length(requests)), advection_may_be_implicit, map(column -> column.w, columns), time_discretizations)
 
     asks = asks_once_a_column() ? AsksOnceAColumn() : nothing
     starts = (0, accumulate(+, map(length, groups))...)
     marks_of(n) = starts[n] == 0 ? marks : view(marks, :, :, (starts[n] + 1):starts[n + 1])
     division(n) = n ≤ length(MASKS) ? (;) : tridiagonal_division
-    foreach(n -> solve_common_sweep!(groups[n], implicit_solver, marks_of(n), shared, asks, division(n)), eachindex(groups))
+    solutions(group) = (map(request_field_data, group),)
+    systems(group, request) = (DensityWeightedColumns(map(request_rhs, group), parameters, implicit_step_arguments(shared, implicit_step_column(request...), nothing)),)
+    foreach(eachindex(groups), groups) do n, group
+        new_marks = isnothing(asks) ? (; marks_of_zeros = marks_of(n)) : (; marks_of_doubts = marks_of(n))
+        solve_columns_locally!(solutions(group), systems(group, without_advection(first(group), asks)), grid; hints = division(n), new_marks...) ||
+            error("The columns of $(summary(grid)) have no room in local memory")
+    end
 
     # Where advection may be implicit, or the sweep was in doubt, everything once more with its own matrix
     alone = foldl((a, b) -> (a..., b...), groups[1:length(MASKS)]; init = ())
     if !isempty(alone)
-        ϕ, rhs, columns = map(request_field_data, alone), map(request_rhs, alone), map(request -> implicit_step_column(request...), alone)
-        solve_columns_locally!(ϕ, ColumnBatch(ϕ, rhs, parameters, implicit_step_arguments, shared, columns), grid; marks)
+        ϕ = map(request_field_data, alone)
+        batch = ColumnBatch(ϕ, map(request_rhs, alone), parameters, implicit_step_arguments, shared, columns[1:length(alone)])
+        solve_columns_locally!(ϕ, batch, grid; marks)
     end
     for n in (length(MASKS) + 1):length(groups)
-        args = implicit_step_arguments(shared, implicit_step_column(first(groups[n])...), nothing)
-        systems = (DensityWeightedColumns(map(request_rhs, groups[n]), parameters, args),)
-        solve_columns_locally!((map(request_field_data, groups[n]),), systems, grid; hints = tridiagonal_division, marks = marks_of(n))
+        solve_columns_locally!(solutions(groups[n]), systems(groups[n], first(groups[n])), grid; hints = tridiagonal_division, marks = marks_of(n))
     end
-    return nothing
-end
-
-function solve_common_sweep!(group::Tuple, implicit_solver, marks, shared, asks, hints)
-    (; grid, parameters) = implicit_solver
-    args = implicit_step_arguments(shared, implicit_step_column(without_advection(first(group), asks)...), nothing)
-    systems = (DensityWeightedColumns(map(request_rhs, group), parameters, args),)
-    options = isnothing(asks) ? (; marks_of_zeros = marks) : (; marks_of_doubts = marks)
-    solve_columns_locally!((map(request_field_data, group),), systems, grid; hints, options...) || error("The columns of $(summary(grid)) have no room in local memory")
     return nothing
 end
 

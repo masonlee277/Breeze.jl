@@ -36,8 +36,8 @@ averages_two_velocities(::Centered{1}) = true
     return exceeds_explicit_limit(wᵐᵃˣ, Δz⁻¹ * (1 + 8eps(Δz⁻¹)), discretization)
 end
 
-# The same systems without implicit advection. All of them get the density from here, so that a kernel sees that it is the same one
-# (the tenth argument is the advection, see `implicit_step_arguments`)
+# The same systems without implicit advection. With a `density`, all of them get it from here, so that a kernel sees that it is the same one
+# (`F216` switches that on). The tenth argument is the advection, see `implicit_step_arguments`
 struct WithoutImplicitAdvection{D} <: Function
     density :: D
 end
@@ -45,7 +45,7 @@ end
 Adapt.@adapt_structure WithoutImplicitAdvection
 
 @inline (without::WithoutImplicitAdvection)(columns::DensityWeightedColumns) =
-    DensityWeightedColumns(columns.f, columns.p, Base.setindex(columns.args, DensityWeightedImplicitOperator(nothing, without.density), 10))
+    DensityWeightedColumns(columns.f, columns.p, Base.setindex(columns.args, DensityWeightedImplicitOperator(nothing, something(without.density, columns.args[10].density)), 10))
 
 # The solutions, the systems, and the arrays for the ratios and the velocities
 function march_of_momentum(model, Δt)
@@ -91,7 +91,8 @@ function march_momentum!(model, Δt)
 
     momentum, systems, arrays = march_of_momentum(model, Δt)
     (; advection, w) = first(systems.specific)
-    march_columns!(momentum, systems, model.grid; arrays..., divisors = face_densities, arguments = (density,), simpler = WithoutImplicitAdvection(first(systems.specific).advection.density),
+    simpler = WithoutImplicitAdvection(OceananigansUtils.switched_on("F216") ? advection.density : nothing)
+    march_columns!(momentum, systems, model.grid; arrays..., divisors = face_densities, arguments = (density,), simpler,
                    differs = advection_of_momentum_may_be_implicit, question = (w, time_discretization(vertical_scheme(advection.scheme))))
     return nothing
 end

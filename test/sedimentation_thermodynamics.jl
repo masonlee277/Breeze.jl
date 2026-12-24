@@ -523,6 +523,16 @@ end
                     numbers, speeds, arguments...; workgroup = Val((32, 4)))
             return parent(G)
         end
+        # The implicit part: a warp for each part of a line (`F152`), and each cell by itself, which asks no word
+        implicit_arguments(φ, falls) = (φ, grid, FT(12), condensates, wᵗ, AM.total_density(model.dynamics), Base.tail(arguments)..., falls, numbers)
+        cell_by_cell() = (φ = deepcopy(start); launch!(CPU(), grid, :xyz, AM._implicit_sedimentation_step!, implicit_arguments(φ, nothing)...); parent(φ))
+        function in_parts(falls, parts)
+            φ = deepcopy(start)
+            launch!(CPU(), grid, KernelParameters((64, 2, parts), (0, 0, 0)), AM._implicit_sedimentation_in_parts!, Val(parts),
+                    implicit_arguments(φ, falls)...; workgroup = Val((32, 1)))
+            return parent(φ)
+        end
+        parts_agree(falls = fastest_falls(grid, speeds)) = all(parts -> same(in_parts(falls, parts), cell_by_cell()), (1, 3, 4))
         agree(falls = fastest_falls(grid, speeds); options...) = all(parts -> same(by_words(falls, parts; options...), everywhere()), 1:2)
         # NaN behind each bound that says that nothing falls: whoever loads the speed all the same stores another number
         function unknown_where_nothing_falls()
@@ -550,6 +560,9 @@ end
             for k in 1:(Nz + 1), j in 1:4, i in 1:64      # some falls stand still in the wind
                 wᵗ[i, j, k] = random() < 0.1 ? -rain[i, j, k] : wind(i, j, k)
             end
+            @test parts_agree()
+            @test share_of_levels == 0 || share < 1 || !same(cell_by_cell(), parent(start))      # (something falls implicitly)
+            @test share_of_levels == 0 || share < 1 || !parts_agree(fastest_falls(grid, speeds; scale = 0))
             @test agree()
             @test agree(fastest_falls(grid, speeds; faces = Nz))      # nobody writes the word of the uppermost face: it says "anything"
             @test agree(; speeds = unknown_where_nothing_falls())

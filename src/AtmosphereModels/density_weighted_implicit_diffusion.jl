@@ -47,7 +47,7 @@ using Oceananigans.Advection:
 
 using Oceananigans.Grids: Center, Face, ZDirection
 using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume
-using Oceananigans.Utils: SumOfArrays, line_bound, switched_on
+using Oceananigans.Utils: KernelParameters, SumOfArrays, line_bound, switched_on
 using Oceananigans.TurbulenceClosures:
     ScalarDiffusivity,
     VerticallyImplicitDiffusionLowerDiagonal,
@@ -451,13 +451,26 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     microphysical_fields = sedimentation_microphysical_fields(model.microphysics, model.microphysical_fields)
     falls = switched_on("F144") ? sedimentation_active_warps(model.microphysics, model.microphysical_fields) : nothing
     speed_numbers = condensate_speed_numbers(falls, condensates, fall_speeds(model.microphysics, model.microphysical_fields))
-    launch!(arch, grid, :xyz, _implicit_sedimentation_step!,
-            φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w, ρ,
+    args = (φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w, ρ,
             formulation, model.dynamics, model.thermodynamic_constants, microphysics,
             microphysical_fields, specific_prognostic_moisture(model),
             content_temperature(formulation, model.temperature), falls, speed_numbers)
+    if asks_lines_in_parts(falls, eltype(grid))
+        parts = 4
+        launch!(arch, grid, KernelParameters((size(grid)[1:2]..., parts), (0, 0, 0)), _implicit_sedimentation_in_parts!, Val(parts), args...;
+                workgroup = Val((32, 1)))
+    else
+        launch!(arch, grid, :xyz, _implicit_sedimentation_step!, args...)
+    end
     return nothing
 end
+
+# With a word for each line of 32 cells, nearly all groups of a launch over cells only start, ask, and end. In place of them a warp asks the
+# words of a part of its line's levels. Needs `F144`, which makes the words.
+# Held off: with `false`, listing `F152` in the environment variable `AEOLUS_INFRA_ENABLE` changes nothing. With `true` it turns this on.
+asks_words_in_parts() = false
+asks_lines_in_parts(falls, FT) = false
+asks_lines_in_parts(::FastestFalls, FT) = asks_words_in_parts() && allow_sparse_branches(FT) && switched_on("F152")
 
 # The most registers that a thread of this launch may take. With the bounds of the falls it needs 72 for all that it holds. With 64 it has to spill,
 # and the compiler would then go on to 80, where fewer groups of 128 threads run beside each other on an H100
@@ -516,10 +529,9 @@ which the tracers' solves have moved away from the one the temperature field was
 """
 content_temperature(formulation, temperature_field) = temperature_field
 
-@accuracy approximate @kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
-                                               microphysics, microphysical_fields, specific_prognostic_moisture, temperature,
-                                               falls, speed_numbers)
-    i, j, k = @index(Global, NTuple)
+@inline function implicit_sedimentation!(i, j, k, φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
+                                         microphysics, microphysical_fields, specific_prognostic_moisture, temperature,
+                                         falls, speed_numbers)
     may_fall_implicitly(falls, i, j, k, grid, condensates, speed_numbers, wᵗ) || return nothing
     may_fall = !loads_fall_speeds_together() || has_sedimentation_velocity(i, j, k, condensates)
     if !allow_sparse_branches(eltype(φ)) || (may_fall && has_implicit_sedimentation(i, j, k, grid, condensates, wᵗ))
@@ -527,5 +539,26 @@ content_temperature(formulation, temperature_field) = temperature_field
                                                   ρ, formulation, dynamics, constants, microphysics, microphysical_fields,
                                                   specific_prognostic_moisture, temperature)
         @inbounds φ[i, j, k] += Δt * tendency
+    end
+    return nothing
+end
+
+@accuracy approximate @kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
+                                               microphysics, microphysical_fields, specific_prognostic_moisture, temperature,
+                                               falls, speed_numbers)
+    i, j, k = @index(Global, NTuple)
+    implicit_sedimentation!(i, j, k, φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants, microphysics,
+                            microphysical_fields, specific_prognostic_moisture, temperature, falls, speed_numbers)
+end
+
+# No level reads what another one writes: of `φ`, a cell only changes its own value, and nothing in the tendency reads `φ`
+@accuracy approximate @kernel function _implicit_sedimentation_in_parts!(::Val{parts}, φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
+                                                   microphysics, microphysical_fields, specific_prognostic_moisture, temperature,
+                                                   falls, speed_numbers) where parts
+    i, j, part = @index(Global, NTuple)
+    levels = cld(size(grid, 3), parts)
+    for k in ((part - 1) * levels + 1):min(part * levels, size(grid, 3))
+        implicit_sedimentation!(i, j, k, φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants, microphysics,
+                                microphysical_fields, specific_prognostic_moisture, temperature, falls, speed_numbers)
     end
 end

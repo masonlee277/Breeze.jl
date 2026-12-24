@@ -1174,11 +1174,6 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 compute_closure_tendencies_of_stage!(model; overwrite = Val(false)) =
     adds_sources_with_tendencies(model) ? nothing : compute_closure_tendencies!(model; overwrite)
 
-# The kernel of the thermodynamic tendency, in one launch with the `sources` of a closure. Without the limit of registers, the
-# compiler begins loads early, which takes 128 and half of the threads: 24 % slower than with 64 (H100).
-launch_with_sources!(arch, grid, launch, ::Tuple{}) = launch!(arch, grid, launch...)
-launch_with_sources!(arch, grid, launch, sources::Tuple) = launch_together!(arch, grid, launch, sources...; maxregs = 64)
-
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model, overwrite) = compute_closure_tendencies!(Gⁿ, closure_fields, closure, model)
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model) = nothing
 

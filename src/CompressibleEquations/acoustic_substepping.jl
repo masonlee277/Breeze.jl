@@ -2421,7 +2421,7 @@ function run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
 end
 
 function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
-    if isnothing(substepper.graph_cache)
+    if isnothing(substepper.graph_cache) || !AtmosphereModels.sees_every_change(model)
         run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
     else
         # `stage.U⁰` is only read during open-boundary relaxation; omit it otherwise so
@@ -2429,7 +2429,8 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
         start_momentum = starts_from_difference(stage) ? (stage.U⁰.ρu, stage.U⁰.ρv) : nothing
         key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing), marches(stage),
-               cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, start_momentum, model, model.timestepper.Gⁿ, advection)
+               cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, start_momentum, model, AtmosphereModels.parts(model),
+               model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
         end

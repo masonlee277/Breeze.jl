@@ -2257,6 +2257,22 @@ end
         assert_step_exact(captured, eager)
         has_graphs && @test length(captured.timestepper.graph_cache) == 2
 
+        # A model that gets another part of the same type is stepped with the new one, though it is the same object as before
+        others = (; coriolis = FPlane(FT; f = 2 * captured.coriolis.f), thermodynamic_constants = ThermodynamicConstants(FT; gravitational_acceleration = 9))
+        for (name, other) in pairs(others)
+            before = getproperty(captured, name)
+            typeof(other) === typeof(before) || continue
+            foreach(model -> setproperty!(model, name, other), (eager, captured))
+            time_step!(eager, FT(4))
+            time_step!(captured, FT(4))
+            assert_step_exact(captured, eager)
+            # with its old part it finds the old record again
+            foreach(model -> setproperty!(model, name, before), (eager, captured))
+            time_step!(eager, FT(4))
+            time_step!(captured, FT(4))
+            assert_step_exact(captured, eager)
+        end
+
         # Clock{Float32} + non-dyadic Float64 Δt must match eager clock and fields bitwise (0 ULP)
         non_dyadic_step = Float64(3) / Float64(10)
         eager_float32_clock = build_autonomous_model(; capture = false, clock = Clock{Float32}(time = Float32(10)))

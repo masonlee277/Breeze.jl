@@ -52,7 +52,8 @@ using Oceananigans.Operators:
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
 using Oceananigans.Utils: DifferenceOfArrays, RunningSum, StoredBeside, StoredWhenRead, SumOfArrays, ThisLevel, TwoLevels, latest, replacing, total
-using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data, line_bound
+using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data, line_bound,
+                          AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU, ReactantState, child_architecture
@@ -3820,6 +3821,22 @@ end
     return map((wˢ, td, n) -> fall_exceeds_explicit_limit(i, j, k, wᵢ, wˢ, Δz⁻¹, td, word, n), speeds, time_discretizations, numbers)
 end
 
+# Fields with the same limit, all of whose speeds have a bound: one test for the largest of these bounds answers for all of them
+@inline function advection_may_be_implicit(i, j, k, grid, w, speeds, time_discretization::AdaptiveVerticallyImplicitDiscretization, falls::FastestFalls, numbers)
+    wᵢ = @inbounds w[i, j, k]
+    word, _ = fastest_falls(falls, i, j, k)
+    fastest = line_bound(word, known_numbers(numbers...), typeof(wᵢ))
+    exceeds_explicit_limit(abs(wᵢ) + fastest, previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid), time_discretization) || return map(_ -> false, speeds)
+    return advection_may_be_implicit(i, j, k, grid, w, speeds, map(_ -> time_discretization, speeds), falls, numbers)
+end
+
+@inline known_numbers() = ()
+@inline known_numbers(::Nothing, rest...) = known_numbers(rest...)
+@inline known_numbers(n, rest...) = (n, known_numbers(rest...)...)
+
+same_explicit_limit(a, b) = a === b
+same_explicit_limit(a::TD, b::TD) where TD <: AdaptiveVerticallyImplicitDiscretization = a.cfl == b.cfl && a.Δt[] == b.Δt[]
+
 @inline fall_exceeds_explicit_limit(i, j, k, w, ::Nothing, Δz⁻¹, td, word, ::Nothing) = exceeds_explicit_limit(w, Δz⁻¹, td)
 @inline fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, ::Nothing) = exceeds_explicit_limit(w + @inbounds(wˢ[i, j, k]), Δz⁻¹, td)
 @inline fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, n::Val) =
@@ -3840,9 +3857,12 @@ function question_of_marks((falls, known_speeds), ws, time_discretizations)
     numbers = map(wˢ -> number_of_fall(wˢ, known_speeds), speeds)
     # (too careful a rule costs time and no bits, so nothing else would show it)
     one_wind = all(w -> w === first(winds), winds)
-    @debug "Marks from the fastest falls" one_wind falling = count(!isnothing, speeds) bounded = count(!isnothing, numbers)
+    @debug "Marks from the fastest falls" one_wind falling = count(!isnothing, speeds) bounded = count(!isnothing, numbers) same_limit = all(td -> same_explicit_limit(td, first(time_discretizations)), time_discretizations)
     one_wind || return (ws, time_discretizations)
-    return (first(winds), speeds, time_discretizations, falls, numbers)
+    td = first(time_discretizations)
+    one_test = any(!isnothing, numbers) && all(map((wˢ, n) -> isnothing(wˢ) || !isnothing(n), speeds, numbers)) &&
+               all(other -> same_explicit_limit(td, other), time_discretizations)
+    return (first(winds), speeds, one_test ? td : time_discretizations, falls, numbers)
 end
 
 # The solver's own scratch in global memory has room for the marks, a level for each field: it is free while the sweeps have theirs

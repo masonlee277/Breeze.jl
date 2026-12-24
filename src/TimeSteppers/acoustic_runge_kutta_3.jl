@@ -115,12 +115,13 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
     rounding :: R
     scalar_tendencies :: ST
     graph_cache :: CG
+    has_run :: Base.RefValue{Bool}
 
     function AcousticRungeKutta3(β₁::FT, β₂::FT, β₃::FT, U⁰::U0, Gⁿ::TG, implicit_solver::TI,
                                  substepper::AS, rounding::R, scalar_tendencies::ST,
-                                 graph_cache::CG = nothing) where {FT, U0, TG, TI, AS, R, ST, CG}
+                                 graph_cache::CG = nothing, has_run = Ref(false)) where {FT, U0, TG, TI, AS, R, ST, CG}
         return new{FT, U0, TG, TI, AS, R, ST, CG}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
-                                                  substepper, rounding, scalar_tendencies, graph_cache)
+                                                  substepper, rounding, scalar_tendencies, graph_cache, has_run)
     end
 end
 
@@ -815,15 +816,11 @@ leaves_halos_unread(model, callbacks) =
     !has_foreign_part(typeof(model.microphysics)) && !has_foreign_part(typeof(model.closure)) &&
     !isnothing(AtmosphereModels.fields_without_halos(model.closure_fields, model.closure))
 
-# In the first step that a model takes in this process they hold NaN, so that a run with a kernel that reads them all the same ends at once.
-# The clocks are known by their identity.
-const CLOCKS_THAT_HAVE_RUN = Set{UInt}()
-
+# In the first step that a time stepper takes they hold NaN, so that a run with a kernel that reads them all the same ends at once
 function takes_its_first_step!(model)
-    clock = objectid(model.clock)
-    clock in CLOCKS_THAT_HAVE_RUN && return false
-    push!(CLOCKS_THAT_HAVE_RUN, clock)
-    return true
+    (; has_run) = model.timestepper
+    is_first, has_run[] = !has_run[], true
+    return is_first
 end
 
 # Whether something of type `T` has a part that neither Julia, Oceananigans nor this package defines, or of which the type doesn't say what it is

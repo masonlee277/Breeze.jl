@@ -357,7 +357,7 @@ end
 
 function p3_sedimentation_workspace(p3::P3, grid)
     if sparse_warp_sedimentation() && p3_supports_sparse_warp_mask(grid)
-        lines = switched_on("F141") && supports_warp_maximum(child_architecture(grid.architecture))
+        lines = switched_on("F143") && supports_warp_maximum(child_architecture(grid.architecture))
         return (; sedimentation_active_warps = lines ? AM.FastestFalls{3}(grid.architecture, grid, 5) :
                                                        AM.allocate_warp_mask(grid.architecture, grid))
     end

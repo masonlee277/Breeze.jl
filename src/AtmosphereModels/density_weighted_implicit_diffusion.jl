@@ -449,7 +449,7 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     φ = thermodynamic_density(model.formulation)
     microphysics = sedimentation_microphysics(model.microphysics)
     microphysical_fields = sedimentation_microphysical_fields(model.microphysics, model.microphysical_fields)
-    falls = switched_on("F141") ? sedimentation_active_warps(model.microphysics, model.microphysical_fields) : nothing
+    falls = switched_on("F143") ? sedimentation_active_warps(model.microphysics, model.microphysical_fields) : nothing
     speed_numbers = condensate_speed_numbers(falls, condensates, fall_speeds(model.microphysics, model.microphysical_fields))
     launch!(arch, grid, :xyz, _implicit_sedimentation_step!,
             φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w, ρ,

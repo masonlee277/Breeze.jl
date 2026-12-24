@@ -101,8 +101,11 @@ end
 #####
 ##### In half of the lines nothing falls, and in few of the others it falls so fast that the vertical solve takes a part of it
 ##### implicitly. The kernel that computes the fall speeds leaves the largest of each line here, so that another one can tell
-##### from one number for 32 cells whether it has to load the speeds. They can't be out of date: whoever writes new speeds
-##### writes these with them. (`FastestFalls` stands where a mask of active warps does, and says more.)
+##### from one number for 32 cells whether it has to load the speeds. Whoever computes new speeds writes these with them.
+##### `FastestFalls` stands where a mask of active warps does, and says more.
+#####
+##### NOT SAFE YET after a restart from a file, or a callback that writes the fall speeds itself: the first stage then reads
+##### the numbers of the speeds before. They have to say "anything may fall" there (`Inf`), which nobody sets so far.
 #####
 
 """

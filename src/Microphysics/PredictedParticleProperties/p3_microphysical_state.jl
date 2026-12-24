@@ -366,7 +366,6 @@ end
     Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps)})
 
 @inline AM.sedimentation_active_warps(::P3, μ) = get(μ, :sedimentation_active_warps, nothing)
-@inline AM.supports_green_context_microphysics(p3::P3) = p3.condensation isa GridMeanCondensation
 @inline AM.should_flush_p3_subfloor(::P3) = p3_floor_flush()
 
 @inline flush_cloud_number!(μ, ::Nothing, i, j, k, zero_density) = nothing

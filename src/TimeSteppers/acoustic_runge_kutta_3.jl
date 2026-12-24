@@ -104,7 +104,7 @@ Fields
   autonomous full RK3 time step on supported serial GPU architectures; `nothing` when disabled
   or unsupported.
 """
-struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG, GC} <: AcousticTimeStepper
+struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
     β₁ :: FT
     β₂ :: FT
     β₃ :: FT
@@ -115,19 +115,14 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG, GC} <: AcousticTimeSte
     rounding :: R
     scalar_tendencies :: ST
     graph_cache :: CG
-    green_context :: GC
 
     function AcousticRungeKutta3(β₁::FT, β₂::FT, β₃::FT, U⁰::U0, Gⁿ::TG, implicit_solver::TI,
                                  substepper::AS, rounding::R, scalar_tendencies::ST,
-                                 graph_cache::CG = nothing,
-                                 green_context::GC = nothing) where {FT, U0, TG, TI, AS, R, ST, CG, GC}
-        return new{FT, U0, TG, TI, AS, R, ST, CG, GC}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
-                                                      substepper, rounding, scalar_tendencies,
-                                                      graph_cache, green_context)
+                                 graph_cache::CG = nothing) where {FT, U0, TG, TI, AS, R, ST, CG}
+        return new{FT, U0, TG, TI, AS, R, ST, CG}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
+                                                  substepper, rounding, scalar_tendencies, graph_cache)
     end
 end
-
-AtmosphereModels.green_context_handle(ts::AcousticRungeKutta3) = ts.green_context
 
 # The linearization of a stage, and the factors and scratch of the column solvers
 function AtmosphereModels.smooth_storage(ts::AcousticRungeKutta3)
@@ -210,16 +205,8 @@ function AcousticRungeKutta3(grid, prognostic_fields;
 
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state, vertical_velocity_cache)
     graph_cache = time_step_graph_cache(grid)
-    green_context = if scalar_tendencies isa PreLoopScalarTendencies &&
-                       rounding isa RoundToNearest &&
-                       is_autonomous_grid(grid)
-        AtmosphereModels.create_green_context(architecture(grid))
-    else
-        nothing
-    end
-
     return AcousticRungeKutta3(β₁, β₂, β₃, U⁰_fields, Gⁿ_fields, implicit_solver, substepper, rounding,
-                               scalar_tendencies, graph_cache, green_context)
+                               scalar_tendencies, graph_cache)
 end
 
 @regional AcousticRungeKutta3
@@ -310,7 +297,7 @@ scalar update, and `callbacks` with a `TendencyCallsite` fire again on them. The
 of the momentum hold something else by then: the stage has used their memory.
 """
 function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ();
-                               no_rewind = Val(false), stage_prep_hoisted = Val(false))
+                               no_rewind = Val(false))
     ts = model.timestepper
     substepper = ts.substepper
     U⁰ = stage_start_state(ts, model)
@@ -321,7 +308,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # WS-RK3 invariant still starts from Uⁿ.
     linearize = folds_stage_linearization(ts)
     linearize === Val(false) && @noinline refresh_stage_linearization!(ts, substepper, model)
-    stage_prep_hoisted === Val(false) && @noinline cache_advecting_state!(model)
+    @noinline cache_advecting_state!(model)
 
     # `update_state!` built the slow tendencies (advection + Coriolis + diffusion; PGF and
     # buoyancy are excluded — those are handled inside the substep loop in linearized form
@@ -330,9 +317,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
-    if stage_prep_hoisted === Val(false)
-        @noinline compute_closure_tendencies!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
-    end
+    @noinline compute_closure_tendencies!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
 
     θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
     implicit_advection_base = folded_implicit_advection_base(ts, model, θ_advection)
@@ -772,8 +757,7 @@ function captured_acoustic_time_step!(model, timestep)
 
     parity = (cow_parity(model), map(pair -> shares_memory(pair...) && map(AtmosphereModels.cow_parent_parity ∘ parent, pair),
                                      fields_and_copies(model)))
-    green_split = AtmosphereModels.active_green_context_split(arch, ts.green_context)
-    key = (timestep, entry_stage_timestep, final_stage_timestep, parity, green_split, model, ts.Gⁿ)
+    key = (timestep, entry_stage_timestep, final_stage_timestep, parity, model, ts.Gⁿ)
 
     execute_captured!(ts.graph_cache, arch, key) do
         run_captured_step_body!(model, timestep, arch, entry_clock, entry_cow)
@@ -803,19 +787,6 @@ function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, �
     end
 
     eager_acoustic_time_step!(model, Δt, callbacks)
-    return nothing
-end
-
-function can_hoist_stage_prep(model, callbacks)
-    AtmosphereModels.use_green_context_update(model, callbacks, true) || return false
-    model.timestepper.scalar_tendencies isa PreLoopScalarTendencies || return false
-    any(field -> AtmosphereModels.has_flux_bc(field.boundary_conditions), values(model.tracers)) && return false
-    return true
-end
-
-function hoist_acoustic_stage_prep!(model)
-    cache_advecting_state!(model)
-    compute_closure_tendencies!(model; overwrite = Val(false))
     return nothing
 end
 
@@ -861,30 +832,27 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
     # Stage 1: U* = Uⁿ + (Δt/3) R(Uⁿ); U⁰ was just snapshotted from the live state (`no_rewind`).
     acoustic_rk3_substep!(model, Δt, β₁, RoundToNearest(), callbacks; no_rewind = Val(true))
 
-    hoist = can_hoist_stage_prep(model, callbacks)
-    stage_prep! = hoist ? hoist_acoustic_stage_prep! : nothing
-    stage_prep_hoisted = hoist ? Val(true) : Val(false)
     left_to_stage = ((stage_replaces_tracers(model) ? (:tracer_density,) : ())...,
                      (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...)
 
     tick_stage!(model.clock, β₁ * Δt)
     AtmosphereModels.update_atmosphere_state!(AtmosphereModels.update_radiation!, model, callbacks;
-                                              compute_tendencies = true, stage_prep!, left_to_stage)
+                                              compute_tendencies = true, left_to_stage)
     # Freeze the transport velocity the scalar tendencies were just built with; the next
     # stage's acoustic loop overwrites the live field before `scalar_substep!` reads it.
     # (With `PostLoopScalarTendencies` the stage refreezes it after its own loop.)
     cache_transport_velocity!(model, left_to_stage)
 
     # Stage 2: U** = Uⁿ + (Δt/2) R(U*)
-    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks; stage_prep_hoisted)
+    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks)
 
     tick_stage!(model.clock, (β₂ - β₁) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; stage_prep!, left_to_stage)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; left_to_stage)
     cache_transport_velocity!(model, left_to_stage)
 
     # Stage 3: Uⁿ⁺¹ = Uⁿ + Δt R(U**). Every stage restarts from Uⁿ, so only this stage's
     # rounding reaches Uⁿ⁺¹, and only this stage takes the time stepper's round-off treatment.
-    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks; stage_prep_hoisted)
+    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks)
 
     complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
 

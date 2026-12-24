@@ -10,6 +10,7 @@ using Breeze.TimeSteppers: TimeSteppers, marches_momentum, momentum_can_march
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Grids: halo_size
+using Oceananigans.Solvers: Solvers
 using Oceananigans.Units: kilometers
 using Oceananigans.Utils: Utils
 using Test
@@ -60,6 +61,9 @@ end
 
 same_bits(a, b) = all(map((x, y) -> all(isfinite, x) && x == y && signbit.(x) == signbit.(y), a, b))
 
+# The march as it is, and with fewer steps a level (`F216`)
+const SWITCHES = ("", "F216")
+
 # `f()` with the march also where it hasn't been timed
 function with_march(f)
     @eval TimeSteppers.marches_momentum(model, callbacks) = momentum_can_march(model)
@@ -84,14 +88,18 @@ end
     # With so small a limit nearly all columns have implicit advection, and are solved again. With the large one none has
     @testset "Same bits, explicit up to a Courant number of $cfl" for cfl in (1//100, 10)
         expected = after_steps(rising_bubble(; cfl), 3)
-        found, spoiled = with_march() do
-            model = rising_bubble(; cfl)
-            @test Base.invokelatest(marches_momentum, model, ())
-            after_steps(model, 3), after_spoiled_steps(rising_bubble(; cfl), 3)
-        end
-        @test same_bits(found, expected)
-        @test same_bits(spoiled, expected)
         @test !same_bits(after_steps(rising_bubble(; cfl), 2), expected)
+        for switch in SWITCHES
+            found, spoiled = withenv("AEOLUS_INFRA_ENABLE" => switch) do
+                with_march() do
+                    model = rising_bubble(; cfl)
+                    @test Base.invokelatest(marches_momentum, model, ())
+                    after_steps(model, 3), after_spoiled_steps(rising_bubble(; cfl), 3)
+                end
+            end
+            @test same_bits(found, expected)
+            @test same_bits(spoiled, expected)
+        end
     end
 
     # The march reads the density beside its columns, which is filled once, at the end of a stage. NaN in front of that fill change nothing.
@@ -107,5 +115,19 @@ end
         @test same_bits(steps(), expected)
         @test !same_bits(with_march(steps), expected)
         @eval TimeSteppers compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = nothing
+    end
+
+    # If every column were solved again, all bits would be right, and only the time would show it. So here the second solve stores NaN.
+    # (This is the last testset, because the function stays replaced)
+    @testset "No column is solved again without need" begin
+        steps_with(cfl) = after_steps(rising_bubble(; cfl), 2)
+        without_need, with_need = steps_with(10), steps_with(1//100)
+        @eval Solvers @inline sweep_columns!(i, j, grid, ϕ::Tuple, systems::Tuple, ratios::Tuple) =
+            foreach(k -> store_level!(i, j, k, ϕ, map(ϕ -> convert(eltype(ϕ), NaN), ϕ)), 1:size(grid, 3))
+        for switch in SWITCHES
+            found = withenv(() -> with_march(() -> (steps_with(10), steps_with(1//100))), "AEOLUS_INFRA_ENABLE" => switch)
+            @test same_bits(found[1], without_need)
+            @test !same_bits(found[2], with_need)
+        end
     end
 end

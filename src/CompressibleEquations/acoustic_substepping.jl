@@ -35,8 +35,7 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
-using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_batched_tridiagonal_factorization!, compute_factorization!, factors_of_level!,
-                             first_pivot!, is_identity, solve!, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, factors_of_level!, factors_of_system!, first_pivot!, is_identity, solve!, masked_multiply
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
 using Oceananigans.Operators: Operators
@@ -87,7 +86,7 @@ Fields:
 - `linearization_potential_temperature` (θᴸ), `linearization_pressure_coefficient` (Cᴸ, the slope
   ∂p/∂(ρθ) of the equation of state at the stage-entry state): per-stage caches, see
   `refresh_linearization_basic_state!`.
-- `density_perturbation` (ρ′, old numbers after a step where nobody stores it, see `marches`), `density_potential_temperature_perturbation` ((ρθ)′),
+- `density_perturbation` (ρ′; with `marches` stale after a step: plausible numbers, but from before the last substeps), `density_potential_temperature_perturbation` ((ρθ)′),
   `momentum_perturbation` ((ρu/v/w)′ as `.u/.v/.w`): perturbation prognostics advanced in the loop.
 - `density_predictor`, `density_potential_temperature_predictor`: explicit predictors before the vertical solve.
 - `previous_density_potential_temperature_perturbation`: prior-substep (ρθ)′, for Klemp 2018 damping.
@@ -3505,7 +3504,8 @@ end
 
 # The same for a kernel that holds (ρw)′ below and above the cell
 @inline density_between(ρ′, i, j, k, ρw⁻, ρw⁺) = @inbounds ρ′[i, j, k]
-@inline density_between((; grid, arguments)::KernelFunctionOperation, i, j, k, ρw⁻, ρw⁺) = density_of_march(i, j, k, grid, arguments[1], TwoLevels(k, ρw⁻, ρw⁺), arguments[3])
+@inline density_between((; grid, arguments)::KernelFunctionOperation{<:Any, <:Any, <:Any, <:Any, <:Any, typeof(density_of_march)}, i, j, k, ρw⁻, ρw⁺) =
+    density_of_march(i, j, k, grid, arguments[1], TwoLevels(k, ρw⁻, ρw⁺), arguments[3])
 
 # `predictors` and `solve`: the arguments of the two kernels that this one replaces
 @kernel function _predict_and_solve_in_one_march!(predictors, solve, coefficients, dᵐ⁺, makes_factors)
@@ -3551,7 +3551,7 @@ end
         # The predictors overwrite what ρ′ is recovered from, so it goes to its memory for the elimination behind them
         implicit_predictors!(i, j, (ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, StoredWhenRead(ρ′, density_memory), ρθ′, ρw′ᵒ, ρu′, ρv′, a★, β★, t★, identity,
                                     grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep))
-        makes_factors === Val(true) && compute_batched_tridiagonal_factorization!(i, j, Nz, factors, coefficients..., t, grid, nothing, matrix, ZDirection())
+        factors_of_system!(i, j, Nz, factors, t, grid, coefficients, nothing, ZDirection(), matrix, makes_factors)
         ϕ⁻ = eliminate_upward!(i, j, solve)
     end
 
@@ -3570,7 +3570,7 @@ density_after(n, substepper, stage) = !marches(stage) || n == 0 ? substepper.den
                                                     substepper.momentum_perturbation.w, stage.δτᵐ⁺)
 
 function launch_march!(substepper, model, stage, start, n)
-    (; grid, dynamics, thermodynamic_constants) = model
+    (; grid, dynamics) = model
     dᵐ⁺, _ = implicit_damping_factors(substepper.damping, eltype(grid)(substepper.forward_weight), grid, eltype(grid))
     solver = substepper.vertical_solver
     before = zero_perturbations(substepper, start, :w)

@@ -245,8 +245,9 @@ end
         @test any(identity) && !all(identity)
     end
 
-    # With a sponge, with another damping, on one level less, and without any implicit part
+    # With a sponge, with other dampings (one is implicit in the column solve), on one level less, and without any implicit part
     for options in ((; damping = CompressibleEquations.ThermalDivergenceDamping(coefficient = 0.2)), (; damping = NoDivergenceDamping()), (; size = (12, 10, 7)),
+                    (; damping = CompressibleEquations.ThermalDivergenceDamping(coefficient = 0.05, damp_vertical = true)),
                     (; advection = () -> WENO(FT; time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//2)))))
         model = moist_bubble(topology; options...)
         @test marching(model)

@@ -445,14 +445,25 @@ function AtmosphereModel(grid;
 end
 
 # The storage whose neighbors in x have nearly the same value or are zero, and which few kernels need at the same time. A GPU can move it
-# in fewer bytes. Winds, turbulence and most tendencies change too much from cell to cell. The mixing ratios would do, but the turbulence
-# closure goes up the columns through all of them at once.
+# in fewer bytes. Winds, turbulence and most tendencies change too much from cell to cell. Mixing ratios would do, but the turbulence closure
+# goes up the columns through several of them at once, which is slower in such memory: the microphysics says which ones it may take.
 function Utils.smooth_storage(model::AtmosphereModel)
     rough = NamedTuple{(keys(model.momentum)..., keys(model.tracers)...)}
     states = (prognostic_fields(model), hasproperty(model.timestepper, :U⁰) ? model.timestepper.U⁰ : (;))
     return (map(state -> Base.structdiff(state, rough), states), fields(model.formulation), model.temperature,
-            dynamics_pressure(model.dynamics), smooth_storage(model.timestepper), storage_of_visits(model.advection, model.dynamics, model.timestepper, tracers_of_one_sweep(model)))
+            dynamics_pressure(model.dynamics), smooth_storage(model.timestepper), smooth_ratios(model), storage_of_visits(model.advection, model.dynamics, model.timestepper, tracers_of_one_sweep(model)))
 end
+
+# Listing `F187` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts leaves the ratios in plain memory
+smooth_ratios(model::AtmosphereModel) = Utils.switched_off("F187") ? () : smooth_ratios(model.microphysics, model.microphysical_fields)
+
+"""
+    smooth_ratios(microphysics, microphysical_fields)
+
+The mixing ratios among `microphysical_fields` that a GPU may keep in memory that it compresses: those that the turbulence closure doesn't
+read for its moist stability, and at most one that it does.
+"""
+smooth_ratios(microphysics, microphysical_fields) = ()
 
 # What the fluxes of the tracers touch. Without lines they go up the columns through several tracers at once, which is slower in such
 # memory. With them each tracer has a launch of its own, and its tendency is zero in most places, as the tracer is. Listing `F156` in the

@@ -48,11 +48,12 @@ function after_spoiled_steps(model, steps)
     end
 end
 
-function spoil_halo!(field)
+# NaN in the halo of some levels. (A fill writes one level below the first and one above the last, and nobody the ones beyond)
+function spoil_halo!(field, levels)
     values = Utils.active_data(parent(field))
     inside = map((n, h) -> h .+ (1:n), size(field), halo_size(field.grid))
     kept = values[inside...]
-    fill!(values, NaN)
+    fill!(view(values, :, :, halo_size(field.grid)[3] .+ levels), NaN)
     values[inside...] = kept
     return nothing
 end
@@ -93,16 +94,18 @@ end
         @test !same_bits(after_steps(rising_bubble(; cfl), 2), expected)
     end
 
-    # The march reads the density beside its columns, which is filled once at the end of a stage. NaN in front of that fill are gone, so
-    # nobody has read the halo before. NaN behind it are read, so the march needs the fill
+    # The march reads the density beside its columns, which is filled once, at the end of a stage. NaN in front of that fill change nothing.
+    # NaN behind it, beside the columns only, spoil the march and nothing else: so nobody has read old values there before
     @testset "The halo of the density" begin
-        expected = after_steps(rising_bubble(), 2)
-        steps_with_march() = with_march(() -> after_steps(rising_bubble(), 2))
-        @eval CompressibleEquations fill_residual_halos!(residual, model) = $spoil_halo!(model.dynamics.dry_density)
-        @test same_bits(steps_with_march(), expected)
+        steps() = Base.invokelatest(after_steps, rising_bubble(), 2)
+        expected = steps()
+        @eval CompressibleEquations fill_residual_halos!(residual, model) = $spoil_halo!(model.dynamics.dry_density, 0:(size(model.grid, 3) + 1))
+        @test same_bits(with_march(steps), expected)
         @eval CompressibleEquations fill_residual_halos!(residual, model) = nothing
-        @eval TimeSteppers compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = $spoil_halo!(model.dynamics.dry_density)
-        @test !same_bits(steps_with_march(), expected)
+        @eval TimeSteppers compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) =
+            $spoil_halo!(model.dynamics.dry_density, 1:size(model.grid, 3))
+        @test same_bits(steps(), expected)
+        @test !same_bits(with_march(steps), expected)
         @eval TimeSteppers compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = nothing
     end
 end

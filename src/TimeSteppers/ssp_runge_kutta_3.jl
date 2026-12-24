@@ -17,7 +17,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressu
                                 closure_scalar_index, skip_vertical_diffusion,
                                 implicit_advection_density, implicit_advection_velocities,
                                 implicit_step_scheme, implicit_sedimentation_step!,
-                                thermodynamic_density_name
+                                thermodynamic_density_name, prepare_cow_write!
 using Oceananigans.Utils: launch!, time_difference_in_seconds
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
@@ -304,8 +304,11 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
-    # Store u^(0) for use in stages 2 and 3
+    # Store u^(0) for use in stages 2 and 3. Where both share their memory until one of them is written, nothing has been copied yet, and
+    # the stages update u in place. So u gets memory of its own here, with its values. (Only the twin of a model that steps acoustically
+    # has such fields, see `adiabatic_balance_twin`.)
     store_initial_state!(model)
+    map(u -> prepare_cow_write!(u; overwrite_mode = :copy_on_write), values(prognostic_fields(model)))
 
     #
     # First stage: u^(1) = u^(0) + Δt * G(u^(0))

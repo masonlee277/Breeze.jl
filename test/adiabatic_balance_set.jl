@@ -18,11 +18,11 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze: continuity_density, AdiabaticBalancer
-using Breeze.AtmosphereModels: adiabatic_balance_twin, compute_pressure_correction!,
+using Breeze.AtmosphereModels: AtmosphereModels, adiabatic_balance_twin, compute_pressure_correction!,
                                make_pressure_correction!, resolve_balance_Δt
 using Oceananigans
 using Oceananigans.Grids: minimum_zspacing
-using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.TimeSteppers: time_step!, update_state!
 using Test
 
 const T₀_BS  = 250.0
@@ -162,6 +162,38 @@ end
         @test twin.moisture_density.data === model.moisture_density.data
         @test twin.timestepper.Gⁿ.ρqᵛ === model.timestepper.Gⁿ.ρqᵉ
         @test :ρqᵛ ∈ keys(Oceananigans.prognostic_fields(twin))
+    end
+
+    # Fields can take turns with the start state of a step, in place of being copied (`cow_scalar_swap!`). The twin steps the fields of
+    # the model and overwrites them in place, so each has to get memory of its own first. Without that the start state follows them
+    @testset "the balance doesn't depend on whether fields share memory with the start state of a step [$scheme]" for
+            scheme in ("explicit", "native")
+
+        balancer = scheme == "explicit" ? AdiabaticBalancer(Δt = 0.5) : AdiabaticBalancer(Δt = 0.5, time_stepping = nothing)
+        function balanced(shares)
+            AtmosphereModels.cow_scalar_swap!(shares)
+            model = try
+                _build_production(default_arch; microphysics = SaturationAdjustment())
+            finally
+                AtmosphereModels.cow_scalar_swap!(false)
+            end
+            takes_turns = parent(model.momentum.ρu) isa Oceananigans.Utils.CoWPointerSwapArray
+            bubble(x, y, z) = θ_iso_bs(z) + 2 * exp(-((x - 5e4) / 2e4)^2 - ((y - 5e4) / 2e4)^2 - ((z - 4e3) / 2e3)^2)
+            set!(model; θ = bubble, ρ = model.dynamics.reference_state.density, u = (x, y, z) -> 5 + z / 1e3, v = 2, qᵗ = (x, y, z) -> 1e-3 * exp(-z / 2e3))
+            time_step!(model, 1)           # so that the start state has been used
+            set!(model; balancer)
+            behind = map(field -> Array(interior(field)), Oceananigans.prognostic_fields(model))
+            time_step!(model, 1)
+            return takes_turns, behind, map(field -> Array(interior(field)), Oceananigans.prognostic_fields(model))
+        end
+        shares, behind, later = balanced(true)
+        shares_too, behind_apart, later_apart = balanced(false)
+        @test shares && !shares_too
+        @test maximum(abs, behind.ρw) > 0
+        for name in keys(behind)
+            @test behind[name] == behind_apart[name]
+            @test later[name] == later_apart[name]
+        end
     end
 
     @testset "resolve_balance_Δt" begin

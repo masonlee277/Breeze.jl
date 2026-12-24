@@ -19,6 +19,7 @@ end
 Oceananigans.TimeSteppers.fields_were_written!(notebook::Notebook) = (notebook.forgotten[] += 1; nothing)
 Oceananigans.TimeSteppers.remembers_fields(::Notebook) = true
 Adapt.adapt_structure(to, ::Notebook) = nothing
+Oceananigans.BoundaryConditions.fill_halo_regions!(::Notebook, args...; kwargs...) = nothing      # (a real scheme takes it out before)
 
 function with_notebook(model, notebook)
     microphysical_fields = merge(model.microphysical_fields, (; notebook))

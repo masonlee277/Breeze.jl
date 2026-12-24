@@ -326,13 +326,14 @@ function AtmosphereModel(grid;
 
     tracers = NamedTuple(name => CenterField(grid; boundary_conditions = regularized_boundary_conditions[name]) for name in tracer_names)
 
-    if moisture_density isa DefaultValue
+    owns_moisture = moisture_density isa DefaultValue
+    if owns_moisture
         moisture_density = CenterField(grid; boundary_conditions = regularized_boundary_conditions[moisture_name])
     end
 
     moisture_density, prognostic_microphysical_fields, tracers, u0_scalar_fields =
         maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, moisture_name,
-                                          prognostic_microphysical_fields, tracers, timestepper_kwargs)
+                                          prognostic_microphysical_fields, tracers, timestepper_kwargs; owns_moisture)
 
     microphysical_fields = merge(microphysical_fields, prognostic_microphysical_fields)
     sedimentation = materialize_sedimentation(dynamics, microphysics, microphysical_fields, materialized_advection)
@@ -495,7 +496,7 @@ function build_tier_a_implicit_solver(time_disc, grid)
 end
 
 function maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, moisture_name,
-                                           prognostic_microphysical_fields, tracers, timestepper_kwargs)
+                                           prognostic_microphysical_fields, tracers, timestepper_kwargs; owns_moisture = true)
     if !cow_scalar_swap_available() ||
        !cow_eligible_timestepper(timestepper) ||
        get(timestepper_kwargs, :post_loop_scalar_tendencies, false) ||
@@ -507,7 +508,8 @@ function maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, 
         return moisture_density, prognostic_microphysical_fields, tracers, nothing
     end
 
-    cow_moisture, u0_moisture = cow_pair_scalar_field(moisture_density)
+    # Whoever handed in a field keeps its memory, so that field stays in it
+    cow_moisture, u0_moisture = owns_moisture ? cow_pair_scalar_field(moisture_density) : (moisture_density, similar(moisture_density))
     micro_pairs = map(cow_pair_scalar_field, prognostic_microphysical_fields)
     cow_micro = map(first, micro_pairs)
     u0_micro = map(last, micro_pairs)

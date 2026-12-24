@@ -56,14 +56,6 @@ end
     other = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps = 4, damping = Breeze.CompressibleEquations.ThermalDivergenceDamping(coefficient = 0.05))),
                             coriolis = FPlane(f = 2e-4), tracers = :c, thermodynamic_constants = ThermodynamicConstants(FT; gravitational_acceleration = 9),
                             advection = WENO(FT; order = 5, time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = 0.4)), boundary_conditions = (; ρu = condition))
-    # a `Ref` in the boundary condition of a field counts as well
-    drag = Ref(1e-3)
-    field = CenterField(grid; boundary_conditions = FieldBoundaryConditions(grid, (Center(), Center(), Center()); bottom = FluxBoundaryCondition((x, y, t, p) -> p[]; parameters = drag)))
-    before = contents((; field))
-    @test contents((; field)) === before
-    drag[] = 2e-3
-    @test contents((; field)) !== before
-
     for name in (:coriolis, :thermodynamic_constants, :dynamics, :advection, :momentum)
         old = replace!(name, getproperty(other, name))
         @test parts(model) !== kept

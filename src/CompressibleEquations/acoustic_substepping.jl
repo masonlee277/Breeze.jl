@@ -96,7 +96,8 @@ Fields:
 - `slow_vertical_momentum_tendency` (Gˢρw, z-faces): advection+Coriolis+closure+forcing (PGF/buoyancy
   excluded — those are in the fast operator).
 - `vertical_solver`: factorized `BatchedTridiagonalSolver` of the implicit (ρw)′ update, factored once
-  per stage (`factor_vertical_solver!`) so that each substep solves by substitution.
+  per stage (`factor_vertical_solver!`) so that each substep solves by substitution. Substeps that march up the
+  columns (`marches`) make the factors on their way, and store only `t`.
 - `vertical_velocity_cache`, `density_cache`: the stage-entry predictor velocity and the dry
   density that weights it, frozen for `implicit_substep!` (see `cache_advecting_state!`); `nothing` without
   adaptive-implicit advection.

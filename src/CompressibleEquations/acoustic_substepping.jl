@@ -3812,7 +3812,7 @@ end
     return map((wˢ, td, n) -> fall_exceeds_explicit_limit(i, j, k, wᵢ, wˢ, Δz⁻¹, td, word, n), speeds, time_discretizations, numbers)
 end
 
-@inline fall_exceeds_explicit_limit(i, j, k, w, ::Nothing, Δz⁻¹, td, word, n) = exceeds_explicit_limit(w, Δz⁻¹, td)
+@inline fall_exceeds_explicit_limit(i, j, k, w, ::Nothing, Δz⁻¹, td, word, ::Nothing) = exceeds_explicit_limit(w, Δz⁻¹, td)
 @inline fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, ::Nothing) = exceeds_explicit_limit(w + @inbounds(wˢ[i, j, k]), Δz⁻¹, td)
 @inline fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, n::Val) =
     exceeds_explicit_limit(abs(w) + line_bound(word, n, typeof(w)), Δz⁻¹, td) && fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, nothing)

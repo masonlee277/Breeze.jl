@@ -97,6 +97,50 @@ end
 end
 
 #####
+##### The fastest fall in each line of 32 cells
+#####
+##### In half of the lines nothing falls, and in few of the others it falls so fast that the vertical solve takes a part of it
+##### implicitly. The kernel that computes the fall speeds leaves a bound for each line and speed here, so that another one can
+##### tell from one word for 32 cells whether it has to load the speeds. `FastestFalls` stands where a mask of active warps does,
+##### and says more. Who may write it, and when it is valid: see `Oceananigans.Utils.LineWords`.
+#####
+
+"""
+$(TYPEDEF)
+
+A bound for the fall speeds of each line of 32 cells along x, for up to five speeds of the microphysics in one word. The first `M`
+speeds are those of the masses in `model.sedimentation`.
+"""
+struct FastestFalls{M, n, W}
+    "The `n`-th of these words belongs to the falls, for each line and level, at the lower face of the cells"
+    words :: W
+    FastestFalls{M, n}(words::W) where {M, n, W} = new{M, n, W}(words)
+end
+
+Adapt.adapt_structure(to, falls::FastestFalls{M, n}) where {M, n} = FastestFalls{M, n}(Adapt.adapt(to, falls.words))
+TimeSteppers.fields_were_written!(falls::FastestFalls) = TimeSteppers.fields_were_written!(falls.words)
+TimeSteppers.remembers_fields(::FastestFalls) = true
+
+reset_warp_mask!(::FastestFalls) = nothing      # every line is written anew
+
+# All cells of a line reach this together. (Nobody writes the speeds at the uppermost face, so its words say "anything" for ever.
+# That is right for every value there, and costs one level a look.)
+@inline store_fastest_falls!(falls::FastestFalls{M, n}, i, j, k, speeds::Tuple) where {M, n} =
+    Utils.store_line_word!(falls.words, Val(n), i, j, k, Utils.bounds_of_line(speeds, i))
+
+# The words at the lower and the upper face of a cell
+@inline fastest_falls(falls::FastestFalls{M, n}, i, j, k) where {M, n} =
+    @inbounds (Utils.line_word(falls.words, Val(n), i, j, k), Utils.line_word(falls.words, Val(n), i, j, k + 1))      # of interior cells only
+
+@inline mass_falls(::FastestFalls{M}, word) where M = word & (one(UInt32) << (Utils.BOUND_BITS * M) - one(UInt32)) != 0
+
+# Does a mass fall through the bottom or the top of a cell of this line?
+@inline function warp_active(falls::FastestFalls, i, j, k, Nx, Ny)
+    word⁻, word⁺ = fastest_falls(falls, i, j, k)
+    return mass_falls(falls, word⁻ | word⁺)
+end
+
+#####
 ##### Copy-on-Write scalar prognostic swap hooks
 #####
 
@@ -180,3 +224,7 @@ end
 @inline should_flush_p3_subfloor(microphysics) = false
 @inline flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush) = nothing
 @inline sedimentation_active_warps(microphysics, microphysical_fields) = nothing
+# An `EmptyLines` of the diagnosed fields, for a scheme whose `update_microphysical_fields!` alone writes them
+@inline lines_without_condensate(microphysics, microphysical_fields) = nothing
+# The fields of the fall speeds, in the order of the numbers in `FastestFalls`
+fall_speeds(microphysics, microphysical_fields) = ()

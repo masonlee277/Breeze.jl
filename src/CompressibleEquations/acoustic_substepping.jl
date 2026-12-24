@@ -4125,6 +4125,7 @@ What the start of a stage does for the vertical momentum alone, as launches in t
 of ρw, and the initial (ρw)′. A thread that computes the tendency of ρw holds most of what they read, and computes the rest. So a
 time stepper that knows the start state `U⁰` of the next stage launches them behind that tendency (`begins_next_stage`), and the
 stage is told that it has `begun`. `Δt` gives them the direction of time. The tendency of ρw is gone afterwards: `Gⁿ.ρw` holds the rewind.
+(It has to be stored between its kernel and these, so don't name it `unread`: the slow tendency adds to the rounded number.)
 """
 vertical_start_launches(substepper, model, U⁰, Δt) =
     (slow_vertical_forcing_launches(substepper, model, kernel_time_step(architecture(model.grid), model.grid, Δt))...,

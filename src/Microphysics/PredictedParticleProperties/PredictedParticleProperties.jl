@@ -124,7 +124,7 @@ using Adapt: Adapt
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: Architectures, CPU, ReactantState, array_type,
                                   child_architecture, convert_to_device, on_architecture
-using Oceananigans.Utils: Utils, get_active_cells_map, isregional,
+using Oceananigans.Utils: Utils, approximate_inverse, get_active_cells_map, isregional,
                           list_active_warps!, list_workgroup_size, supports_warp_compaction, switched_off, switched_on, warp_ballot
 using Breeze.AtmosphereModels: allow_sparse_branches, prognostic_field_names
 using Breeze.Microphysics: thermodynamic_adjustment_factor

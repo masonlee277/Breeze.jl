@@ -804,6 +804,11 @@ moisture_forcing_names(microphysics) = (moisture_prognostic_name(microphysics), 
 # equilibrate as cloud condensate during a saturated parcel displacement.
 @inline precipitating_mass_fraction(i, j, k, microphysics, microphysical_fields) = 0
 
+# The same to about six digits, given the density `ρ` that the mass fractions are formed with. For questions with a margin: a scheme can
+# take it from the densities that `grid_moisture_fractions` loads, so that the stored fractions needn't be loaded for the question
+@inline approximate_precipitating_mass_fraction(i, j, k, microphysics, microphysical_fields, ρ) =
+    precipitating_mass_fraction(i, j, k, microphysics, microphysical_fields)
+
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

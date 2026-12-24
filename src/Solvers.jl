@@ -56,7 +56,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using DocStringExtensions: TYPEDEF
 using Oceananigans: Oceananigans
-using Oceananigans.Utils: prettysummary
+using Oceananigans.Utils: Utils, prettysummary
 
 #####
 ##### Solver types
@@ -73,6 +73,8 @@ struct NewtonSolver{FT}
     abstol :: FT
     maxiter :: Int
 end
+
+Utils.keeps_its_numbers(::Type{<:NewtonSolver}) = true
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

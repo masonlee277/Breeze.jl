@@ -60,6 +60,8 @@ struct CompressibleDynamics{TD, D, DT, P, FT, RS, TM, CV, CM, Q}
     dry_mass_fraction :: Q                     # qᵈ = ρᵈ/ρ cached at the x-, y-, and z-faces (diagnosed once per update)
 end
 
+Utils.keeps_its_numbers(::Type{<:CompressibleDynamics}) = true
+
 # Skeleton-only marker stored in the reference-spec slot for the default `reference_state = :auto`
 # with no explicit reference profile: "build a standard-atmosphere reference state". Distinct from
 # `nothing`, which means the reference is explicitly disabled (`reference_state = nothing`).

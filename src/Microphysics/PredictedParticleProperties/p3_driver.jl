@@ -312,13 +312,15 @@ const VAPOR = (Val(:ρqᵛ),)
 # else whether it only has numbers without mass to relax, and what the stage leaves of these numbers. For `lines` see `may_have_water`.
 #
 # Only where the interval of the stage is known, and for the scheme whose warm cells ask nothing else (`asks_at_once`).
-@inline function ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G, lines = nothing)
-    FT = typeof(ρ)
+@inline function ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ_field, temperature_field, stage, G, lines = nothing)
+    FT = eltype(grid)
     # The line is asked together with the ice: asked before it, it would be one more wait for each line with water
     is_wet = may_have_water(lines, i, j, k)
     @inbounds has_ice = is_wet & ((μ.ρqⁱ[i, j, k] != 0) | (μ.ρqʷⁱ[i, j, k] != 0))
     has_ice && return true, false, zero(FT), zero(FT)
 
+    # A cell with ice needs none of these. Loaded before the question, each warp with nothing but ice would load two arrays for nothing
+    @inbounds ρ, T, qᵛ = ρ_field[i, j, k], temperature_field[i, j, k], μ.qᵛ[i, j, k]
     if is_wet
         liquid, tendencies = loaded(i, j, k, μ, LIQUID), loaded(i, j, k, G, WATER)
         water_at_start = loaded_at_start(i, j, k, stage, WATER)
@@ -401,15 +403,15 @@ end
     rain_number = zero(FT)
     ice_number = zero(FT)
     if in_bounds
-        @inbounds begin
-            ρ = ρ_field[i, j, k]
-            T = temperature_field[i, j, k]
-            qᵛ = μ.qᵛ[i, j, k]
-        end
         if at_once
             needs_ice, is_clear, rain_number, ice_number =
-                ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G, lines)
+                ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ_field, temperature_field, stage, G, lines)
         else
+            @inbounds begin
+                ρ = ρ_field[i, j, k]
+                T = temperature_field[i, j, k]
+                qᵛ = μ.qᵛ[i, j, k]
+            end
             needs_ice = p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
         end
     end

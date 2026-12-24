@@ -54,7 +54,8 @@ function plant_cells!(rng, model, start, now, G, FT)
 end
 
 # The questions of `ask_at_once` one after the other, as the kernel asks them without it
-function ask_one_by_one(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+function ask_one_by_one(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ_field, temperature, stage, G)
+    ρ, T, qᵛ = ρ_field[i, j, k], temperature[i, j, k], μ.qᵛ[i, j, k]
     PPP.p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G) && return true
     is_clear = T <= PPP.p3_ice_temperature_gate(p3.process_rates) ||
                first(PPP.p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G))
@@ -72,7 +73,7 @@ function answers(ask, model, stage, G, lines...)
     μ = PPP.p3_warm_microphysical_fields(model.microphysics, model.microphysical_fields)
     ρ = AM.total_density(dynamics)
     return map(CartesianIndices(size(grid))) do cell
-        ask(Tuple(cell)..., grid, p3, μ, formulation, dynamics, thermodynamic_constants, ρ[cell], temperature[cell], μ.qᵛ[cell], stage, G, lines...)
+        ask(Tuple(cell)..., grid, p3, μ, formulation, dynamics, thermodynamic_constants, ρ, temperature, stage, G, lines...)
     end
 end
 

@@ -1756,6 +1756,7 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
     ts = model.timestepper
     ts.current_Δt[] = Δt
     ts.next_stage[] = 1
+    fields_were_written!(model)      # perhaps: this time stepper doesn't know whether it goes on from its last step
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
     (; c, d) = ts.tableau

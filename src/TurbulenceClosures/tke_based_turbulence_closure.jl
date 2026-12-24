@@ -1103,7 +1103,8 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
         # Listing `F200` in the environment variable `AEOLUS_INFRA_ENABLE` turns the first look on
         closure = switched_on("F200") ? with_first_look(closure) : closure
         launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,
-                closure_fields, grid, closure, model.velocities, tracers, buoyancy; maxregs = REGISTERS_OF_TWO_SWEEPS)
+                closure_fields, grid, closure, model.velocities, tracers, buoyancy;
+                workgroup = Val((32, 8)), maxregs = REGISTERS_OF_TWO_SWEEPS)      # (eight rows share what they read of their neighbors in y)
         return nothing
     end
 

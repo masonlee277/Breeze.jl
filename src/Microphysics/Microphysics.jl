@@ -56,6 +56,12 @@ const AutonomousMicrophysics = Union{SaturationAdjustment, InstantaneousPrecipit
                                      PredictedParticlePropertiesMicrophysics}
 
 TimeSteppers.is_autonomous_microphysics(::AutonomousMicrophysics) = true
+
+# Their sources go to the moisture and to their own fields. `BulkMicrophysics` says it only if both of its parts are known to do so
+const KnownCloudFormation = Union{SaturationAdjustment, NonEquilibriumCloudFormation}
+AtmosphereModels.leaves_thermodynamic_tendency_alone(
+    ::Union{SaturationAdjustment, InstantaneousPrecipitation, DCMIP2016KesslerMicrophysics, PredictedParticlePropertiesMicrophysics,
+            BulkMicrophysics{<:KnownCloudFormation, <:Union{Nothing, FourCategories}}}) = true
 TimeSteppers.uses_stage_timestep(::Union{BulkMicrophysics, PredictedParticlePropertiesMicrophysics}) = true
 
 end # module Microphysics

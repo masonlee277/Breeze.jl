@@ -326,13 +326,14 @@ function AtmosphereModel(grid;
 
     tracers = NamedTuple(name => CenterField(grid; boundary_conditions = regularized_boundary_conditions[name]) for name in tracer_names)
 
-    if moisture_density isa DefaultValue
+    owns_moisture = moisture_density isa DefaultValue
+    if owns_moisture
         moisture_density = CenterField(grid; boundary_conditions = regularized_boundary_conditions[moisture_name])
     end
 
     moisture_density, prognostic_microphysical_fields, tracers, u0_scalar_fields =
         maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, moisture_name,
-                                          prognostic_microphysical_fields, tracers, timestepper_kwargs)
+                                          prognostic_microphysical_fields, tracers, timestepper_kwargs; owns_moisture)
 
     microphysical_fields = merge(microphysical_fields, prognostic_microphysical_fields)
     sedimentation = materialize_sedimentation(dynamics, microphysics, microphysical_fields, materialized_advection)
@@ -444,22 +445,44 @@ function AtmosphereModel(grid;
 end
 
 # The storage whose neighbors in x have nearly the same value or are zero, and which few kernels need at the same time. A GPU can move it
-# in fewer bytes. Winds, turbulence and most tendencies change too much from cell to cell. The mixing ratios would do, but the turbulence
-# closure goes up the columns through all of them at once.
+# in fewer bytes. Winds, turbulence and most tendencies change too much from cell to cell. Mixing ratios would do, but the turbulence closure
+# goes up the columns through several of them at once, which is slower in such memory: the microphysics says which ones it may take.
 function Utils.smooth_storage(model::AtmosphereModel)
     rough = NamedTuple{(keys(model.momentum)..., keys(model.tracers)...)}
     states = (prognostic_fields(model), hasproperty(model.timestepper, :U⁰) ? model.timestepper.U⁰ : (;))
     return (map(state -> Base.structdiff(state, rough), states), fields(model.formulation), model.temperature,
-            dynamics_pressure(model.dynamics), smooth_storage(model.timestepper), storage_of_visits(model.advection, model.dynamics, model.timestepper))
+            dynamics_pressure(model.dynamics), smooth_storage(model.timestepper), smooth_ratios(model), storage_of_visits(model.advection, model.dynamics, model.timestepper, tracers_of_one_sweep(model)))
 end
+
+# Listing `F187` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts leaves the ratios in plain memory
+smooth_ratios(model::AtmosphereModel) = Utils.switched_off("F187") ? () : smooth_ratios(model.microphysics, model.microphysical_fields)
+
+"""
+    smooth_ratios(microphysics, microphysical_fields)
+
+The mixing ratios among `microphysical_fields` that a GPU may keep in memory that it compresses: those that the turbulence closure doesn't
+read for its moist stability, and at most one that it does.
+"""
+smooth_ratios(microphysics, microphysical_fields) = ()
 
 # What the fluxes of the tracers touch. Without lines they go up the columns through several tracers at once, which is slower in such
 # memory. With them each tracer has a launch of its own, and its tendency is zero in most places, as the tracer is. Listing `F156` in the
-# environment variable `AEOLUS_INFRA_DISABLE` when Julia starts leaves these arrays where they are.
-function storage_of_visits(advection, dynamics, timestepper)
+# environment variable `AEOLUS_INFRA_DISABLE` when Julia starts leaves these arrays where they are, and so do the tendencies of the tracers
+# in `plain`.
+function storage_of_visits(advection, dynamics, timestepper, plain = ())
     visited = filter(name -> !isnothing(tracer_lines(advection[name])), keys(advection))
     (isempty(visited) || Utils.switched_off("F156")) && return ()
-    return smooth_storage(dynamics), smooth_storage(advection), timestepper.Gⁿ[visited]
+    return smooth_storage(dynamics), smooth_storage(advection), timestepper.Gⁿ[filter(name -> !(name in plain), visited)]
+end
+
+# Tracers that fall at a speed which no other one has. Where the column solves take them together (`shares_sweep_without_advection`), they
+# go up the columns through all their tendencies at once. Those with a common speed have a matrix and a solve of their own. FOR TIMING:
+# only if `F140p` is listed in `AEOLUS_INFRA_ENABLE` when Julia starts, otherwise none.
+function tracers_of_one_sweep(model)
+    Utils.switched_on("F140p") || return ()
+    speed(name) = sedimentation_velocity(model.microphysics, model.microphysical_fields, Val(name))
+    names = keys(model.advection)
+    return filter(name -> !isnothing(speed(name)) && count(other -> speed(other) === speed(name), names) == 1, names)
 end
 
 # Extended, on `Val`s of the time stepper name, by dynamics that only one time stepper integrates
@@ -495,7 +518,7 @@ function build_tier_a_implicit_solver(time_disc, grid)
 end
 
 function maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, moisture_name,
-                                           prognostic_microphysical_fields, tracers, timestepper_kwargs)
+                                           prognostic_microphysical_fields, tracers, timestepper_kwargs; owns_moisture = true)
     if !cow_scalar_swap_available() ||
        !cow_eligible_timestepper(timestepper) ||
        get(timestepper_kwargs, :post_loop_scalar_tendencies, false) ||
@@ -507,7 +530,8 @@ function maybe_pair_cow_scalar_prognostics(timestepper, grid, moisture_density, 
         return moisture_density, prognostic_microphysical_fields, tracers, nothing
     end
 
-    cow_moisture, u0_moisture = cow_pair_scalar_field(moisture_density)
+    # Whoever handed in a field keeps its memory, so that field stays in it
+    cow_moisture, u0_moisture = owns_moisture ? cow_pair_scalar_field(moisture_density) : (moisture_density, similar(moisture_density))
     micro_pairs = map(cow_pair_scalar_field, prognostic_microphysical_fields)
     cow_micro = map(first, micro_pairs)
     u0_micro = map(last, micro_pairs)

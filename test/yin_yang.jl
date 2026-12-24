@@ -576,3 +576,12 @@ panel_minimum(field, r) = minimum(Array(parent(getregion(field, r))))
         end
     end
 end
+
+# A field on two panels has a set of boundary conditions for each. No `set!` and no step here, because both take long to compile
+@testset "Sources of the TKE and boundary fluxes on a YinYangGrid" begin
+    can_follow(; options...) = Breeze.AtmosphereModels.sources_can_follow_fluxes(
+        AtmosphereModel(yin_yang_grid(default_arch, Float64); dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()),
+                        closure = TKEBasedTurbulenceClosure(), options...))
+    @test can_follow()
+    @test !can_follow(boundary_conditions = (; ρe = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.0))))
+end

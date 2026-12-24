@@ -5,7 +5,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: storage_of_visits
+using Breeze.Microphysics.PredictedParticleProperties: PredictedParticlePropertiesMicrophysics
+using Breeze.AtmosphereModels: AtmosphereModels, smooth_ratios, specific_prognostic_moisture, storage_of_visits, tracers_of_one_sweep
 using Oceananigans
 using Oceananigans.Advection: BoundsPreservation, tracer_lines
 using Oceananigans.Utils: smooth_storage
@@ -46,7 +47,43 @@ end
     @test has(visited, advection.ρc.bounds.limiter) && has(visited, advection.ρd.bounds.limiter)
     @test has(visited, timestepper.Gⁿ.ρc) && !has(visited, timestepper.Gⁿ.ρd) && !has(visited, timestepper.Gⁿ.ρu)
     @test length(flatten(visited)) == 1 + 3 + 2 + 1
+    # The tendencies of some tracers can stay in plain memory
+    lines = merge(advection, (; ρc = pretend_lines(advection.ρc), ρd = pretend_lines(advection.ρd)))
+    apart = storage_of_visits(lines, dynamics, timestepper, (:ρd,))
+    @test has(apart, timestepper.Gⁿ.ρc) && !has(apart, timestepper.Gⁿ.ρd) && has(apart, advection.ρd.bounds.limiter)
     withenv("AEOLUS_INFRA_DISABLE" => "F156") do
         @test isempty(storage_of_visits(merge(advection, (; ρc = pretend_lines(advection.ρc))), dynamics, timestepper))
     end
+end
+
+# Speeds of fall by name: the two of ρa and ρb are the same object, ρc has one of its own, and ρv doesn't fall
+struct FourSpeeds end
+const COMMON_SPEED, OWN_SPEED = Ref(1), Ref(1)
+AtmosphereModels.sedimentation_velocity(::FourSpeeds, fields, ::Union{Val{:ρa}, Val{:ρb}}) = COMMON_SPEED
+AtmosphereModels.sedimentation_velocity(::FourSpeeds, fields, ::Val{:ρc}) = OWN_SPEED
+AtmosphereModels.sedimentation_velocity(::FourSpeeds, fields, ::Val{:ρv}) = nothing
+
+@testset "Tracers that fall at a speed of their own" begin
+    model = (; microphysics = FourSpeeds(), microphysical_fields = (;), advection = (; ρa = 1, ρb = 1, ρc = 1, ρv = 1))
+    @test withenv(() -> tracers_of_one_sweep(model), "AEOLUS_INFRA_ENABLE" => nothing) == ()
+    @test withenv(() -> tracers_of_one_sweep(model), "AEOLUS_INFRA_ENABLE" => "F11,F140p") == (:ρc,)
+end
+
+@testset "The ratios of a scheme with ice in smooth storage" begin
+    grid = RectilinearGrid(default_arch, Float32; size = (8, 8, 8), halo = (5, 5, 5), x = (0, 1e3), y = (0, 1e3), z = (0, 1e3))
+    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()), microphysics = PredictedParticlePropertiesMicrophysics(Float32))
+    μ = model.microphysical_fields
+    storage = smooth_storage(model)
+    @test length(smooth_ratios(model)) == 6 && specific_prognostic_moisture(model) === μ.qᵛ
+    @test all(name -> has(storage, μ[name]), (:qᵛ, :qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ))
+    @test !any(name -> has(storage, μ[name]), (:qʳ, :qⁱ, :qʷⁱ))      # the turbulence closure goes up the columns through these and vapor
+    withenv("AEOLUS_INFRA_DISABLE" => "F187") do
+        @test isempty(smooth_ratios(model)) && !has(smooth_storage(model), μ.qᵛ)
+    end
+    withenv("AEOLUS_INFRA_DISABLE" => "F187v") do
+        @test length(smooth_ratios(model)) == 5 && !has(smooth_storage(model), μ.qᵛ) && has(smooth_storage(model), μ.qᶜˡ)
+    end
+    # Without ice only its ratios are missing, and a scheme that says nothing has none
+    @test AtmosphereModels.smooth_ratios(model.microphysics, (; μ.qᵛ, μ.qᶜˡ, μ.nʳ, μ.qʳ)) === (μ.qᵛ, μ.qᶜˡ, μ.nʳ)
+    @test AtmosphereModels.smooth_ratios(nothing, μ) === ()
 end

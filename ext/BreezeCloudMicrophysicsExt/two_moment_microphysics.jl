@@ -183,6 +183,7 @@ end
 # Type aliases for two-moment microphysics
 const CM2MCategories = TwoMomentCategories{<:SB2006, <:AirProperties, <:StokesRegimeVelType}
 const TwoMomentCloudMicrophysics = BulkMicrophysics{<:Any, <:CM2MCategories}
+AtmosphereModels.leaves_thermodynamic_tendency_alone(::BulkMicrophysics{<:Microphysics.KnownCloudFormation, <:CM2MCategories}) = true
 
 # Warm-phase non-equilibrium with 2M precipitation
 const WarmPhaseNonEquilibrium2M = BulkMicrophysics{<:WarmPhaseNE, <:CM2MCategories}

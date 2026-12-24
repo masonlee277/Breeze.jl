@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: getregion, launch!, launch_together!, joins_launches, switched_off, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -50,8 +50,8 @@ TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendenc
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=()) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage)
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=(), behind_z=()) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage, behind_z)
 
 function compute_closure_fields_and_halos!(model)
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
@@ -62,9 +62,10 @@ function compute_closure_fields_and_halos!(model)
 end
 
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
-# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`.
+# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`. `behind_z` are launches of that stage which
+# go behind the tendency of the vertical momentum, in one launch with it if the compiler can prove that this changes nothing.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                  compute_tendencies, left_to_stage = ())
+                                  compute_tendencies, left_to_stage = (), behind_z = ())
     fix_negative_moisture!(model)  # fix negative moisture from advection
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -91,7 +92,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # bounds-preserving limiter — before the tendencies that consume it.
     @apply_regionally update_advection!(model.advection, model)
 
-    compute_tendencies && compute_tendencies!(model, callbacks)
+    compute_tendencies && compute_tendencies!(model, callbacks; behind_z)
 
     :tracer_density in left_to_stage || tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
@@ -357,7 +358,9 @@ function launch_compute_velocities!(model)
     return nothing
 end
 
-function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
+# `behind_z`: launches `(workspec, kernel!, arguments...)` that go behind that of the vertical momentum, in one launch with it. They
+# may read what it stores in their own cell
+function compute_momentum_tendencies!(model::AtmosphereModel, model_fields; behind_z = ())
     Gρu = model.timestepper.Gⁿ.ρu
     Gρv = model.timestepper.Gⁿ.ρv
     Gρw = model.timestepper.Gⁿ.ρw
@@ -389,17 +392,27 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.thermodynamic_constants)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
-    launch_momentum_tendency!(model, Gρu, Val(1), model.velocities.u, u_parameters,
-                              compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args)
-    launch_momentum_tendency!(model, Gρv, Val(2), model.velocities.v, v_parameters,
-                              compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args)
-    compute_vertical_momentum_tendency!(model, Gρw, w_args)
+    u_launch = momentum_tendency_launch(model, Gρu, Val(1), model.velocities.u, u_parameters,
+                                        compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args)
+    v_launch = momentum_tendency_launch(model, Gρv, Val(2), model.velocities.v, v_parameters,
+                                        compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args)
+    w_launches = (vertical_momentum_tendency_launches(model, Gρw, w_args)..., behind_z...)
+
+    # The kernels of both horizontal momenta load nearly the same fields. In one launch, a thread loads them once. The vertical one
+    # stays with the launches behind it, because there are no registers for all
+    groups = switched_off("F169") ? ((u_launch,), (v_launch,), w_launches) : ((u_launch, v_launch), w_launches)
+    foreach(launches -> launch_group!(model.grid, launches), groups)
 
     return nothing
 end
 
-function launch_momentum_tendency!(model, G, direction, velocity, parameters,
-                                   fused_kernel!::F, completion_kernel!::CF, args, extra_args...) where {F, CF}
+launch_group!(grid, ::Tuple{}) = nothing
+launch_group!(grid, launches::Tuple{Any}) = launch!(grid.architecture, grid, only(launches)...)
+launch_group!(grid, launches::Tuple) = launch_together!(grid.architecture, grid, launches...)
+
+# What `launch!` takes behind `arch` and `grid` to finish the tendency `G` of one momentum component
+function momentum_tendency_launch(model, G, direction, velocity, parameters,
+                                  fused_kernel!::F, completion_kernel!::CF, args, extra_args...) where {F, CF}
     grid = model.grid
     arch = grid.architecture
     advection = model.advection.momentum
@@ -414,13 +427,11 @@ function launch_momentum_tendency!(model, G, direction, velocity, parameters,
             momentum_weno_flux_divergence!(G, grid, advection, direction, advecting_momentum(model), velocity;
                                            vertical_streaming, async_horizontal,
                                            vertical_velocity = model.velocities.w)
-            launch!(arch, grid, :xyz, completion_kernel!, G, grid, args, extra_args...)
-            return nothing
+            return (:xyz, completion_kernel!, G, grid, args, extra_args...)
         end
     end
 
-    launch!(arch, grid, parameters, fused_kernel!, G, grid, args, extra_args...)
-    return nothing
+    return (parameters, fused_kernel!, G, grid, args, extra_args...)
 end
 
 # Kernel parameters for the `Gρu` and `Gρv` launches. Dynamics whose kernels read `Gρu` and `Gρv`
@@ -451,14 +462,12 @@ function tendency_kernel_parameters(grid, ℓx, ℓy)
                             1:Nz)
 end
 
-# Compute the vertical-momentum tendency `Gρw`. Extendable so that dynamics can omit vertical-velocity
+# The launches that compute the vertical-momentum tendency `Gρw`. Extendable so that dynamics can omit vertical-velocity
 # stepping — the anelastic single-column mode overrides this to hold `Gρw ≡ 0` (`w ≡ 0`), since the
 # anelastic mass constraint with rigid boundaries forces no resolved vertical velocity in a column.
-function compute_vertical_momentum_tendency!(model::AtmosphereModel, Gρw, w_args)
-    launch_momentum_tendency!(model, Gρw, Val(3), model.velocities.w, :xyz,
-                              compute_z_momentum_tendency!, _complete_z_momentum_tendency!, w_args)
-    return nothing
-end
+vertical_momentum_tendency_launches(model::AtmosphereModel, Gρw, w_args) =
+    tuple(momentum_tendency_launch(model, Gρw, Val(3), model.velocities.w, :xyz,
+                                   compute_z_momentum_tendency!, _complete_z_momentum_tendency!, w_args))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -622,18 +631,22 @@ end
         update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰₁, T, constants)
 end
 
-function compute_tendencies!(model::AtmosphereModel, callbacks=[])
-    @apply_regionally launch_compute_tendencies!(model)
+function compute_tendencies!(model::AtmosphereModel, callbacks=[]; behind_z=())
+    # The closure's sources are the last that a scalar's tendency gets, so they come behind the callbacks if there are any
+    sources, called = adds_sources_with_tendencies(model), any(callback -> callback.callsite isa TendencyCallsite, callbacks)
+    @apply_regionally launch_compute_tendencies!(model, sources && !called, behind_z)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)
     end
 
+    sources && called && compute_closure_tendencies!(model)
     return nothing
 end
 
 # The tendency kernels, launched region by region; the callbacks run once on the whole model.
-function launch_compute_tendencies!(model)
+# `sources_with_heat`: whether the closure's sources go into the launch of the thermodynamic tendency. `behind_z`: see `compute_momentum_tendencies!`
+function launch_compute_tendencies!(model, sources_with_heat = false, behind_z = ())
     grid = model.grid
     arch = grid.architecture
 
@@ -648,7 +661,7 @@ function launch_compute_tendencies!(model)
     ##### Momentum tendencies (skip for kinematic dynamics)
     #####
 
-    compute_momentum_tendencies!(model, model_fields)
+    compute_momentum_tendencies!(model, model_fields; behind_z)
 
     advecting_velocities = transport_velocities(model)
 
@@ -657,8 +670,12 @@ function launch_compute_tendencies!(model)
     #####
 
     # The thermodynamic variable may advect with its own velocities, but its condensate
-    # sedimentation term pairs with the moisture and tracer tendencies below, so it reads theirs.
-    compute_thermodynamic_tendency!(model, thermodynamic_tendency_arguments(model, model_fields), advecting_velocities.w)
+    # sedimentation term pairs with the moisture and tracer tendencies, so it reads theirs.
+    # The closure's sources go into its launch if they can. They are added to the scalars' fluxes, which come first then.
+    sources = sources_with_heat ?
+              closure_source_launches(model.timestepper.Gⁿ, model.closure_fields, model.closure, model, Val(true)) : ()
+    isempty(sources) || compute_scalar_tendencies!(model, model_fields, advecting_velocities, compute_scalar_tendency!)
+    compute_thermodynamic_tendency!(model, thermodynamic_tendency_arguments(model, model_fields), advecting_velocities.w, sources)
 
     #####
     ##### Moisture, microphysical and tracer density tendencies, with the microphysical sources
@@ -666,7 +683,7 @@ function launch_compute_tendencies!(model)
 
     # A time stepper may rebuild these after its acoustic loop instead (see
     # `scalar_tendencies_in_update_state`), in which case the build here is skipped.
-    scalar_tendencies_in_update_state(model.timestepper) &&
+    isempty(sources) && scalar_tendencies_in_update_state(model.timestepper) &&
         compute_scalar_tendencies!(model, model_fields, advecting_velocities, compute_scalar_tendency!)
 
     #####
@@ -1126,6 +1143,36 @@ A no-op for closures that carry no prognostic.
 function compute_closure_tendencies!(model; overwrite = Val(false))
     return compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model, overwrite)
 end
+
+# The launches, `(workspec, kernel!, arguments...)`, that add the sources of a closure to the tendencies, if it has told them
+closure_source_launches(Gⁿ, closure_fields, closure, model, accumulate) = ()
+
+# Whether the sources of the closure can be added in `compute_tendencies!` with the same sums as at the start of the next stage:
+# nothing else is added to these scalars in between, and the closure doesn't read the tracers, which hold specific values there.
+# The scalars, and the microphysics with them, come before the thermodynamic tendency then, so the microphysics has to leave that alone.
+# It follows from the model alone, so that all who ask agree.
+function sources_can_follow_fluxes(model)
+    names = closure_tendency_names(model.closure)
+    return !isempty(names) && scalar_tendencies_in_update_state(model.timestepper) && !closure_tendencies_read_tracers(model.closure) &&
+           leaves_thermodynamic_tendency_alone(model.microphysics) &&
+           !any(name -> has_flux_bc(getregion(prognostic_fields(model)[name].boundary_conditions, 1)), names)
+end
+
+# Then they can be, if launches can be joined at all: in the launch of the thermodynamic tendency they cost less.
+# Listing `F165` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts does it. It is a choice, because it moves the
+# sources to the state that the other tendencies are computed from: if something changes the state between two time steps, `set!` for
+# example, the next stage adds the sources of the state before that, and not of the new one.
+sources_go_with_heat() = false
+adds_sources_with_tendencies(model) =
+    sources_go_with_heat() && joins_launches(model.grid.architecture) && sources_can_follow_fluxes(model)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+[`compute_closure_tendencies!`](@ref) at the start of a stage, unless `compute_tendencies!` has added the sources already.
+"""
+compute_closure_tendencies_of_stage!(model; overwrite = Val(false)) =
+    adds_sources_with_tendencies(model) ? nothing : compute_closure_tendencies!(model; overwrite)
 
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model, overwrite) = compute_closure_tendencies!(Gⁿ, closure_fields, closure, model)
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model) = nothing

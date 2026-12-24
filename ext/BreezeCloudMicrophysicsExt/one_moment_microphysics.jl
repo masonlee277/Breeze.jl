@@ -130,6 +130,7 @@ end
 
 const CM1MCategories = OneMomentCloudMicrophysicsCategories{<:Microphysics1MParams, <:TerminalVelocityParams}
 const OneMomentCloudMicrophysics = BulkMicrophysics{<:Any, <:CM1MCategories}
+AtmosphereModels.leaves_thermodynamic_tendency_alone(::BulkMicrophysics{<:Microphysics.KnownCloudFormation, <:CM1MCategories}) = true
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

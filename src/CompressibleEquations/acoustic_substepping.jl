@@ -31,11 +31,12 @@ using Oceananigans: Field, CenterField, XFaceField, YFaceField, ZFaceField, arch
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.MultiRegion: MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans: fields
-using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme, implicit_vertical_velocityᶜᶜᶠ
+using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme, implicit_vertical_velocityᶜᶜᶠ, exceeds_explicit_limit, previous_Δz⁻¹ᶜᶜᶠ
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
-using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, factors_for_solve, factors_of_level!, factors_of_system!, first_pivot!, is_identity, solve!, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, column_scratch_width, compute_factorization!, factors_for_solve, factors_of_level!, factors_of_system!, first_pivot!,
+                            is_identity, mark_columns!, solve!, masked_multiply
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
 using Oceananigans.Operators: Operators
@@ -60,7 +61,7 @@ using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
 
 using Adapt: Adapt, adapt
-using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, cow_parent_parity, prepare_cow_write!
+using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, same_memory, cow_parent_parity, prepare_cow_write!
 
 #####
 ##### Section 1 — Substepper struct
@@ -1742,12 +1743,12 @@ written_beside(ρu′::StoredBeside) = (ρu′.new,)
 # Perturbations that the first substep knows without reading them are not stored (`known_start`).
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing;
                                          no_rewind = Val(false), implicit_advection_base = nothing,
-                                         linearize = Val(false), start = nothing, before = ())
+                                         linearize = Val(false), start = nothing, before = (), begun = Val(false))
     # From here to the end of the loop, the sums are built anew in every cell. The implicit solves still read the copy that their
     # field may share its memory with, so it takes other memory before the first substep.
     prepare_cow_write!(substepper.time_averaged_velocities.w)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
-                                                  no_rewind, implicit_advection_base, linearize, start, before)
+                                                  no_rewind, implicit_advection_base, linearize, start, before, begun)
     linearize === Val(true) && fill_linearization_halos!(substepper)
     fill_initial_perturbation_halos!(model.dynamics, substepper, model)
     return nothing
@@ -1775,7 +1776,7 @@ end
 
 function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
                                      no_rewind = Val(false), implicit_advection_base = nothing,
-                                     linearize = Val(false), start = nothing, before = ())
+                                     linearize = Val(false), start = nothing, before = (), begun = Val(false))
     coefficients = linearize === Val(true) ? linearization_coefficients(substepper) : nothing
     if no_rewind isa Val{true} && isnothing(residual)
         state = moisture_content_state(substepper, model)
@@ -1791,7 +1792,7 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
         # `forcing_interval` (`remove_moisture_content!`).
         state, densities = moisture_content_arguments(substepper, model, Uᴸ_outer)
         launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                               forcing_interval, residual, implicit_advection_base, coefficients, start, before)
+                                               forcing_interval, residual, implicit_advection_base, coefficients, start, before, begun)
     end
 
     return nothing
@@ -1872,7 +1873,7 @@ end
 # multirate step (`moisture_forcing`), so their type is not known in the caller. Behind the barrier
 # it is, and the launch is compiled for it rather than dispatched argument by argument.
 function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                                forcing_interval, residual, implicit_advection_base, coefficients, start, before)
+                                                forcing_interval, residual, implicit_advection_base, coefficients, start, before, begun)
     grid = model.grid
     # The per-stage Uᴸ for ρ and ρθ is held in `model.dynamics.dry_density` and the formulation's ρθ
     # field — untouched by the substep loop, so they equal the per-stage linearization base.
@@ -1882,6 +1883,9 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
     ρᵡ = thermodynamic_density(model.formulation)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
     differs = starts_from_difference(start, residual, Uᴸ_outer, substepper.momentum_perturbation)
+    # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
+    vertical = begun === Val(true) ? () :
+               (sum_at_lid -> vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, sum_at_lid),)
     launch_stage_start!(substepper, model, before, _ ->
            (:xyz, _initialize_stage_perturbations!,
             substepper.density_perturbation,
@@ -1895,9 +1899,7 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
             Uᴸ_outer.ρᵈ, Uᴸ_outer[ρᵡ_name], Uᴸ_outer.ρu, Uᴸ_outer.ρv,
             model.dynamics.dry_density, ρᵡ, model.momentum.ρu, model.momentum.ρv,
             grid, state, densities, forcing_interval, residual_fields(residual), implicit_advection_base,
-            coefficients),
-           # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
-           sum_at_lid -> vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, sum_at_lid))
+            coefficients), vertical...)
     return nothing
 end
 
@@ -3761,6 +3763,118 @@ end
     return Expr(:block, stmts...)
 end
 
+#####
+##### Fields whose systems differ only in their implicit vertical advection
+#####
+##### Adaptive implicit advection leaves most columns explicit, and there tracers with the same diffusivity have the same
+##### matrix, although each falls at its own speed. So one sweep solves for all of them without advection, and then a second
+##### launch solves again, each field with its own system, where a face of a column may be implicit in that field. The right-hand
+##### sides must not be the solutions, because the second launch needs them again.
+#####
+##### Where there is no diffusion, an entry beside the diagonal is a zero whose sign comes from the velocity, and it can decide the
+##### sign of a zero in the solution. The sweep doesn't know the velocities, so it marks such columns for the second launch, too.
+#####
+##### LIMIT: this isn't done where today one field would be alone in the last batch, so with 1, 4, 7, ... fields that no shared
+##### operator takes. Such a field divides with a common reciprocal, and its last digits could change in a sweep that divides
+##### exactly. `warn_that_one_field_is_alone` says so once.
+#####
+
+# (`F140` switches it on)
+shares_sweep_without_advection() = false
+
+# Fields with the same key, which isn't `nothing`, have the same system but for its advection
+common_sweep_key(implicit_closure, implicit_closure_fields, field, tracer_index, advection, velocities, rhs = nothing) = nothing
+
+function common_sweep_key(implicit_closure, implicit_closure_fields, field, tracer_index,
+                          advection::DensityWeightedImplicitOperator{<:AdaptiveImplicitVerticalAdvection}, velocities::NamedTuple, rhs::RK3RHS)
+    isnothing(implicit_closure) && return nothing      # (all entries would be such zeros)
+    location(field) === (Center, Center, Center) && !needs_implicit_solver(field.boundary_conditions) || return nothing
+    same_memory(field, rhs.u⁰) && return nothing
+    # (the fields and right-hand sides may have different types: the sweep takes each array with its own layout)
+    return (implicit_closure_operator_key(implicit_closure, implicit_closure_fields, tracer_index), advection.density)
+end
+
+without_advection((field, tracer_index, advection, velocities, rhs)) =
+    (field, tracer_index, DensityWeightedImplicitOperator(nothing, advection.density), velocities, rhs)
+
+@inline function advection_may_be_implicit(i, j, k, grid, ws, time_discretizations)
+    Δz⁻¹ = previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid)      # the spacing that the implicit velocity is computed with
+    return map((w, td) -> exceeds_explicit_limit(@inbounds(w[i, j, k]), Δz⁻¹, td), ws, time_discretizations)
+end
+
+# The solver's own scratch in global memory has room for the marks, a level for each field: it is free while the sweeps have theirs
+# in local memory
+@noinline function solve_common_sweep_mask!(needed::Tuple, ::Val{MASK}, implicit_solver, marks, shared) where MASK
+    group = select_by_mask(needed, Val(MASK))
+    grid = implicit_solver.grid
+    ϕ = map(request_field_data, group)
+    rhs = map(request_rhs, group)
+    columns = map(request -> implicit_step_column(request...), group)
+    ws = map(column -> column.w, columns)
+    time_discretizations = map(column -> time_discretization(vertical_scheme(column.advection.scheme)), columns)
+    mark_columns!(marks, grid, Val(length(group)), advection_may_be_implicit, ws, time_discretizations)
+
+    p = implicit_solver.parameters
+    args = implicit_step_arguments(shared, implicit_step_column(without_advection(first(group))...), nothing)
+    solve_columns_locally!((ϕ,), (DensityWeightedColumns(rhs, p, args),), grid; marks_of_zeros = marks) || error("The columns of $(summary(grid)) have no room in local memory")
+    solve_columns_locally!(ϕ, ColumnBatch(ϕ, rhs, p, implicit_step_arguments, shared, columns), grid; marks)
+    return nothing
+end
+
+@noinline function warn_that_one_field_is_alone(keys, fields)
+    count(!isnothing, keys) > 1 || return nothing
+    @warn "Tracers that differ only in their fall are NOT solved with one sweep: of $fields fields, one is alone in its batch, " *
+          "and it would get other last digits. Add or remove a field, or solve it with others." maxlog = 1
+    return nothing
+end
+
+sweeps_in_local_memory(implicit_solver, fields) = false
+sweeps_in_local_memory(solver::DensityWeightedImplicitSolver, fields) =
+    !(solver.grid isa ZFlatGrid) && size(solver.grid, 3) >= max(2, fields) && !isnothing(column_scratch_width(architecture(solver.grid), solver.grid, 1 + fields))
+
+# The fields that no common sweep took, also one alone, divide like a batch and not like `solve_implicit_request_group!`
+@noinline function solve_mask_in_batches!(needed::Tuple, ::Val{MASK}, ::Val{B}, implicit_solver, scratch, shared) where {MASK, B}
+    return solve_in_batches!(select_by_mask(needed, Val(MASK)), Val(B), implicit_solver, scratch, shared)
+end
+
+@inline solve_in_batches!(::Tuple{}, ::Val, implicit_solver, scratch, shared) = nothing
+
+@inline function solve_in_batches!(requests::Tuple, ::Val{B}, implicit_solver, scratch, shared) where B
+    batch, rest = split_tuple(requests, Val(B))
+    columns = map(request -> implicit_step_column(request...), batch)
+    solve_tridiagonal_columns_in_place!(map(request_field_data, batch), implicit_solver, scratch, implicit_step_arguments, shared, columns,
+                                        map(request_rhs, batch))
+    return solve_in_batches!(rest, Val(B), implicit_solver, scratch, shared)
+end
+
+# Solve groups of the fields in `singles` with one sweep each, and return the mask of those that are left
+@generated function dispatch_common_sweeps!(needed::Tuple, keys::Tuple, singles::UInt64, ::Val{B}, implicit_solver, scratch, shared) where B
+    M = fieldcount(keys)
+    stmts = Any[:(left = singles)]
+    for i in 1:(M - 1)
+        keys.parameters[i] === Nothing && continue
+        bit = UInt64(1) << (i - 1)
+        matches = [:(getfield(keys, $j) === key && (group |= left & $(UInt64(1) << (j - 1))))
+                   for j in (i + 1):M if keys.parameters[j] === keys.parameters[i]]
+        isempty(matches) && continue
+        push!(stmts, quote
+            if (left & $bit) != 0
+                key = getfield(keys, $i)
+                group = $bit
+                $(matches...)
+                while count_ones(group) > $B
+                    group &= ~(UInt64(1) << (63 - leading_zeros(group)))
+                end
+                if count_ones(group) > 1 && sweeps_in_local_memory(implicit_solver, count_ones(group))
+                    solve_common_sweep_mask!(needed, Val(group), implicit_solver, first(scratch), shared)
+                    left &= ~group
+                end
+            end
+        end)
+    end
+    return Expr(:block, stmts..., :(return left))
+end
+
 function dispatch_singles_one_by_one!(needed::Tuple, mask::UInt64, implicit_solver, shared)
     rem = mask
     while rem != 0
@@ -3825,6 +3939,21 @@ function dispatch_implicit_requests!(needed::Tuple, implicit_solver::BatchedTrid
     singles_mask == 0 && return nothing
 
     batch_size = min(column_solve_batch_size, length(scratch))
+    if shares_sweep_without_advection() && batch_size == 3
+        keys = map(request -> common_sweep_key(implicit_closure, implicit_closure_fields, request...), needed)
+        if count_ones(singles_mask) % 3 == 1
+            warn_that_one_field_is_alone(keys, count_ones(singles_mask))
+        else
+            left = dispatch_common_sweeps!(needed, keys, singles_mask, Val(shared_column_solve_batch_size), implicit_solver, scratch, shared)
+            # A rule that is too careful costs time and no bits, so nothing else would show that it left a field out
+            @debug "One sweep without implicit advection" together = count_ones(singles_mask & ~left) own_solves = count_ones(left) without_a_key = count(isnothing, keys)
+            if left != singles_mask
+                left == 0 || solve_mask_in_batches!(needed, Val(left), Val(3), implicit_solver, scratch, shared)
+                return nothing
+            end
+        end
+    end
+
     if batch_size <= 1 || size(implicit_solver.grid, 3) < 2
         dispatch_singles_one_by_one!(needed, singles_mask, implicit_solver, shared)
     elseif batch_size == 2
@@ -4090,7 +4219,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                                     refresh_velocities_and_halos = true,
                                     no_rewind = Val(false),
                                     implicit_advection_base = nothing,
-                                    linearize = Val(false))
+                                    linearize = Val(false),
+                                    begun = Val(false))
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -4122,11 +4252,11 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     #   Gˢρw = Gⁿρw − ∂z pᴸ − g ρᴸ                     (no reference state)
     # which the per-substep linearized acoustic forces add to.
     # Where the stage starts in one launch, this is a part of it, and so is what `update_state!` has left to a stage after the first.
-    before = !starts_in_one_launch(substepper, model) ? () :
+    # (A stage that has begun doesn't ask again whether it may: `Gⁿ.ρw` holds the rewind now.)
+    before = begun === Val(true) ? (transport_density_tendency_launch(substepper, model, averages),) :
+             !starts_in_one_launch(substepper, model) ? () :
              no_rewind === Val(true) ? (slow_vertical_momentum_tendency_launch(substepper, model, Δτ),) :
-             (transport_density_tendency_launch(substepper, model, averages),
-              dry_mass_fraction_launch(:xyz, grid, model.dynamics.dry_mass_fraction..., model.dynamics.dry_density, model.dynamics.total_density),
-              slow_vertical_momentum_tendency_launch(substepper, model, Δτ))
+             (transport_density_tendency_launch(substepper, model, averages), slow_vertical_forcing_launches(substepper, model, Δτ)...)
     isempty(before) && @apply_regionally assemble_slow_vertical_momentum_tendency!(substepper, model, β_stage, Δτ)
 
     # Initialize perturbations with the SK08 rewind term so the substep
@@ -4136,7 +4266,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     start_residual = start_state_residual(model.timestepper, model)
     start = known_start(model, start_residual, no_rewind)
     initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval, start_residual;
-                                    no_rewind, implicit_advection_base, linearize, start, before)
+                                    no_rewind, implicit_advection_base, linearize, start, before, begun)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Nτ, Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)),
@@ -4234,6 +4364,24 @@ starts_in_one_launch(substepper, model) =
     ends_in_one_launch(substepper, model) && builds_scalar_tendencies_before_loop(model.timestepper) && !switched_off("F129b")
 
 builds_scalar_tendencies_before_loop(timestepper) = false
+
+# The dry mass fraction, and the slow tendency of ρw, which reads it
+slow_vertical_forcing_launches(substepper, model, Δτ) =
+    (dry_mass_fraction_launch(:xyz, model.grid, model.dynamics.dry_mass_fraction..., model.dynamics.dry_density, model.dynamics.total_density),
+     slow_vertical_momentum_tendency_launch(substepper, model, Δτ))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+What the start of a stage does for the vertical momentum alone, as launches in their order: the dry mass fraction, the slow tendency
+of ρw, and the initial (ρw)′. A thread that computes the tendency of ρw holds most of what they read, and computes the rest. So a
+time stepper that knows the start state `U⁰` of the next stage launches them behind that tendency (`begins_next_stage`), and the
+stage is told that it has `begun`. `Δt` gives them the direction of time. The tendency of ρw is gone afterwards: `Gⁿ.ρw` holds the rewind.
+(It has to be stored between its kernel and these, so don't name it `unread`: the slow tendency adds to the rounded number.)
+"""
+vertical_start_launches(substepper, model, U⁰, Δt) =
+    (slow_vertical_forcing_launches(substepper, model, kernel_time_step(architecture(model.grid), model.grid, Δt))...,
+     vertical_momentum_perturbation_launch(substepper, model, U⁰, nothing, nothing))
 
 # Whether nothing reads the tendencies of a stage once its acoustic loop has begun
 spends_tendencies(timestepper) = false

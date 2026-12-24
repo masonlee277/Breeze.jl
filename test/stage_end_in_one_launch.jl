@@ -361,3 +361,18 @@ end
     end
     @test !isnothing(AtmosphereModels.acoustic_divergences(moist_bubble((Bounded, Periodic, Bounded))))
 end
+
+@testset "Small savings of a stage leave every bit as it is" begin
+    topology = (Periodic, Periodic, Bounded)
+    expected = after_steps(moist_bubble(topology), 3)
+
+    @testset "No first-order flux without an implicit wind (F203)" begin
+        with(definition, back) = (Core.eval(CompressibleEquations, definition); try Base.invokelatest(after_steps, moist_bubble(topology), 3) finally Core.eval(CompressibleEquations, back) end)
+        @test same_bits(with(:(leaves_out_absent_base_fluxes() = true), :(leaves_out_absent_base_fluxes() = false)), expected)
+        # (left out in every cell, they are missed: so there are cells with an implicit wind)
+        everywhere = :(@inline apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ, ρᵈ, base::Tuple{Any, Any, Any}) = @inbounds Gρᵡ[i, j, k])
+        nowhere = :(@inline apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ, ρᵈ, base::Tuple{Any, Any, Any}) =
+                    invoke(apply_implicit_advection_base!, Tuple{Any, Any, Any, Any, Any, Any, Any, Tuple}, i, j, k, grid, Gρᵡ, ρθ, ρᵈ, base))
+        @test !same_bits(with(everywhere, nowhere), expected)
+    end
+end

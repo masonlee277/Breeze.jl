@@ -50,7 +50,7 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
-using Oceananigans.Utils: RunningSum, StoredBeside, SumOfArrays, latest, replacing, total
+using Oceananigans.Utils: DifferenceOfArrays, RunningSum, StoredBeside, SumOfArrays, latest, replacing, total
 using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
@@ -1625,6 +1625,27 @@ function zero_perturbations(substepper, ::KnownStart{true}, components...)
 end
 
 #####
+##### The horizontal momentum that a stage starts from is a difference, which nobody has to store
+#####
+##### In a stage behind another one, (ρu)′ and (ρv)′ start as Uᴸ_outer less the state of the stage. Only the first horizontal
+##### step reads them, in its own cell, and both terms stay where they are until the end of the stage.
+#####
+
+# Not where the difference gets a residual, or the start state is computed when it is read. Listing `F142` in `AEOLUS_INFRA_DISABLE` turns it off.
+starts_from_difference(start, residual, U⁰) = false
+starts_from_difference(::KnownStart{false}, ::Nothing, U⁰) = U⁰.ρu isa Field && U⁰.ρv isa Field && !switched_off("F142")
+starts_from_difference(stage::NamedTuple) = get(stage, :starts_from_difference, Val(false)) === Val(true)
+
+# The substepper for the first horizontal step of a stage
+function starting_momentum(substepper, model, stage, start)
+    !isnothing(start) && starts_from_difference(stage) || return substepper
+    (; u, v, w) = substepper.momentum_perturbation
+    U⁰, Uᴸ = stage.U⁰, model.momentum
+    return with_fields(substepper; momentum_perturbation = (u = StoredBeside(DifferenceOfArrays(U⁰.ρu, Uᴸ.ρu), u),
+                                                            v = StoredBeside(DifferenceOfArrays(U⁰.ρv, Uᴸ.ρv), v), w))
+end
+
+#####
 ##### (ρθ)′ and the value before it take turns in two memories
 #####
 ##### The divergence damping needs (ρθ)′ from before the last substep. In place of a copy in each substep, the column
@@ -1854,13 +1875,14 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
     # substep (see `fused_divergence_damping`) then adds exactly zero.
     ρᵡ = thermodynamic_density(model.formulation)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
+    differs = starts_from_difference(start, residual, Uᴸ_outer)
     launch_stage_start!(substepper, model, before, _ ->
            (:xyz, _initialize_stage_perturbations!,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
             unless_known(start, substepper.previous_density_potential_temperature_perturbation),
-            substepper.momentum_perturbation.u,
-            substepper.momentum_perturbation.v,
+            differs ? nothing : substepper.momentum_perturbation.u,
+            differs ? nothing : substepper.momentum_perturbation.v,
             substepper.scaled_thermodynamic_tendency,
             substepper.stage_end_moisture_content,
             model.timestepper.Gⁿ[ρᵡ_name],
@@ -1910,8 +1932,8 @@ end
         ρ′[i, j, k]  = with_residual(ρ_outer[i, j, k] - ρ_stage[i, j, k], residual.ρ, i, j, k)
         ρθ′[i, j, k] = ς * (δρᵡ + W⁰)
         store!(ρθ′ˢ⁻, i, j, k, ς * (δρᵡ + W⁰))
-        ρu′[i, j, k] = with_residual(ρu_outer[i, j, k] - ρu_stage[i, j, k], residual.ρu, i, j, k)
-        ρv′[i, j, k] = with_residual(ρv_outer[i, j, k] - ρv_stage[i, j, k], residual.ρv, i, j, k)
+        store!(ρu′, i, j, k, with_residual(ρu_outer[i, j, k] - ρu_stage[i, j, k], residual.ρu, i, j, k))
+        store!(ρv′, i, j, k, with_residual(ρv_outer[i, j, k] - ρv_stage[i, j, k], residual.ρv, i, j, k))
 
         Gˢ = ς * (G + Gᵂ)
         Gˢρᵡ[i, j, k] = Gˢ
@@ -2397,8 +2419,9 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
         # `stage.U⁰` is only read during open-boundary relaxation; omit it otherwise so
         # iteration-varying `StageStartState` rounding keys do not thrash the cache.
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
+        start_momentum = starts_from_difference(stage) ? (stage.U⁰.ρu, stage.U⁰.ρv) : nothing
         key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing),
-               cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, model, model.timestepper.Gⁿ, advection)
+               cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, start_momentum, model, model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
         end
@@ -3779,8 +3802,8 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     first_substep = (n == 1)
     start = first_substep === true ? get(stage, :start, nothing) : nothing
     damping = isnothing(start) ? fused_divergence_damping(substepper.damping) : NoDivergenceDamping()
-    @apply_regionally explicit_horizontal_step!(damping, zero_perturbations(before_horizontal_step(n, substepper, stage), start, :u, :v),
-                                                model, stage.Δτ, Δτᵐ)
+    before_step = starting_momentum(before_horizontal_step(n, substepper, stage), model, stage, start)
+    @apply_regionally explicit_horizontal_step!(damping, zero_perturbations(before_step, start, :u, :v), model, stage.Δτ, Δτᵐ)
     substepper = after_horizontal_step(n, substepper, stage)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
@@ -3985,7 +4008,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Nτ, Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)),
-             sums_beside = Val(sums_beside(start, substepper.damping, at_once)))
+             sums_beside = Val(sums_beside(start, substepper.damping, at_once)),
+             starts_from_difference = Val(starts_from_difference(start, start_residual, Uᴸ)))
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)

@@ -477,6 +477,8 @@ AtmosphereModels.adiabatic_twin_dynamics(dynamics::CompressibleDynamics, time_st
 # continuity density `continuity_density` (ρᵈ) is used only by velocity/momentum/continuity/ρθ.
 AtmosphereModels.total_density(dynamics::CompressibleDynamics) = dynamics.total_density
 
+Utils.smooth_storage(dynamics::CompressibleDynamics) = (dynamics.total_density, dynamics.dry_mass_fraction)
+
 # Dry-air mass fraction qᵈ = ρᵈ/ρ = 1 - qᵗ at the momentum locations, read from the face fields
 # that `compute_dry_mass_fraction!` fills once per state update. The momentum tendencies and the
 # acoustic substep loop evaluate qᵈ many times between updates; reading one cached value there

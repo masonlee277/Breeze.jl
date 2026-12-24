@@ -125,7 +125,7 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
 end
 
 # The linearization of a stage, and the factors and scratch of the column solvers
-function AtmosphereModels.smooth_storage(ts::AcousticRungeKutta3)
+function Utils.smooth_storage(ts::AcousticRungeKutta3)
     (; linearization_potential_temperature, linearization_pressure_coefficient, fixed_composition_sensitivity, density_cache,
        vertical_solver, implicit_advection_solver) = ts.substepper
     return (ts.implicit_solver, linearization_potential_temperature, linearization_pressure_coefficient, fixed_composition_sensitivity,

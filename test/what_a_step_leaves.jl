@@ -5,7 +5,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization
+using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, NoDivergenceDamping, SplitExplicitTimeDiscretization
 using Oceananigans
 using Oceananigans: UpdateStateCallsite, prognostic_fields, prognostic_state, restore_prognostic_state!
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
@@ -16,15 +16,18 @@ using Test
 const FT = Float32
 
 # A moist bubble in shear, with an updraft
-function moist_bubble(topology = (Periodic, Periodic, Bounded))
-    grid = RectilinearGrid(default_arch, FT; size = (12, 10, 8), halo = (5, 5, 5), x = (-6kilometers, 6kilometers), y = (-6kilometers, 6kilometers), z = (0, 4kilometers), topology)
+function moist_bubble(; topology = (Periodic, Periodic, Bounded), options...)
+    flat = topology[2] === Flat
+    grid = RectilinearGrid(default_arch, FT; size = flat ? (12, 8) : (12, 10, 8), halo = flat ? (5, 5) : (5, 5, 5), x = (-6kilometers, 6kilometers),
+                           (flat ? (;) : (; y = (-6kilometers, 6kilometers)))..., z = (0, 4kilometers), topology)
     advection = WENO(FT; time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//100)))
-    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300),
+    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; options...); reference_potential_temperature = 300),
                             microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()), advection)
     bubble(x, y, z) = exp(-(x^2 + y^2 + (z - 1500)^2) / 1500^2)
-    set!(model; ρ = (x, y, z) -> adiabatic_hydrostatic_density(z, 101325.0, 300.0, 100000.0, ThermodynamicConstants(FT)),
-         θ = (x, y, z) -> 300 + 2bubble(x, y, z), qᵗ = (x, y, z) -> 0.018bubble(x, y, z), u = (x, y, z) -> 5 + z / 1000,
-         w = (x, y, z) -> 5bubble(x, y, z) * sinpi(z / 4kilometers))
+    on_grid(f) = flat ? (x, z) -> f(x, 0, z) : f
+    set!(model; ρ = on_grid((x, y, z) -> adiabatic_hydrostatic_density(z, 101325.0, 300.0, 100000.0, ThermodynamicConstants(FT))),
+         θ = on_grid((x, y, z) -> 300 + 2bubble(x, y, z)), qᵗ = on_grid((x, y, z) -> 0.018bubble(x, y, z)), u = on_grid((x, y, z) -> 5 + z / 1000),
+         w = on_grid((x, y, z) -> 5bubble(x, y, z) * sinpi(z / 4kilometers)))
     return model
 end
 
@@ -127,8 +130,54 @@ end
         @test inside(model -> !step!(model), model)
         @test inside(nothing_left, model; nobody_reads = false)
         @test !inside(nothing_left, model)
-        @test inside(nothing_left, moist_bubble((Bounded, Periodic, Bounded)))
+        @test inside(nothing_left, moist_bubble(topology = (Bounded, Periodic, Bounded)))
         # Whoever writes before what was left is there, is told
         @test_throws ArgumentError inside(model -> (nothing_left(model); more_air!(model); fields_were_written!(model)), model)
     end
+end
+
+@testset "Held off, F225 changes nothing" begin
+    start = CompressibleEquations.KnownStart{true}()
+    withenv("AEOLUS_INFRA_ENABLE" => "F225") do
+        @test @test_logs (:warn, r"F225 is listed and changes nothing") !CompressibleEquations.steps_with_start(start, (:slow,))
+    end
+end
+
+@eval Breeze.CompressibleEquations may_step_with_start() = true
+
+# The first horizontal step of a stage in the launch that starts it (`F225`), with what a step leaves to the next one and without it
+@testset "The first horizontal step at the start of a stage" begin
+    everything(model) = (; merge(prognostic_fields(model), model.velocities)...,
+                         (Symbol(:mean_, name) => field for (name, field) in pairs(model.timestepper.substepper.time_averaged_velocities))...,
+                         (Symbol(:G_, name) => field for (name, field) in pairs(model.timestepper.Gⁿ))...)
+
+    function after_steps(switches; steps = 4, options...)
+        withenv("AEOLUS_INFRA_ENABLE" => switches) do
+            model = moist_bubble(; options...)
+            only_steps_write_fields(() -> foreach(_ -> time_step!(model, 3), 1:steps), model; nobody_reads = true)
+            map(field -> Array(parent(field)), everything(model))
+        end
+    end
+
+    same(a, b) = [name for name in keys(a) if !all(a[name] .=== b[name])]
+
+    # Which launches a first stage starts with
+    function steps_with_start(switches; options...)
+        model = moist_bubble(; options...)
+        start = CompressibleEquations.known_start(model, nothing, Val(true))
+        before = CompressibleEquations.starts_in_one_launch(model.timestepper.substepper, model) ? (:slow,) : ()
+        return withenv(() -> CompressibleEquations.steps_with_start(start, before), "AEOLUS_INFRA_ENABLE" => switches)
+    end
+
+    @testset "$name" for (name, options) in (("as it is by default", (;)), ("without damping", (; damping = NoDivergenceDamping())), ("with one substep", (; substeps = 1)),
+                                             ("with an odd number of substeps", (; substeps = 5)), ("in a slice", (; topology = (Periodic, Flat, Bounded))))
+        @test steps_with_start("F225"; options...) && !steps_with_start(""; options...)
+        today = after_steps(""; options...)
+        @test all(name -> all(isfinite, today[name]), (:ρu, :ρv, :ρw, :ρᵈ))
+        @test isempty(same(after_steps("F225"; options...), today))
+        @test isempty(same(after_steps("F225,F227"; options...), today))
+    end
+
+    @test !steps_with_start("F225"; topology = (Bounded, Periodic, Bounded))
+    @test CompressibleEquations.known_start(moist_bubble(), nothing, Val(false)) isa CompressibleEquations.KnownStart{false}      # (a stage behind another one)
 end

@@ -86,7 +86,7 @@ Fields:
 - `linearization_potential_temperature` (θᴸ), `linearization_pressure_coefficient` (Cᴸ, the slope
   ∂p/∂(ρθ) of the equation of state at the stage-entry state): per-stage caches, see
   `refresh_linearization_basic_state!`.
-- `density_perturbation` (ρ′; with `marches` stale after a step: plausible numbers, but from before the last substeps), `density_potential_temperature_perturbation` ((ρθ)′),
+- `density_perturbation` (ρ′; with `marches` plausible but old after a step: list `F166` in `AEOLUS_INFRA_DISABLE` to use it), `density_potential_temperature_perturbation` ((ρθ)′),
   `momentum_perturbation` ((ρu/v/w)′ as `.u/.v/.w`): perturbation prognostics advanced in the loop.
 - `density_predictor`, `density_potential_temperature_predictor`: explicit predictors before the vertical solve.
 - `previous_density_potential_temperature_perturbation`: prior-substep (ρθ)′, for Klemp 2018 damping.

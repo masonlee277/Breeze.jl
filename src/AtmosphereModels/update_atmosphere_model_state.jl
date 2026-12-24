@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: launch!, leave_out_empty_lines, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -525,10 +525,10 @@ end
 function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, specific_moisture,
                                                    formulation, dynamics, constants, microphysics,
                                                    μ_fields, moisture_density, diagnose_ρ, flush,
-                                                   sedimentation_mask, workgroup)
+                                                   sedimentation_mask, empty_lines, workgroup)
     launch!(arch, grid, :xyz, _compute_auxiliary_thermodynamic_variables!,
             temperature, specific_moisture, formulation, dynamics, grid, constants,
-            microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask;
+            microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines;
             workgroup)
     return nothing
 end
@@ -540,7 +540,8 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
     μ_fields = microphysical_model_fields(model.microphysics, model.microphysical_fields)
     sedimentation_mask = sedimentation_active_warps(model.microphysics, model.microphysical_fields)
     reset_warp_mask!(sedimentation_mask)
-    workgroup = isnothing(sedimentation_mask) ? nothing : Val((32, 4))
+    empty_lines = lines_without_condensate(model.microphysics, model.microphysical_fields)
+    workgroup = isnothing(sedimentation_mask) && isnothing(empty_lines) ? nothing : Val((32, 4))
 
     @apply_regionally launch_auxiliary_thermodynamic_variables!(arch, grid,
                                                               model.temperature,
@@ -554,6 +555,7 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
                                                               diagnose_ρ,
                                                               flush,
                                                               sedimentation_mask,
+                                                              empty_lines,
                                                               workgroup)
 
     # Batch newly-written diagnostic and auxiliary fields (including total_density when diagnosed here).
@@ -600,8 +602,10 @@ end
                                                              moisture_density,
                                                              diagnose_ρ,
                                                              flush,
-                                                             sedimentation_mask)
+                                                             sedimentation_mask,
+                                                             empty_lines)
     i, j, k = @index(Global, NTuple)
+    diagnosed_fields = leave_out_empty_lines(microphysical_fields, empty_lines, i, j, k)
 
     ρ = diagnose_total_density!(i, j, k, diagnose_ρ, dynamics, microphysics, moisture_density, microphysical_fields)
     flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush)
@@ -624,7 +628,7 @@ end
     μ = extract_microphysical_prognostics(i, j, k, microphysics, microphysical_fields)
     𝒰₁ = maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ)
 
-    update_microphysical_fields!(microphysical_fields, i, j, k, grid,
+    update_microphysical_fields!(diagnosed_fields, i, j, k, grid,
                                  microphysics, ρ, 𝒰₁, constants, sedimentation_mask)
 
     T = Thermodynamics.temperature(𝒰₁, constants)

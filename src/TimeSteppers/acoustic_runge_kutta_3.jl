@@ -34,7 +34,7 @@ using Oceananigans.TurbulenceClosures: step_closure_prognostics!, may_read_solut
 using Oceananigans.TurbulenceClosures.Smagorinskys: Smagorinsky, LillyCoefficient
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
-                                compute_closure_tendencies!, closure_tendencies_read_tracers, refreshes_state_after_update, invalid_time_step,
+                                compute_closure_tendencies_of_stage!, closure_tendencies_read_tracers, refreshes_state_after_update, invalid_time_step,
                                 continuity_density, thermodynamic_density
 
 using Breeze.BoundaryConditions: BulkDragFunction, BulkSensibleHeatFluxFunction, BulkVaporFluxFunction,
@@ -54,6 +54,7 @@ using Breeze.CompressibleEquations:
     stage_fractions,
     acoustic_rk3_substep_loop!,
     starts_in_one_launch,
+    vertical_start_launches,
     prepare_acoustic_cache!,
     freeze_linearization_state!,
     seed_time_averaged_velocities!,
@@ -297,7 +298,7 @@ scalar update, and `callbacks` with a `TendencyCallsite` fire again on them. The
 of the momentum hold something else by then: the stage has used their memory.
 """
 function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ();
-                               no_rewind = Val(false))
+                               no_rewind = Val(false), begun = Val(false))
     ts = model.timestepper
     substepper = ts.substepper
     U⁰ = stage_start_state(ts, model)
@@ -317,7 +318,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
-    @noinline compute_closure_tendencies!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
+    @noinline compute_closure_tendencies_of_stage!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
 
     θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
     implicit_advection_base = folded_implicit_advection_base(ts, model, θ_advection)
@@ -337,7 +338,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
                                    AtmosphereModels.needs_post_loop_velocities(model.closure) ||
                                    any(field -> needs_implicit_solver(field.boundary_conditions), prognostic_fields(model))
     acoustic_rk3_substep_loop!(model, substepper, Δt, β, U⁰, θ_advection, acoustic_loop_rounding(ts, rounding);
-                               refresh_velocities_and_halos, no_rewind, implicit_advection_base, linearize)
+                               refresh_velocities_and_halos, no_rewind, implicit_advection_base, linearize, begun)
 
     # With `PostLoopScalarTendencies`, build the scalar tendencies now, with the transport
     # velocity this loop just averaged, and assemble the scalars' stage forcing from them
@@ -816,6 +817,14 @@ end
 
 @generated may_contain(::Type{S}, ::Type{T}) where {S, T} = may_contain(S, T, Base.IdSet{Any}())
 
+# Whether the next stage begins behind the tendency of the vertical momentum (`vertical_start_launches`). Nobody may read or change that
+# tendency later: no callback, no flux boundary condition and no source of the closure. Listing `F179` in the environment variable
+# `AEOLUS_INFRA_DISABLE` turns it off.
+begins_next_stage(model, callbacks) =
+    starts_in_one_launch(model.timestepper.substepper, model) && !has_model_callsite_callback(callbacks) &&
+    !AtmosphereModels.has_flux_bc(model.momentum.ρw.boundary_conditions) &&
+    :ρw ∉ AtmosphereModels.closure_tendency_names(model.closure) && !OceananigansUtils.switched_off("F179")
+
 function eager_acoustic_time_step!(model, Δt, callbacks)
     ts = model.timestepper
     β₁ = ts.β₁
@@ -834,25 +843,27 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
 
     left_to_stage = ((stage_replaces_tracers(model) ? (:tracer_density,) : ())...,
                      (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...)
+    begins = begins_next_stage(model, callbacks)
+    behind_z = begins ? vertical_start_launches(ts.substepper, model, stage_start_state(ts, model), Δt) : ()
 
     tick_stage!(model.clock, β₁ * Δt)
     AtmosphereModels.update_atmosphere_state!(AtmosphereModels.update_radiation!, model, callbacks;
-                                              compute_tendencies = true, left_to_stage)
+                                              compute_tendencies = true, left_to_stage, behind_z)
     # Freeze the transport velocity the scalar tendencies were just built with; the next
     # stage's acoustic loop overwrites the live field before `scalar_substep!` reads it.
     # (With `PostLoopScalarTendencies` the stage refreezes it after its own loop.)
     cache_transport_velocity!(model, left_to_stage)
 
     # Stage 2: U** = Uⁿ + (Δt/2) R(U*)
-    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks)
+    acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks; begun = Val(begins))
 
     tick_stage!(model.clock, (β₂ - β₁) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; left_to_stage)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; left_to_stage, behind_z)
     cache_transport_velocity!(model, left_to_stage)
 
     # Stage 3: Uⁿ⁺¹ = Uⁿ + Δt R(U**). Every stage restarts from Uⁿ, so only this stage's
     # rounding reaches Uⁿ⁺¹, and only this stage takes the time stepper's round-off treatment.
-    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks)
+    acoustic_rk3_substep!(model, Δt, β₃, ts.rounding, callbacks; begun = Val(begins))
 
     complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
 

@@ -577,6 +577,35 @@ end
         end
     end
 
+    @testset "the sources go into the launch of the thermodynamic tendency" begin
+        AM = Breeze.AtmosphereModels
+        can_follow(; closure = closure, options...) = AM.sources_can_follow_fluxes(AtmosphereModel(grid; closure, options...))
+        @test can_follow()
+        # Not if something is added to the TKE's tendency in between, or if the closure reads the density of the TKE
+        @test !can_follow(; boundary_conditions = (; ρe = FieldBoundaryConditions(bottom = FluxBoundaryCondition(FT(1)))))
+        @test !can_follow(; closure = TKEBasedTurbulenceClosure(ExplicitTimeDiscretization()))
+        @test !can_follow(; closure = ScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = FT(1), κ = FT(1)))
+        @test !can_follow(; closure = nothing)
+
+        # Both orders give the same bits
+        model = AtmosphereModel(grid; closure, advection = WENO())
+        set!(model; θ = z -> 300 + FT(0.003) * z, u = z -> sin(z / 7), v = z -> cos(z / 5))
+        set_tke!(model, FT(0.5))
+        Gⁿ = model.timestepper.Gⁿ
+        tendencies(compute!) = (foreach(G -> fill!(parent(G), NaN), Gⁿ); compute!(); map(G -> Array(interior(G)), Tuple(Gⁿ)))
+        function compute!(sources_with_heat)
+            AM.tracer_density_to_specific!(model)
+            AM.launch_compute_tendencies!(model, sources_with_heat)
+            AM.tracer_specific_to_density!(model)
+            sources_with_heat || AM.compute_closure_tendencies!(model)
+        end
+        separate, together = tendencies(() -> compute!(false)), tendencies(() -> compute!(true))
+        @test all(G -> all(isfinite, G), separate)
+        @test all(map(isequal, separate, together))
+        without_sources = tendencies(() -> (AM.tracer_density_to_specific!(model); AM.launch_compute_tendencies!(model); AM.tracer_specific_to_density!(model)))
+        @test !isequal(without_sources[findfirst(==(:ρe), keys(Gⁿ))], together[findfirst(==(:ρe), keys(Gⁿ))])
+    end
+
     @testset "dissipation decays TKE at the analytic rate" begin
         # No TKE diffusion, no wind, no stratification: each cell decays as ∂ₜe = -ℂᴰ e^{3/2}/ℓ
         # with ℓ = ℂˢ z, i.e. e(t) = (e₀^{-1/2} + ℂᴰ t / 2ℓ)^{-2}
@@ -1230,3 +1259,80 @@ end
         @test all(map(isequal, separate, together))
     end
 end
+
+#####
+##### Sources that are added with the tendencies
+#####
+
+# On a GPU the sources can be added in `compute_tendencies!`, and not at the start of the next stage. `with_tendencies` chooses it here,
+# so that a processor goes both ways. The bits have to be the same, also if the way changes at a restart: a checkpoint holds no
+# tendencies, and `run!` makes them anew.
+const with_tendencies = Ref(false)
+Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
+    with_tendencies[] && Breeze.AtmosphereModels.sources_can_follow_fluxes(model)
+
+@testset "Restart with the sources added with the tendencies or a stage later [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size = (8, 8, 8), halo = (5, 5, 5), x = (0, 1000), y = (0, 1000), z = (0, 1000),
+                           topology = (Periodic, Periodic, Bounded))
+    Δt = 0.4
+
+    function sheared_model()
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
+        model = AtmosphereModel(grid; dynamics, closure = TKEBasedTurbulenceClosure(), advection = WENO())
+        set!(model; ρ = model.dynamics.reference_state.density, qᵗ = 0.015, u = (x, y, z) -> 5sinpi(z / 1000) + cospi(x / 500),
+             θ = (x, y, z) -> 300 + 2sinpi(x / 500) * cospi(y / 500) * exp(-z / 500))
+        return model
+    end
+
+    prognostics(model) = map(field -> Array(interior(field)), values(Oceananigans.prognostic_fields(model)))
+
+    # It adds to the tendency of the TKE, between its fluxes and its sources
+    add_to_tendency!(model) = (parent(model.timestepper.Gⁿ[TKE_NAME]) .+= FT(1e-3); nothing)
+
+    function simulation_until(iteration, callback)
+        simulation = Simulation(sheared_model(); Δt, stop_iteration = iteration, verbose = false)
+        callback && add_callback!(simulation, Callback(add_to_tendency!; callsite = Oceananigans.TracerTendencyCallsite()))
+        return simulation
+    end
+
+    # Three steps, a checkpoint, and one step of another model that picks it up
+    function after_restart(before, after, callback)
+        dir = mktempdir()
+        with_tendencies[] = before
+        simulation = simulation_until(3, callback)
+        simulation.output_writers[:checkpointer] = Checkpointer(simulation.model; schedule = IterationInterval(3), dir)
+        run!(simulation)
+        with_tendencies[] = after
+        simulation = simulation_until(4, callback)
+        run!(simulation; pickup = joinpath(dir, "checkpoint_iteration3.jld2"))
+        with_tendencies[] = false
+        return prognostics(simulation.model)
+    end
+
+    @test Breeze.AtmosphereModels.sources_can_follow_fluxes(sheared_model())
+    later = map(callback -> after_restart(false, false, callback), (false, true))
+    @test all(field -> all(isfinite, field), later[1])
+    @test !isequal(later...)
+    @testset "callback: $callback, with the tendencies before and after: $before, $after" for
+            callback in (false, true), (before, after) in ((true, true), (false, true), (true, false))
+        @test isequal(after_restart(before, after, callback), later[1 + callback])
+    end
+
+    # A source that is lost, or added twice, is noticed: here the way changes between two steps, without new tendencies
+    function after_change(before, after)
+        model = sheared_model()
+        with_tendencies[] = before
+        foreach(_ -> time_step!(model, Δt), 1:3)
+        with_tendencies[] = after
+        time_step!(model, Δt)
+        with_tendencies[] = false
+        return prognostics(model)
+    end
+    expected = after_change(false, false)
+    @test isequal(after_change(true, true), expected)
+    @test !isequal(after_change(true, false), expected)
+    @test !isequal(after_change(false, true), expected)
+end
+
+Base.delete_method(which(Breeze.AtmosphereModels.adds_sources_with_tendencies, Tuple{AtmosphereModel}))

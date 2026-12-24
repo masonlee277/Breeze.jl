@@ -20,7 +20,7 @@ AtmosphereModels.initialize_model_thermodynamics!(::KinematicModel) = nothing
 #####
 
 AtmosphereModels.compute_velocities!(::KinematicModel; kw...) = nothing
-AtmosphereModels.compute_momentum_tendencies!(::KinematicModel, model_fields) = nothing
+AtmosphereModels.compute_momentum_tendencies!(::KinematicModel, model_fields; behind_z = ()) = nothing
 
 #####
 ##### Setting velocities for kinematic models

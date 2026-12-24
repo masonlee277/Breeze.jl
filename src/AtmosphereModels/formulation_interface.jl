@@ -193,14 +193,15 @@ function diagnose_thermodynamic_state end
 #####
 
 """
-    compute_thermodynamic_tendency!(model, common_args, tracer_transport_velocity)
+    compute_thermodynamic_tendency!(model, common_args, tracer_transport_velocity, sources = ())
 
 Compute the thermodynamic tendency. Dispatches on the thermodynamic formulation type.
 `common_args` are the arguments the scalar tendencies share, and `tracer_transport_velocity` the
 vertical velocity the moisture and tracer tendencies were built with, which the condensate
 sedimentation term pairs its content fluxes with (see
 [`sedimentation_tendency`](@ref)). The two need not agree: a time stepper may advect
-the thermodynamic variable with a velocity its tracers do not share.
+the thermodynamic variable with a velocity its tracers do not share. `sources` are launches of the
+turbulence closure that go into the same launch, see `launch_with_sources!`.
 """
 function compute_thermodynamic_tendency! end
 

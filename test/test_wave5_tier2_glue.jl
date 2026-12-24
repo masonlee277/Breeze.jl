@@ -245,6 +245,62 @@ end
         @test any(!iszero, Array(implicit_fraction))
     end
 
+    if isdefined(Oceananigans.Utils, :cow_pair)
+        @testset "The flow takes turns with its start state: $fused" for fused in ("a stage that ends in one launch", "launch by launch")
+            advection = if fused == "launch by launch"
+                Oceananigans.UpwindBiased(Float32; order = 1)
+            else
+                implicit = Oceananigans.Advection.AdaptiveVerticallyImplicitDiscretization(Float32; cfl = 1.0f-4)
+                Oceananigans.UpwindBiased(Float32; order = 1, time_discretization = implicit)
+            end
+            function new_model(switched_off = nothing)
+                AM.cow_scalar_swap!(true)
+                model = try
+                    withenv(() -> build_compressible_tracer_model(grid; advection), "AEOLUS_INFRA_DISABLE" => switched_off)
+                finally
+                    AM.cow_scalar_swap!(false)
+                end
+                set_discrete_reference_state!(model)
+                set!(model, θ = (x, y, z) -> 295 + sin(2Float32(π) * x / grid.Lx), qᵛ = 8.0f-3, u = 2.0f0, v = (x, y, z) -> z / grid.Lz,
+                     w = (x, y, z) -> sin(Float32(π) * z / grid.Lz), c1 = 0.2f0)
+                return model
+            end
+            pool(field) = parent(field).pool.slots
+            number(field) = AM.memory_number(field)
+            contents(model) = map(field -> Array(interior(field)), prognostic_fields(model))
+            # nobody reads a memory before the step has written to it, not even a halo cell
+            spoil!(model) = for field in prognostic_fields(model), memory in pool(field)
+                memory === parent(field).active || fill!(memory.data, NaN)
+            end
+
+            copied, shared = new_model("F157"), new_model()
+            names = TS.acoustic_prognostic_names(shared)
+            @test Breeze.CompressibleEquations.ends_in_one_launch(shared.timestepper.substepper, shared) == (fused != "launch by launch")
+            @test !any(name -> TS.shares_memory(prognostic_fields(copied)[name], copied.timestepper.U⁰[name]), names)
+            numbers = map(1:5) do step
+                step == 1 || spoil!(shared)
+                before = TS.snapshot_cow_slots(shared)
+                time_step!(shared, 1.0f0)
+                time_step!(copied, 1.0f0)
+                @test all(field -> all(isfinite, Array(interior(field))), prognostic_fields(shared))
+                @test isequal(contents(shared), contents(copied))
+
+                # a step that is replayed leaves every field in the same memory
+                all_numbers() = map(number, prognostic_fields(shared)), map(number, shared.timestepper.U⁰)
+                after, now = TS.snapshot_cow_slots(shared), all_numbers()
+                TS.restore_cow_slots!(shared, before)
+                TS.advance_cow_slots!(shared)
+                @test all_numbers() == now
+                TS.restore_cow_slots!(shared, after)
+                first(now)
+            end
+            # after two steps all are back, so two recorded graphs are enough, and no field has a memory more than before
+            @test numbers[1] == numbers[3] == numbers[5] && numbers[2] == numbers[4]
+            @test all(name -> numbers[1][name] != numbers[2][name], names)
+            @test all(name -> length(pool(prognostic_fields(shared)[name])) == (name === :ρᵈ && fused != "launch by launch" ? 3 : 2), names)
+        end
+    end
+
     @testset "CoW scalar swap 2-step parity, exclusion, and snapshot/restore" begin
         AM.cow_scalar_swap!(false)
         model_ref = build_compressible_tracer_model(grid)
@@ -265,14 +321,8 @@ end
         dynamical_names = TS.acoustic_prognostic_names(model_cow)
         scalar_names = TS.scalar_prognostic_names(model_cow)
 
-        # Dynamical fields (ρθ, ρu, ρv, ρw) are NEVER wrapped in CoWPointerSwapArray. ρᵈ is, but not to swap it with U⁰
-        for name in dynamical_names
-            name === :ρᵈ || @test !TS.is_cow_parent(parent(prognostic_fields(model_cow)[name]))
-            @test !TS.is_cow_parent(parent(model_cow.timestepper.U⁰[name]))
-        end
-
         if isdefined(Oceananigans.Utils, :cow_pair)
-            for name in scalar_names
+            for name in (dynamical_names..., scalar_names...)
                 @test TS.is_cow_parent(parent(prognostic_fields(model_cow)[name]))
                 @test TS.is_cow_parent(parent(model_cow.timestepper.U⁰[name]))
             end
@@ -290,7 +340,7 @@ end
 
             set_discrete_reference_state!(model_cow)
             set!(model_cow, θ = 295.0f0, qᵛ = 8.0f-3, u = 2.0f0, v = -1.0f0, c1 = c1₀, c2 = 0.5f0)
-            all_ones = (one(UInt64) << length(scalar_names)) - one(UInt64)
+            all_ones = (one(UInt64) << (length(dynamical_names) + length(scalar_names))) - one(UInt64)
             @test TS.cow_parity(model_cow) === zero(UInt64)
 
             # Verify 2-step alternating parity and capture snapshot/restore + replay advance

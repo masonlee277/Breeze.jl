@@ -547,8 +547,8 @@ build_cow_timestepper_kwargs(prognostic_model_fields, ::Nothing, timestepper_kwa
 
 function build_cow_timestepper_kwargs(prognostic_model_fields, u0_scalars::NamedTuple, timestepper_kwargs)
     names = keys(prognostic_model_fields)
-    # Dynamical fields (ρᵈ, ρθ, ρu, ρv, ρw) are excluded from `u0_scalars` and keep independent `U⁰` copies.
-    U⁰ = NamedTuple{names}(map(name -> haskey(u0_scalars, name) ? u0_scalars[name] : similar(prognostic_model_fields[name]), names))
+    # The scalars bring theirs. The fields of the flow are made elsewhere, and share memory with `U⁰` from the first step on.
+    U⁰ = NamedTuple{names}(map(name -> haskey(u0_scalars, name) ? u0_scalars[name] : start_state_of_flow(name, prognostic_model_fields[name]), names))
     return merge(timestepper_kwargs, (; U⁰))
 end
 

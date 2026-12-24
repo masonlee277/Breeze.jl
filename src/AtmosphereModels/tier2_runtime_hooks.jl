@@ -100,9 +100,20 @@ end
 ##### Copy-on-Write scalar prognostic swap hooks
 #####
 
+# A field of the state takes turns with its start state: both share their memory at the start of a step, and the first launch that
+# overwrites the field stores to the other one, so that nothing is copied. Between two steps the field lies in the memory that the next
+# step starts from, so who reads or changes it there finds the right values. Keep the field, its interior or a view, which follow it. The bare
+# array beneath (`parent(parent(field))`, or a pointer) is only one of the two memories, and holds the start of the last step after every other one.
 const COW_SCALAR_SWAP = Ref{Bool}(false)
 
 cow_scalar_swap() = COW_SCALAR_SWAP[]
+
+"""
+    cow_scalar_swap!(enabled)
+
+Let the prognostic fields of models that are made from now on take turns with their start state instead of being copied in each step. Fields and
+views of them follow the values. A bare array that is taken out of a field (`parent(parent(field))`) doesn't.
+"""
 cow_scalar_swap!(enabled::Bool) = (COW_SCALAR_SWAP[] = enabled)
 cow_scalar_swap_available() = COW_SCALAR_SWAP[] && isdefined(Utils, :cow_pair)
 
@@ -122,6 +133,9 @@ end
 
 @inline cow_parent_parity(arr) = isdefined(Utils, :cow_parity) ? Bool(getfield(Utils, :cow_parity)(arr)) : false
 
+# Which of its memories a field lies in. A dry density has three.
+memory_number(field) = isdefined(Utils, :buffer_number) ? getfield(Utils, :buffer_number)(parent(field)) : 1 + cow_parent_parity(parent(field))
+
 function rewrap_field_data(field::Field, new_parent)
     data = field.data
     if data isa StaticStridesOffsetArray
@@ -135,7 +149,7 @@ end
 # `AEOLUS_INFRA_DISABLE` turns it off.
 field_with_copy(field) = can_share_memory(field) && !Utils.switched_off("F16w") ? cow_pair_scalar_field(field) : (field, nothing)
 
-can_share_memory(field) = cow_scalar_swap_available() && !isregional(field.grid) && field.data isa StaticStridesOffsetArray &&
+can_share_memory(field) = cow_scalar_swap_available() && !isregional(field.grid) && field.data isa StaticStridesOffsetArray && !keeps_state_outside(field) &&
                           !(child_architecture(architecture(field.grid)) isa ReactantState)
 
 # The field, with memory that it can share with another one after `copy_parent!`, until one of them is written to. For a pair that is
@@ -147,17 +161,46 @@ function shareable_field(field)
                  field.boundary_conditions, field.indices)
 end
 
+# A field of the flow, and its start state, which take turns. The recovery at the end of a stage overwrites the field. Listing `F157` in
+# `AEOLUS_INFRA_DISABLE` turns it off, and `F157d` for the dry density, whose stages take turns, too.
+flow_field(field) = Utils.switched_off("F157") ? field : shareable_field(field)
+
+function start_state_of_flow(name, field)
+    start_state = similar(field)
+    copied = Utils.switched_off("F157") || name === :ρᵈ && Utils.switched_off("F157d") || keeps_state_outside(field)
+    return copied ? start_state : shareable_field(start_state)
+end
+
+# Who holds the values of `field` once it has got other memory to be overwritten (`prepare_cow_write!`): the first copy that shares its memory now
+holder_of_values(field) = field
+holder_of_values(field, copy, copies...) = copy isa Field && same_memory(field, copy) ? copy : holder_of_values(field, copies...)
+
 same_memory(field, copy) = getfield(Utils, :active_data)(parent(field)) === getfield(Utils, :active_data)(parent(copy))
 same_memory(field, ::Nothing) = false
 
 # Two fields that can take each other's memory (`exchange_memory!`), and that don't have the same one now
 have_two_memories(field, copy) = isdefined(Utils, :exchange_memory!) && getfield(Utils, :can_exchange_memory)(parent(field), parent(copy)) &&
-                                 !same_memory(field, copy)
+                                 !same_memory(field, copy) && !keeps_state_outside(field) && !keeps_state_outside(copy)
 
 exchange_memory!(field, copy) = (getfield(Utils, :exchange_memory!)(parent(field), parent(copy)); nothing)
 
+# Whether a field holds something outside of its cells that nobody can compute again, and that it would lose with other memory. A boundary
+# condition with a scheme like `PerturbationAdvection` keeps its state there, in the halo or at the last face. These are the conditions
+# that keep nothing, because each fill of the halos writes all of it. Of any other one, like a scheme of a user, it isn't known.
+function keeps_state_outside(field)
+    bcs = field.boundary_conditions
+    return !isnothing(bcs) && any(keeps_state, (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top))
+end
+
+# (`Periodic` is also the name of a topology.)
+const StatelessClassification = Union{BoundaryConditions.Periodic, BoundaryConditions.Flux, BoundaryConditions.Gradient, BoundaryConditions.Mixed,
+                                      BoundaryConditions.Value{Nothing}, BoundaryConditions.NormalFlow{Nothing}, BoundaryConditions.Zipper,
+                                      BoundaryConditions.DistributedCommunication, BoundaryConditions.MultiRegionCommunication}
+keeps_state(::Union{Nothing, BoundaryConditions.BoundaryCondition{<:StatelessClassification}}) = false
+keeps_state(boundary_condition) = true
+
 function cow_pair_scalar_field(field::Field)
-    if !(field.data isa StaticStridesOffsetArray)
+    if !(field.data isa StaticStridesOffsetArray) || keeps_state_outside(field)
         initial_field = with_gpu_field_layout(:default; compressed = false) do
             similar(field)
         end

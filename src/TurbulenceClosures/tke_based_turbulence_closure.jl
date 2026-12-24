@@ -1078,6 +1078,10 @@ function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
     return nothing
 end
 
+# The most registers that a thread of the launch with two sweeps may take. `nothing` leaves it to the compiler, which goes from 64 to 80 if it
+# had to spill
+const REGISTERS_OF_TWO_SWEEPS = nothing
+
 function launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
     grid = model.grid
     arch = grid.architecture
@@ -1088,7 +1092,7 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     if closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength &&
        buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
         launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,
-                closure_fields, grid, closure, model.velocities, tracers, buoyancy)
+                closure_fields, grid, closure, model.velocities, tracers, buoyancy; maxregs = REGISTERS_OF_TWO_SWEEPS)
         return nothing
     end
 

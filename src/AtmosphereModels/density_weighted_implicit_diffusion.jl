@@ -459,6 +459,9 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     return nothing
 end
 
+# The most registers that a thread of this launch may take. `nothing` leaves it to the compiler, which goes from 64 to 80 if it had to spill
+const REGISTERS_OF_SEDIMENTATION_TENDENCY = nothing
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -480,7 +483,8 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     launch!(grid.architecture, grid, :xyz, _add_sedimentation_tendency!,
             G, grid, condensates, tracer_transport_velocity, model.formulation, model.dynamics,
             model.thermodynamic_constants, microphysics, microphysical_fields,
-            specific_prognostic_moisture(model), model.temperature, sedimentation_mask; workgroup)
+            specific_prognostic_moisture(model), model.temperature, sedimentation_mask;
+            workgroup, maxregs = REGISTERS_OF_SEDIMENTATION_TENDENCY)
     return nothing
 end
 

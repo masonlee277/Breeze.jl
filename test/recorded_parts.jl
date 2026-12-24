@@ -5,7 +5,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: contents, parts
+using Breeze.AtmosphereModels: contents, parts, sees_every_change
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Test
@@ -28,7 +28,11 @@ end
     counting() = (n = 1; () -> (n += 1))
     for x in (ChangesUnseen(1), counting(), Dict(:a => 1))
         @test contents((; x)) !== contents((; x))
+        @test !sees_every_change((; coriolis = 1, closure = (; x)))
     end
+    # such a step isn't recorded, and somebody is told why. The clock changes in every step, and the key knows about that
+    @test_logs (:warn, r"`model.closure.schedule`, a `ChangesUnseen`") sees_every_change((; closure = (; schedule = ChangesUnseen(1))))
+    @test sees_every_change((; clock = ChangesUnseen(1), closure = (; a, r), f = times(1.5)))
 end
 
 @testset "Parts of a model [$FT]" for FT in test_float_types()
@@ -40,6 +44,7 @@ end
     set!(model; θ = 300, ρ = model.dynamics.reference_state.density)
     foreach(_ -> time_step!(model, 1), 1:2)
     kept = parts(model)
+    @test sees_every_change(model)
     time_step!(model, 1)
     @test parts(model) === kept
     same_as_before(model, kept) = parts(model) === kept

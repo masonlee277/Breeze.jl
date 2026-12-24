@@ -591,7 +591,7 @@ function is_autonomous_step(model::CompressibleAcousticModel, callbacks = ())
     all(is_autonomous_field_bcs, values(prognostic_fields(model))) || return false
     all(is_autonomous_field_bcs, values(model.microphysical_fields)) || return false
     all(is_autonomous_field_bcs, values(model.velocities)) || return false
-    return true
+    return AtmosphereModels.sees_every_change(model)
 end
 
 uses_adaptive_timestep(scheme) = false

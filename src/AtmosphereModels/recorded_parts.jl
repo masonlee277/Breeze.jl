@@ -44,3 +44,32 @@ step: the key has what a step reads of it. And without its time stepper: another
 """
 @generated parts(model) = Expr(:tuple, (contents_expression(:(getfield(model, $n)), fieldtype(model, n))
                                         for (n, name) in enumerate(fieldnames(model)) if !(name in (:clock, :timestepper)))...)
+
+# The way to the first object in something of type `T` that can change without that `contents` sees it, and its type. `nothing` without one
+function find_unseen(T, way)
+    (compares_contents(T) || !isconcretetype(T)) && return nothing
+    T <: Base.RefValue && return find_unseen(eltype(T), "$way[]")
+    ismutabletype(T) && return "`$way`, a `$(nameof(T))`"
+    for name in (T <: Field ? (:data, :boundary_conditions, :operand) : fieldnames(T))
+        found = find_unseen(fieldtype(T, name), "$way.$name")
+        isnothing(found) || return found
+    end
+    return nothing
+end
+
+@generated function unseen_part(model)
+    ways = (find_unseen(fieldtype(model, name), "model.$name") for name in fieldnames(model) if !(name in (:clock, :timestepper)))
+    return something(ways..., Some(nothing))
+end
+
+"""
+    sees_every_change(model)
+
+Whether [`parts`](@ref) shows every change of `model` that a launch would see. Says once what stands in the way if it doesn't: steps of
+such a model aren't recorded.
+"""
+function sees_every_change(model)
+    unseen = unseen_part(model)
+    isnothing(unseen) || @warn "Steps of this model aren't recorded, which makes them slower on a GPU: $unseen, can change without notice" maxlog = 1
+    return isnothing(unseen)
+end

@@ -2391,7 +2391,7 @@ function run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
 end
 
 function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
-    if isnothing(substepper.graph_cache)
+    if isnothing(substepper.graph_cache) || !AtmosphereModels.sees_every_change(model)
         run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
     else
         # `stage.U⁰` is only read during open-boundary relaxation; omit it otherwise so

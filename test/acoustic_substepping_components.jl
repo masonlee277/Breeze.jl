@@ -968,7 +968,7 @@ for arch in arches
     # reads `(ρw)′` at faces k−1, k, k+1, so the fused sweep must keep prior `(ρw)′` values in
     # registers to match an explicit operator assembly + `solve!` and satisfy `A * (ρw)′ = rhs`.
     # A processor has no local memory for the sweeps. Here it gets some, in groups of one column
-    arch isa CPU && @testset "One sweep for tracers that differ in their fall [$(FT)]" for FT in as_test_float_types(arch)
+    @testset "One sweep for tracers that differ in their fall [$(arch), $(FT)]" for FT in (arch isa CPU ? as_test_float_types(arch) : ())
         Nx, Ny, Nz = 6, 4, 9
         grid = RectilinearGrid(arch, FT; size=(Nx, Ny, Nz), halo=(3, 3, 3), x=(0, 120), y=(0, 80), z=(0, 180), topology=(Periodic, Periodic, Bounded))
         Δt = FT(8)
@@ -981,22 +981,22 @@ for arch in arches
         foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
         density = StageEndDensity(some_field(FT(1), FT(1.1)), some_field(FT(1), FT(1.1)), some_field(FT(1), FT(1.1)))
 
-        # The limit is 0.3 * 20 m / 8 s = 0.75 m/s. The wind stays below it, and three tracers fall faster in a few cells
+        # The limit is 0.3 * 20 m / 8 s = 0.75 m/s. The wind stays below it, and four tracers fall faster in a few cells
         limit = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.3))
         limit.Δt[] = Δt
         scheme = implicit_step_scheme(WENO(FT; order=5, time_discretization=limit))
         wind = ZFaceField(grid)
         parent(wind) .= FT(0.2) .* (rand.(FT) .- FT(0.5))
-        falls = ntuple(_ -> ZFaceField(grid), 3)
+        falls = ntuple(_ -> ZFaceField(grid), 4)
         falling(w) = (; w = OutflowEnabledVelocity(SumOfArrays{2}(wind, w)))
-        velocities = ((; w = wind), falling(falls[1]), falling(falls[2]), falling(falls[3]), falling(falls[3]), (; w = wind))
+        velocities = ((; w = wind), map(falling, falls)..., (; w = wind))
         function fall_fast_at!(places...)
             foreach(w -> parent(w) .= 0, falls)
             foreach(((n, i, j, k),) -> falls[n][i, j, k] = -3, places)
         end
 
         starts, tendencies = ntuple(_ -> some_field(FT(-1), FT(2)), 6), ntuple(_ -> some_field(FT(-0.1), FT(0.1)), 6)
-        function solutions(; in_place = false, aliased = false)
+        function solutions(; in_place = false, aliased = false, velocities = velocities)
             fields = map(start -> (f = CenterField(grid); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
             requests = ntuple(6) do n
                 request = (fields[n], Val(n), scheme, velocities[n])
@@ -1015,11 +1015,12 @@ for arch in arches
             together(false); today, _ = solutions(; options...)
             together(true); new, marks = solutions(; options...)
             @test same_bits(new, today)
-            @test (count(==(1), marks[:, :, 1:5]), count(==(7), marks[:, :, 1:5])) == (marked, isnothing(marked) ? 5Nx * Ny : 0) || isnothing(marked) && all(==(7), marks)
+            # `nothing`: no marks were made
+            @test isnothing(marked) ? all(==(7), marks) : (count(==(1), marks[:, :, 1:5]), count(==(0), marks[:, :, 1:5])) == (marked, 5Nx * Ny - marked)
         end
         try
-            fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (3, 6, 4, 2))
-            compare(marked = 4)                                   # the third one falls in two tracers, the second one twice in a column
+            fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
+            compare(marked = 3)                                   # the second one twice in a column
             fall_fast_at!((1, 1, 1, 1))                           # only through the ground
             compare(marked = 1)
             fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
@@ -1027,15 +1028,17 @@ for arch in arches
             fall_fast_at!()
             compare(marked = 0)
             falls[3][3, 3, 3] = NaN
-            compare(marked = 2)
+            compare(marked = 1)
             # new speeds between two solves, as from `set!` between two steps
             fall_fast_at!((1, 2, 2, 5))
             compare(marked = 1)
             wind[1, 2, 5] = 2
-            compare(marked = 6)
+            compare(marked = 6)                                   # the column (1, 2) in all five
             # the second solve would read what the first one has written, so nothing changes for these
             compare(marked = nothing, aliased = true)
             compare(marked = nothing, in_place = true)
+            # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
+            compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
         finally
             together(false)
             Base.delete_method(which(Oceananigans.Solvers.column_scratch_width, Tuple{CPU, Any, Any, Any}))

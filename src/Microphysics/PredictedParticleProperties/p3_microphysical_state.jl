@@ -369,9 +369,11 @@ end
     Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps)})
 
 # The closure reads vapor, rain, ice and the water on it. Of these only vapor is here, and `F187v` in the environment variable
-# `AEOLUS_INFRA_DISABLE` takes it out
+# `AEOLUS_INFRA_DISABLE` takes it out. With `F200` it reads the other three on a hundredth of its levels only, and `F187r` beside that
+# in `AEOLUS_INFRA_ENABLE` brings them here, too
 function AM.smooth_ratios(::P3, μ)
     names = Utils.switched_off("F187v") ? (:qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ) : (:qᵛ, :qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ)
+    names = Utils.switched_on("F200") && Utils.switched_on("F187r") ? (names..., :qʳ, :qⁱ, :qʷⁱ) : names
     return values(μ[filter(in(keys(μ)), names)])
 end
 

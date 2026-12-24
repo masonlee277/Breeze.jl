@@ -129,10 +129,10 @@ function accuracies_in(kernel!)
 end
 
 @testset "Kernels say how accurate they divide" begin
-    (; _compute_auxiliary_thermodynamic_variables!, _diagnose_and_convert_tracers!, _add_sedimentation_tendency!, _implicit_sedimentation_step!,
+    (; _compute_auxiliary_thermodynamic_variables!, _diagnose_and_convert_tracers!, _add_sedimentation_tendency!, _visit_falling_levels!, _implicit_sedimentation_step!,
        _solve_density_weighted_tridiagonal_z!, _compute_velocities!) = Breeze.AtmosphereModels
     (; _predict_and_solve_in_one_march!, _solve_tridiagonal_columns_in_place_z!, _solve_density_weighted_columns_in_place_z!) = Breeze.CompressibleEquations
-    for kernel! in (_compute_auxiliary_thermodynamic_variables!, _diagnose_and_convert_tracers!, _add_sedimentation_tendency!, _implicit_sedimentation_step!)
+    for kernel! in (_compute_auxiliary_thermodynamic_variables!, _diagnose_and_convert_tracers!, _add_sedimentation_tendency!, _visit_falling_levels!, _implicit_sedimentation_step!)
         @test accuracies_in(kernel!) == [:approximate]
     end
     for kernel! in (_solve_density_weighted_tridiagonal_z!, _predict_and_solve_in_one_march!, _solve_tridiagonal_columns_in_place_z!)

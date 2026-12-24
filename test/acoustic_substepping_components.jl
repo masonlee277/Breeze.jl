@@ -996,8 +996,10 @@ for arch in arches
         end
 
         starts, tendencies = ntuple(_ -> some_field(FT(-1), FT(2)), 6), ntuple(_ -> some_field(FT(-0.1), FT(0.1)), 6)
-        function solutions(; in_place = false, aliased = false, velocities = velocities)
+        function solutions(; in_place = false, aliased = false, windowed = false, velocities = velocities)
             fields = map(start -> (f = CenterField(grid); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
+            # a field whose array has another type than the others
+            windowed && (fields = Base.setindex(fields, CenterField(grid; indices = (1:Nx, 1:Ny, :)), 1))
             requests = ntuple(6) do n
                 request = (fields[n], Val(n), scheme, velocities[n])
                 return in_place ? request : (request..., RK3RHS(aliased ? fields[n] : starts[n], tendencies[n], Δt))
@@ -1021,6 +1023,8 @@ for arch in arches
         try
             fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
             compare(marked = 3)                                   # the second one twice in a column
+            together(true)
+            @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
             fall_fast_at!((1, 1, 1, 1))                           # only through the ground
             compare(marked = 1)
             fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
@@ -1032,8 +1036,17 @@ for arch in arches
             # new speeds between two solves, as from `set!` between two steps
             fall_fast_at!((1, 2, 2, 5))
             compare(marked = 1)
+            compare(marked = 1, windowed = true)
             wind[1, 2, 5] = 2
             compare(marked = 6)                                   # the column (1, 2) in all five
+            # Without diffusion at a face, the velocity decides the sign of an entry, and that the sign of a zero in the solution
+            fall_fast_at!()
+            parent(wind) .= FT(-0.1)
+            foreach(I -> closure_fields.Kᶜ[I...] = 0, ((3, 1, 4), (5, 3, Nz)))
+            foreach((starts..., tendencies...)) do f
+                parent(f)[:, :, 1:2:end] .= -zero(FT)
+            end
+            compare(marked = 10)
             # the second solve would read what the first one has written, so nothing changes for these
             compare(marked = nothing, aliased = true)
             compare(marked = nothing, in_place = true)

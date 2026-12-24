@@ -4116,7 +4116,7 @@ slow_vertical_forcing_launches(substepper, model, Δτ) =
      slow_vertical_momentum_tendency_launch(substepper, model, Δτ))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 What the start of a stage does for the vertical momentum alone, as launches in their order: the dry mass fraction, the slow tendency
 of ρw, and the initial (ρw)′. A thread that computes the tendency of ρw holds most of what they read, and computes the rest. So a

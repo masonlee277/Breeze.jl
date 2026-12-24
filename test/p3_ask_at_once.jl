@@ -54,7 +54,8 @@ function plant_cells!(rng, model, start, now, G, FT)
 end
 
 # The questions of `ask_at_once` one after the other, as the kernel asks them without it
-function ask_one_by_one(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+function ask_one_by_one(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ_field, temperature, stage, G)
+    ρ, T, qᵛ = ρ_field[i, j, k], temperature[i, j, k], μ.qᵛ[i, j, k]
     PPP.p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G) && return true
     is_clear = T <= PPP.p3_ice_temperature_gate(p3.process_rates) ||
                first(PPP.p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G))
@@ -66,13 +67,13 @@ function ask_together(args...)
     return needs_ice || answers
 end
 
-function answers(ask, model, stage, G)
+function answers(ask, model, stage, G, lines...)
     (; grid, formulation, dynamics, temperature, thermodynamic_constants) = model
     p3 = PPP.warm_only_p3(model.microphysics)
     μ = PPP.p3_warm_microphysical_fields(model.microphysics, model.microphysical_fields)
     ρ = AM.total_density(dynamics)
     return map(CartesianIndices(size(grid))) do cell
-        ask(Tuple(cell)..., grid, p3, μ, formulation, dynamics, thermodynamic_constants, ρ[cell], temperature[cell], μ.qᵛ[cell], stage, G)
+        ask(Tuple(cell)..., grid, p3, μ, formulation, dynamics, thermodynamic_constants, ρ, temperature, stage, G, lines...)
     end
 end
 
@@ -86,8 +87,40 @@ end
         @test count(==(true), today) > 100
         @test all(is_clear -> count(answer -> answer !== true && answer[1] == is_clear, today) > 100, (true, false))
 
+        # Stages that start from what is there now, without or with the memory of the start, and tendencies held apart
+        apart = map(field -> set!(similar(field), 2 .* interior(field)), G)
+        for other in (AM.StageStart(stage.initial, stage.current, false, stage.Δt), AM.StageStart(nothing, stage.current, false, stage.Δt),
+                      AM.StageStart(stage.initial, stage.current, true, stage.Δt, apart))
+            @test all(answers(ask_one_by_one, model, other, G) .=== answers(ask_together, model, other, G))
+        end
+
         # A stage that begins with what is there now gives other answers
         present = AM.StageStart(stage.current, stage.current, true, stage.Δt)
         @test count(today .!== answers(ask_together, model, present, G)) > 100
     end
+end
+
+# Takes the water that is there now, and its tendencies, out of every second line. Returns the words that say which lines still have some
+function dry_lines!(stage, G)
+    lines = zeros(UInt32, 1, 1, 16)
+    for j in 1:16, k in 1:8
+        if isodd(j + k)
+            lines[1, 1, j] |= UInt32(1) << (k - 1)
+        else
+            foreach(name -> (interior(stage.current[name])[:, j, k] .= 0; interior(G[name])[:, j, k] .= -0.0), map(PPP.name_of, PPP.WATER))
+        end
+    end
+    return lines
+end
+
+@testset "A line without water asks only what the stage starts from [$FT, from the start of the step: $from_initial]" for FT in all_float_types(), from_initial in (true, false)
+    model, stage, G = storm_and_stage(FT, MersenneTwister(164))
+    lines = dry_lines!(stage, G)
+    stage = AM.StageStart(stage.initial, stage.current, from_initial, stage.Δt)
+    today = answers(ask_one_by_one, model, stage, G)
+    @test all(today .=== answers(ask_together, model, stage, G, lines))
+    @test count(today .!== answers(ask_together, model, stage, G, zero(lines))) > 100       # with all lines called dry
+    # What was there at the start matters if the stage starts from it, and otherwise nobody asks
+    nothing_begun = AM.StageStart(map(zero ∘ interior, stage.initial), stage.current, from_initial, stage.Δt)
+    @test (count(today .!== answers(ask_together, model, nothing_begun, G, lines)) > 100) == from_initial
 end

@@ -1,4 +1,5 @@
 using Oceananigans.AbstractOperations: KernelFunctionOperation
+using Oceananigans.Advection: is_set, line_index, lines_reached_by_any!, tracer_lines
 using Oceananigans.Fields: Center, ZeroField
 using Oceananigans.Grids: inactive_cell
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
@@ -286,17 +287,10 @@ end
 @inline Base.getindex(loaded::LoadedValue, i, j, k) = loaded.value
 
 @inline name_of(::Val{name}) where name = name
-@inline named(names, values) = NamedTuple{map(name_of, names)}(values)
-@inline loaded_values(i, j, k, fields, names) =
-    merge(fields, named(names, map(name -> LoadedValue(@inbounds getproperty(fields, name_of(name))[i, j, k]), names)))
-
-# The values that the stage starts from. Those of `current` are the same, except for the fields `now`, whose present values are wanted, too
-@inline function loaded_values(i, j, k, stage::AM.StageStart, names, now)
-    begun = named(names, map(name -> LoadedValue(AM.stage_start_value(i, j, k, stage, name)), names))
-    present = map(name -> LoadedValue(@inbounds getproperty(stage.current, name_of(name))[i, j, k]), now)
-    current = merge(stage.current, begun, named(now, present))
-    return AM.StageStart(merge_start(stage.initial, begun), current, stage.from_initial, stage.Δt, stage.separate_tendencies)
-end
+@inline as_fields(names, values) = NamedTuple{map(name_of, names)}(map(LoadedValue, values))
+@inline loaded(i, j, k, fields, names) = map(name -> @inbounds(getproperty(fields, name_of(name))[i, j, k]), names)
+@inline loaded_at_start(i, j, k, stage, names) = map(name -> AM.stage_start_value(i, j, k, stage, name), names)
+@inline zeros_of(names, FT) = map(name -> zero(FT), names)
 
 @inline merge_start(initial, begun) = merge(initial, begun)
 @inline merge_start(::Nothing, begun) = nothing
@@ -305,19 +299,43 @@ const LIQUID = (Val(:ρqᶜˡ), Val(:ρqʳ))
 const WATER = (Val(:ρqⁱ), Val(:ρqʷⁱ), LIQUID..., Val(:ρnʳ), Val(:ρnⁱ))
 const VAPOR = (Val(:ρqᵛ),)
 
+# `lines` are the words of `lines_reached_by_any!` for all of `WATER`: without a cell's bit nothing of it is there now, and nothing comes.
+# The stage may start from a time when there was some
+@inline may_have_water(::Nothing, i, j, k) = true
+@inline may_have_water(lines, i, j, k) = is_set(lines, k, line_index(i), j)
+
+@inline dry_at_start(i, j, k, ::Nothing, from_initial, FT) = zeros_of(WATER, FT)
+@inline dry_at_start(i, j, k, initial, from_initial, FT) = from_initial ? loaded(i, j, k, initial, WATER) : zeros_of(WATER, FT)
+
 # Each question about a cell waits for the arrays that it loads, and the next one begins after the answer. A cell without ice gets to nearly
 # all of them, so it loads their arrays together, and the same functions read the values. Returns whether the cell needs the rates of ice, or
-# else whether it only has numbers without mass to relax, and what the stage leaves of these numbers.
+# else whether it only has numbers without mass to relax, and what the stage leaves of these numbers. For `lines` see `may_have_water`.
 #
 # Only where the interval of the stage is known, and for the scheme whose warm cells ask nothing else (`asks_at_once`).
-@inline function ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
-    FT = typeof(ρ)
-    @inbounds has_ice = (μ.ρqⁱ[i, j, k] != 0) | (μ.ρqʷⁱ[i, j, k] != 0)
+@inline function ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ_field, temperature_field, stage, G, lines = nothing)
+    FT = eltype(grid)
+    # The line is asked together with the ice: asked before it, it would be one more wait for each line with water
+    is_wet = may_have_water(lines, i, j, k)
+    @inbounds has_ice = is_wet & ((μ.ρqⁱ[i, j, k] != 0) | (μ.ρqʷⁱ[i, j, k] != 0))
     has_ice && return true, false, zero(FT), zero(FT)
 
-    μ = merge(loaded_values(i, j, k, μ, LIQUID), (; ρqⁱ = ZeroField(FT), ρqʷⁱ = ZeroField(FT)))
-    G = loaded_values(i, j, k, G, WATER)
-    stage = loaded_values(i, j, k, stage, (WATER..., VAPOR...), VAPOR)
+    # A cell with ice needs none of these. Loaded before the question, each warp with nothing but ice would load two arrays for nothing
+    @inbounds ρ, T, qᵛ = ρ_field[i, j, k], temperature_field[i, j, k], μ.qᵛ[i, j, k]
+    if is_wet
+        liquid, tendencies = loaded(i, j, k, μ, LIQUID), loaded(i, j, k, G, WATER)
+        water_at_start = loaded_at_start(i, j, k, stage, WATER)
+    else
+        liquid, tendencies = zeros_of(LIQUID, FT), zeros_of(WATER, FT)
+        water_at_start = dry_at_start(i, j, k, stage.initial, stage.from_initial, FT)
+    end
+    vapor_at_start, vapor = loaded_at_start(i, j, k, stage, VAPOR), loaded(i, j, k, stage.current, VAPOR)
+
+    μ = merge(μ, as_fields(LIQUID, liquid), (; ρqⁱ = ZeroField(FT), ρqʷⁱ = ZeroField(FT)))
+    G = merge(G, as_fields(WATER, tendencies))
+    # Nobody behind this asks for the present water of the stage, so `current` gets what the stage starts from, too
+    begun = as_fields((WATER..., VAPOR...), (water_at_start..., vapor_at_start...))
+    stage = AM.StageStart(merge_start(stage.initial, begun), merge(stage.current, begun, as_fields(VAPOR, vapor)),
+                          stage.from_initial, stage.Δt, stage.separate_tendencies)
 
     rain_number = AM.stage_remainder(i, j, k, G.ρnʳ, stage, Val(:ρnʳ))
     ice_number = AM.stage_remainder(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ))
@@ -330,6 +348,16 @@ end
 # Off unless `F199` is in the environment variable `AEOLUS_INFRA_ENABLE`
 asks_at_once(p3, stage) = switched_on("F199") && isnothing(p3.aerosol) && p3.condensation isa GridMeanCondensation &&
                           AM.stage_interval_is_known(stage)
+
+# The words of the lines that `ask_at_once` asks, or `nothing`. They come from the mass fractions, and the kernels read densities. A density
+# above the leftovers has a fraction that isn't zero, so the smaller ones have to be cleared. Off unless `F164` is in `AEOLUS_INFRA_ENABLE`
+function lines_with_water(p3, model)
+    switched_on("F164") && AM.should_flush_p3_subfloor(p3) && clears_leftovers() || return nothing
+    names = map(name_of, WATER)
+    lines = map(name -> tracer_lines(model.advection[name]), names)
+    fractions = map(name -> model.microphysical_fields[AM.specific_field_name(name)], names)
+    return lines_reached_by_any!(lines, fractions, model.grid)
+end
 
 @inline pack_warp_coord(x_warp, j, k) = (x_warp % UInt32) | (((j - 1) % UInt32) << 10) | (((k - 1) % UInt32) << 21)
 
@@ -357,8 +385,8 @@ end
 end
 
 # The warps of a workgroup, one for each of its `rows` along y, list themselves `together` (`list_active_warps!`), or each for itself.
-# With `at_once`, a cell asks all its questions before that (`ask_at_once`)
-@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together}, ::Val{at_once},
+# With `at_once`, a cell asks all its questions before that (`ask_at_once`, also for `lines`)
+@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together}, ::Val{at_once}, lines,
                                                      G, stage, μ, formulation, dynamics, grid, constants, p3,
                                                      ρ_field, temperature_field, velocities, condensation_fields) where {rows, together, at_once}
     i, j, k = @index(Global, NTuple)
@@ -375,15 +403,15 @@ end
     rain_number = zero(FT)
     ice_number = zero(FT)
     if in_bounds
-        @inbounds begin
-            ρ = ρ_field[i, j, k]
-            T = temperature_field[i, j, k]
-            qᵛ = μ.qᵛ[i, j, k]
-        end
         if at_once
             needs_ice, is_clear, rain_number, ice_number =
-                ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+                ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ_field, temperature_field, stage, G, lines)
         else
+            @inbounds begin
+                ρ = ρ_field[i, j, k]
+                T = temperature_field[i, j, k]
+                qᵛ = μ.qᵛ[i, j, k]
+            end
             needs_ice = p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
         end
     end
@@ -1177,6 +1205,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
                                                              StaticSize((padded_x_size, grid.Ny, grid.Nz)))
             warm_loop!(convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
                                                 Val(rows), Val(!switched_off("F77")), Val(at_once),
+                                                at_once ? lines_with_water(p3, model) : nothing,
                                                 warm_tendencies, warm_stage, warm_fields,
                                                 model.formulation, model.dynamics, grid,
                                                 model.thermodynamic_constants, warm_only_p3(p3), ρ_field,

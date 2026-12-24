@@ -1769,8 +1769,16 @@ end
 
 @inline apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ, ρᵈ, ::Nothing) = @inbounds Gρᵡ[i, j, k]
 
+# Does the start of a stage leave out these fluxes, and the store of the tendency, where neither face has an implicit velocity? They are
+# zero there, and those are nearly all cells of a storm. Listing `F203` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts turns it on.
+leaves_out_absent_base_fluxes() = false
+
 @inline function apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ, ρᵈ, base::Tuple)
     scheme, td, W = base
+    if leaves_out_absent_base_fluxes() && AtmosphereModels.allow_sparse_branches(eltype(grid))
+        may_be_implicit = map(|, advection_may_be_implicit(i, j, k, grid, (W,), (td,)), advection_may_be_implicit(i, j, k + 1, grid, (W,), (td,)))
+        only(may_be_implicit) || return @inbounds Gρᵡ[i, j, k]
+    end
     G = @inbounds Gρᵡ[i, j, k] - V⁻¹ᶜᶜᶜ(i, j, k, grid) *
         δzᵃᵃᶜ(i, j, k, grid, implicit_advective_base_flux, scheme, td, W, ρθ, ρᵈ)
     @inbounds Gρᵡ[i, j, k] = G

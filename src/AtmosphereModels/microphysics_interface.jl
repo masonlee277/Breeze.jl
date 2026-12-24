@@ -300,6 +300,16 @@ override this method directly to compute the bundle once per cell.
 compute_microphysical_tendencies!(model) =
     compute_microphysical_tendencies!(model.microphysics, model)
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether [`compute_microphysical_tendencies!`](@ref) neither reads nor writes the tendency of the
+thermodynamic density. Only then may it run before that tendency is computed, which overwrites
+what is there. Defaults to `false`, so a scheme that says nothing runs after it.
+"""
+leaves_thermodynamic_tendency_alone(microphysics) = false
+leaves_thermodynamic_tendency_alone(::Nothing) = true
+
 #####
 ##### The stage that the tendencies being built will be applied over
 #####

@@ -967,6 +967,98 @@ for arch in arches
     # sweep while overwriting `(ρw)′` in place. With `damp_vertical=true` (`dˢ⁻ ≠ 0`), `∂z²(ρw)′`
     # reads `(ρw)′` at faces k−1, k, k+1, so the fused sweep must keep prior `(ρw)′` values in
     # registers to match an explicit operator assembly + `solve!` and satisfy `A * (ρw)′ = rhs`.
+    # A processor has no local memory for the sweeps. Here it gets some, in groups of one column
+    @testset "One sweep for tracers that differ in their fall [$(arch), $(FT)]" for FT in (arch isa CPU ? as_test_float_types(arch) : ())
+        Nx, Ny, Nz = 6, 4, 9
+        grid = RectilinearGrid(arch, FT; size=(Nx, Ny, Nz), halo=(3, 3, 3), x=(0, 120), y=(0, 80), z=(0, 180), topology=(Periodic, Periodic, Bounded))
+        Δt = FT(8)
+        clock = Clock{FT}(time = zero(FT))
+        solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
+        some_field(from, to) = (f = CenterField(grid); parent(f) .= from .+ (to - from) .* rand.(FT); f)
+        names = (:c1, :c2, :c3, :c4, :c5, :ρe)
+        closure = TKEBasedTurbulenceClosure(FT)
+        closure_fields = build_closure_fields(grid, clock, names, NamedTuple(), closure)
+        foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
+        density = StageEndDensity(some_field(FT(1), FT(1.1)), some_field(FT(1), FT(1.1)), some_field(FT(1), FT(1.1)))
+
+        # The limit is 0.3 * 20 m / 8 s = 0.75 m/s. The wind stays below it, and four tracers fall faster in a few cells
+        limit = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.3))
+        limit.Δt[] = Δt
+        scheme = implicit_step_scheme(WENO(FT; order=5, time_discretization=limit))
+        wind = ZFaceField(grid)
+        parent(wind) .= FT(0.2) .* (rand.(FT) .- FT(0.5))
+        falls = ntuple(_ -> ZFaceField(grid), 4)
+        falling(w) = (; w = OutflowEnabledVelocity(SumOfArrays{2}(wind, w)))
+        velocities = ((; w = wind), map(falling, falls)..., (; w = wind))
+        function fall_fast_at!(places...)
+            foreach(w -> parent(w) .= 0, falls)
+            foreach(((n, i, j, k),) -> falls[n][i, j, k] = -3, places)
+        end
+
+        starts, tendencies = ntuple(_ -> some_field(FT(-1), FT(2)), 6), ntuple(_ -> some_field(FT(-0.1), FT(0.1)), 6)
+        function solutions(; in_place = false, aliased = false, windowed = false, velocities = velocities)
+            fields = map(start -> (f = CenterField(grid); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
+            # a field whose array has another type than the others
+            windowed && (fields = Base.setindex(fields, CenterField(grid; indices = (1:Nx, 1:Ny, :)), 1))
+            requests = ntuple(6) do n
+                request = (fields[n], Val(n), scheme, velocities[n])
+                return in_place ? request : (request..., RK3RHS(aliased ? fields[n] : starts[n], tendencies[n], Δt))
+            end
+            scratch = ntuple(_ -> fill!(similar(solver.t), 7), 4)
+            Base.invokelatest(implicit_steps_in_place!, requests, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, density)
+            return map(f -> Array(interior(f)), fields), first(scratch)
+        end
+        same_bits(a, b) = all(map((x, y) -> all(isequal.(x, y)), a, b))      # NaN equals NaN, and 0 isn't -0
+
+        equations = Breeze.CompressibleEquations
+        @eval Oceananigans.Solvers column_scratch_width(::CPU, grid, slots, Nz = size(grid, 3)) = 1
+        together(on) = @eval equations shares_sweep_without_advection() = $on
+        function compare(; marked, options...)
+            together(false); today, _ = solutions(; options...)
+            together(true); new, marks = solutions(; options...)
+            @test same_bits(new, today)
+            # `nothing`: no marks were made
+            @test isnothing(marked) ? all(==(7), marks) : (count(==(1), marks[:, :, 1:5]), count(==(0), marks[:, :, 1:5])) == (marked, 5Nx * Ny - marked)
+        end
+        try
+            fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
+            compare(marked = 3)                                   # the second one twice in a column
+            together(true)
+            @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
+            fall_fast_at!((1, 1, 1, 1))                           # only through the ground
+            compare(marked = 1)
+            fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
+            compare(marked = 1)
+            fall_fast_at!()
+            compare(marked = 0)
+            falls[3][3, 3, 3] = NaN
+            compare(marked = 1)
+            # new speeds between two solves, as from `set!` between two steps
+            fall_fast_at!((1, 2, 2, 5))
+            compare(marked = 1)
+            compare(marked = 1, windowed = true)
+            wind[1, 2, 5] = 2
+            compare(marked = 6)                                   # the column (1, 2) in all five
+            # Without diffusion at a face, the velocity decides the sign of an entry, and that the sign of a zero in the solution
+            fall_fast_at!()
+            parent(wind) .= FT(-0.1)
+            foreach(I -> closure_fields.Kᶜ[I...] = 0, ((3, 1, 4), (5, 3, Nz)))
+            foreach((starts..., tendencies...)) do f
+                parent(f)[:, :, 1:2:end] .= -zero(FT)
+            end
+            compare(marked = 10)
+            # the second solve would read what the first one has written, so nothing changes for these
+            compare(marked = nothing, aliased = true)
+            compare(marked = nothing, in_place = true)
+            # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
+            @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
+        finally
+            together(false)
+            Base.delete_method(which(Oceananigans.Solvers.column_scratch_width, Tuple{CPU, Any, Any, Any}))
+            Base.delete_method(which(Oceananigans.Solvers.column_scratch_width, Tuple{CPU, Any, Any}))
+        end
+    end
+
     @testset "Fused vertical solve matches explicit RHS + solve [$(arch), $(FT)]" for FT in as_test_float_types(arch)
         old_FT = Oceananigans.defaults.FloatType
         Oceananigans.defaults.FloatType = FT

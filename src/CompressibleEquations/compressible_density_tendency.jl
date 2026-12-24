@@ -38,17 +38,20 @@ AtmosphereModels.vertical_momentum_tendency_launches(model::HeightCompressibleMo
     tuple(AtmosphereModels.momentum_tendency_launch(model, Gρw, Val(3), model.velocities.w, :xyz,
                                                     _compute_z_momentum_and_density_tendency!,
                                                     _complete_z_momentum_and_density_tendency!,
-                                                    w_args, model.timestepper.Gⁿ.ρᵈ,
-                                                    AtmosphereModels.advecting_momentum(model)))
+                                                    w_args, model.timestepper.Gⁿ.ρᵈ))
 
-@kernel function _compute_z_momentum_and_density_tendency!(Gρw, grid, w_args, Gρ, momentum)
+# The advecting momentum is the sixth of the arguments that the tendencies of all momenta take (`compute_momentum_tendencies!`). Given
+# once more, it would be another pointer to the compiler, which would load the same numbers twice.
+@kernel function _compute_z_momentum_and_density_tendency!(Gρw, grid, w_args, Gρ)
     i, j, k = @index(Global, NTuple)
+    momentum = w_args[6]
     @inbounds Gρw[i, j, k] = AtmosphereModels.z_momentum_tendency(i, j, k, grid, w_args...)
     @inbounds Gρ[i, j, k]  = - divᶜᶜᶜ(i, j, k, grid, momentum.ρu, momentum.ρv, momentum.ρw)
 end
 
-@kernel function _complete_z_momentum_and_density_tendency!(Gρw, grid, w_args, Gρ, momentum)
+@kernel function _complete_z_momentum_and_density_tendency!(Gρw, grid, w_args, Gρ)
     i, j, k = @index(Global, NTuple)
+    momentum = w_args[6]
     @inbounds Gρw[i, j, k] = AtmosphereModels.z_momentum_tendency(i, j, k, grid, w_args..., Gρw[i, j, k])
     @inbounds Gρ[i, j, k]  = - divᶜᶜᶜ(i, j, k, grid, momentum.ρu, momentum.ρv, momentum.ρw)
 end

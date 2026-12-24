@@ -8,12 +8,12 @@
 using Oceananigans.Advection: implicit_vertical_velocityᶜᶜᶜ
 using Oceananigans.Architectures: CPU, GPU
 using Oceananigans.DistributedComputations: Distributed
-using Oceananigans.Grids: AbstractGrid, RectilinearGrid, ZFlatGrid, TwoSided, Closed, peripheral_node, topology
+using Oceananigans.Grids: AbstractGrid, Periodic, RectilinearGrid, ZFlatGrid, TwoSided, Closed, peripheral_node, topology
 using Oceananigans.Operators: Δz⁻¹, V⁻¹
 using Oceananigans.Solvers: AsksOnceAColumn, BatchedTridiagonalSolver, LoadLevels, float_eltype, get_coefficient, load_arguments, load_spacings, masked_multiply,
                             solve_columns_locally!
 using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, getclosure, ivd_diffusivity
-using Oceananigans.Utils: as_from_memory
+using Oceananigans.Utils: as_from_memory, reciprocal
 
 const NativeArchitecture = Union{CPU, GPU, Distributed{<:Union{CPU, GPU}}}
 const NativeGrid = AbstractGrid{<:Any, <:Any, <:Any, <:Any, <:NativeArchitecture}
@@ -66,6 +66,22 @@ end
 @inline base_densityᶜᶜᶜ(i, j, k, grid, ρ::StageEndDensity) = @inbounds ρ.stage_entry_density[i, j, k]
 @inline base_densityᶜᶜᶜ(i, j, k, grid, ρ) = @inbounds ρ[i, j, k]
 
+"""
+$(TYPEDEF)
+
+An array of densities that whoever solves the columns has checked, with the halo cells at both ends: `Oceananigans.Utils.reciprocal` divides by
+them, and by the mean of two, without asking for their range.
+"""
+struct CheckedDensity{D}
+    density :: D
+end
+
+Adapt.@adapt_structure CheckedDensity
+
+@inline base_densityᶜᶜᶜ(i, j, k, grid, ρ::CheckedDensity) = @inbounds ρ.density[i, j, k]
+@inline inverse_density(ρ, value) = inv(value)
+@inline inverse_density(::CheckedDensity, value) = reciprocal(value)
+
 @inline cell_density_from_base(i, j, k, grid, ::Nothing, base_density) = one(grid)
 @inline cell_density_from_base(i, j, k, grid, ρ, base_density) = base_density
 
@@ -78,7 +94,7 @@ end
 end
 
 @inline inverse_cell_density(i, j, k, grid, ::Nothing, base_density) = one(grid)
-@inline inverse_cell_density(i, j, k, grid, ρ, base_density) = inv(base_density)
+@inline inverse_cell_density(i, j, k, grid, ρ, base_density) = inverse_density(ρ, base_density)
 
 @inline function inverse_cell_density(i, j, k, grid, ρ::StageEndDensity, base_density)
     @inbounds begin
@@ -112,7 +128,7 @@ end
 
 @inline function face_density_step(ρ, previous_base, i, j, k, grid)
     current_base = base_densityᶜᶜᶜ(i, j, k, grid, ρ)
-    inverse_face_density = inv(face_mean_density(grid, previous_base, current_base))
+    inverse_face_density = inverse_density(ρ, face_mean_density(grid, previous_base, current_base))
     return inverse_face_density, cell_density_from_base(i, j, k, grid, ρ, current_base), current_base
 end
 
@@ -120,7 +136,7 @@ end
 
 @inline function face_density_end(ρ, last_base, i, j, Nz, grid)
     above_base = base_densityᶜᶜᶜ(i, j, Nz + 1, grid, ρ)
-    return inv(face_mean_density(grid, last_base, above_base)), nothing, nothing
+    return inverse_density(ρ, face_mean_density(grid, last_base, above_base)), nothing, nothing
 end
 
 # Share one cursor when `operator.density === nothing` and run paired diffusion/advection cursors otherwise.
@@ -199,9 +215,17 @@ const UnmaskedOperator = DensityWeightedImplicitOperator{AsksOnceAColumn}
 @inline upper_entry(operator, upper, inverse_densities) = scale_upper(upper, inverse_densities)
 @inline upper_entry(::UnmaskedOperator, upper, (inverse_density, _)) = as_from_memory(upper * inverse_density)
 
-# The conductance of a face between two cells of the column, zero where the face is on or behind a boundary
-@inline inner_conductance(operator, conductance, i, j, k, grid, ℓx, ℓy) = conductance * !peripheral_node(i, j, k, grid, ℓx, ℓy, Face())
-@inline inner_conductance(::UnmaskedOperator, conductance, i, j, k, grid::RectilinearGrid, ::Center, ::Center) = as_from_memory(conductance)
+# Whether only the ends of a column can lie on or behind a boundary
+@inline is_inner_column(grid, ℓx, ℓy) = false
+@inline is_inner_column(grid::RectilinearGrid, ℓx, ℓy) =
+    (ℓx isa Center || topology(grid, 1) === Periodic) && (ℓy isa Center || topology(grid, 2) === Periodic)
+
+# Whether a face lies between two cells, for all faces of a column but its ends. Without masks that is known where the column is an inner one
+@inline is_inner_face(operator, i, j, k, grid, ℓx, ℓy) = !peripheral_node(i, j, k, grid, ℓx, ℓy, Face())
+@inline is_inner_face(::UnmaskedOperator, i, j, k, grid, ℓx, ℓy) = is_inner_column(grid, ℓx, ℓy) || !peripheral_node(i, j, k, grid, ℓx, ℓy, Face())
+
+@inline inner_conductance(operator, conductance, is_inner) = conductance * is_inner
+@inline inner_conductance(::UnmaskedOperator, conductance, is_inner) = as_from_memory(conductance * is_inner)
 
 @inline function row_diagonal(i, j, k, grid, ℓz, args, diffusive_diagonal, advective_diagonal, inverse_densities)
     clo, K, id, ℓx, ℓy, _, Δt, clk, fields, operator, _, _, top_bc, bottom_bc, immersed_bc, ϕ_bc = args
@@ -215,7 +239,7 @@ end
 
 @inline function center_diffusive_conductance(i, j, k, grid, clo, K, id, ℓx, ℓy, Δt, clk, fields, face_density, operator)
     diffusivity = total_ivd_diffusivity(i, j, k, grid, clo, K, id, ℓx, ℓy, Face(), clk, fields)
-    return inner_conductance(operator, Δt * diffusivity * Δz⁻¹(i, j, k, grid, ℓx, ℓy, Face()) * face_density, i, j, k, grid, ℓx, ℓy)
+    return inner_conductance(operator, Δt * diffusivity * Δz⁻¹(i, j, k, grid, ℓx, ℓy, Face()) * face_density, is_inner_face(operator, i, j, k, grid, ℓx, ℓy))
 end
 
 @inline center_advective_face_flux(i, j, k, grid, scheme, w, Δt, ℓx, ℓy, face_density) = (zero(grid), zero(grid), false, false)
@@ -365,13 +389,12 @@ end
 ##### Face-sliding column state machine: z-Face (`ρw`)
 #####
 
-@inline function face_level_step(i, j, k, grid, args, conductance_below, downward_flux_below, density_cursor)
+@inline function face_level_step(i, j, k, grid, args, conductance_below, downward_flux_below, density_cursor, active_face)
     clo, K, id, ℓx, ℓy, _, Δt, clk, fields, operator, w, ρ = args
     scheme = operator.scheme
     inverse_densities, cell_densities, next_density_cursor =
         step_density_pair(face_density_step, operator, clo, ρ, density_cursor, i, j, k, grid)
 
-    active_face = !peripheral_node(i, j, k, grid, ℓx, ℓy, Face())
     inverse_spacing = isnothing(clo) ? zero(grid) : Δz⁻¹(i, j, k, grid, ℓx, ℓy, Face())
     inverse_volume = scheme isa AIVA ? V⁻¹(i, j, k, grid, ℓx, ℓy, Face()) : zero(grid)
 
@@ -381,12 +404,11 @@ end
     bᵏ = row_diagonal(i, j, k, grid, Face(), args,
                       inverse_spacing * (conductance_above + conductance_below) * active_face,
                       inverse_volume * (upward_flux - downward_flux_below) * active_face, inverse_densities)
-    next_upper_numerator = upper_flux(operator.density, -conductance_above * inverse_spacing * active_face,
-                                      downward_flux * inverse_volume * active_face)
+    next_upper_numerator = upper_term(operator, -conductance_above * inverse_spacing * active_face, downward_flux * inverse_volume * active_face)
     next_diffusion_state = isnothing(clo) ? nothing : conductance_above
     next_advection_state = scheme isa AIVA ? (upward_flux, downward_flux) : nothing
     next_state = (next_upper_numerator, next_diffusion_state, next_advection_state, inverse_densities, next_density_cursor)
-    return bᵏ, inverse_densities, inverse_spacing, inverse_volume, active_face, next_state
+    return bᵏ, inverse_densities, inverse_spacing, inverse_volume, next_state
 end
 
 @inline function init_density_weighted_column(i, j, grid, Nz, ::Face, args)
@@ -404,10 +426,11 @@ end
         downward_flux_below = zero(grid)
     end
 
-    b¹, _, _, _, _, state = face_level_step(i, j, 1, grid, args, conductance_below, downward_flux_below, initial_cursor)
+    active_face = !peripheral_node(i, j, 1, grid, ℓx, ℓy, Face())
+    b¹, _, _, _, state = face_level_step(i, j, 1, grid, args, conductance_below, downward_flux_below, initial_cursor, active_face)
     if Nz == 1
         top_inverse_densities, _, _ = step_density_pair(face_density_end, operator, clo, ρ, state[5], i, j, 1, grid)
-        cᴺ = scale_upper(state[1], top_inverse_densities)
+        cᴺ = upper_entry(operator, state[1], top_inverse_densities)
     else
         cᴺ = zero(grid)
     end
@@ -415,7 +438,7 @@ end
 end
 
 @inline function advance_density_weighted_column(i, j, k, grid, ::Face, args, state)
-    clo, _, _, _, _, _, _, _, _, operator = args
+    clo, _, _, ℓx, ℓy, _, _, _, _, operator = args
     scheme = operator.scheme
     upper_numerator, diffusion_state, advection_state, previous_inverse_densities, density_cursor = state
 
@@ -423,11 +446,12 @@ end
     upward_flux_below = scheme isa AIVA ? advection_state[1] : zero(grid)
     downward_flux_below = scheme isa AIVA ? advection_state[2] : zero(grid)
 
-    bᵏ, inverse_densities, inverse_spacing, inverse_volume, active_face, next_state =
-        face_level_step(i, j, k, grid, args, conductance_below, downward_flux_below, density_cursor)
-    cᵏ⁻¹ = scale_upper(upper_numerator, inverse_densities)
-    aᵏ⁻¹ = combine_flux(operator.density, -conductance_below * inverse_spacing * active_face,
-                        -upward_flux_below * inverse_volume * active_face, previous_inverse_densities)
+    active_face = is_inner_face(operator, i, j, k, grid, ℓx, ℓy)
+    bᵏ, inverse_densities, inverse_spacing, inverse_volume, next_state =
+        face_level_step(i, j, k, grid, args, conductance_below, downward_flux_below, density_cursor, active_face)
+    cᵏ⁻¹ = upper_entry(operator, upper_numerator, inverse_densities)
+    aᵏ⁻¹ = row_entry(operator, -conductance_below * inverse_spacing * active_face,
+                     -upward_flux_below * inverse_volume * active_face, previous_inverse_densities)
     return cᵏ⁻¹, bᵏ, aᵏ⁻¹, next_state
 end
 
@@ -435,7 +459,7 @@ end
     clo, _, _, _, _, _, _, _, _, operator, _, ρ = args
     cᴺ⁻¹, bᴺ, aᴺ⁻¹, next_state = advance_density_weighted_column(i, j, Nz, grid, Face(), args, state)
     top_inverse_densities, _, _ = step_density_pair(face_density_end, operator, clo, ρ, next_state[5], i, j, Nz, grid)
-    cᴺ = scale_upper(next_state[1], top_inverse_densities)
+    cᴺ = upper_entry(operator, next_state[1], top_inverse_densities)
     return cᴺ⁻¹, bᴺ, aᴺ⁻¹, cᴺ
 end
 

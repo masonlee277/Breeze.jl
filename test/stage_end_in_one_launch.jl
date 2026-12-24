@@ -190,3 +190,27 @@ end
         @test !with_four_launches(() -> sums_so(moist_bubble(topology)))
     end
 end
+
+@testset "A stage starts from a difference that nobody stores" begin
+    # The outermost corner halos of v aren't finite between walls, whatever is switched on: a NaN has to be where it was.
+    same_values(a, b) = all(map((x, y) -> all(isequal.(x, y)), a, b))
+    finite_inside(model) = all(f -> all(isfinite, interior(f)), Oceananigans.prognostic_fields(model))
+    without(f, what) = withenv(f, "AEOLUS_INFRA_DISABLE" => what)
+    deferred(model, no_rewind) = (s = model.timestepper.substepper; start = Base.invokelatest(known_start, model, nothing, no_rewind);
+                                  CompressibleEquations.starts_from_difference(start, nothing, model.timestepper.U⁰, s.momentum_perturbation))
+    for topology in ((Periodic, Periodic, Bounded), (Bounded, Periodic, Bounded)), substeps in (1, 2, 3, 6)
+        model = moist_bubble(topology; substeps)
+        @test deferred(model, Val(false)) && !deferred(model, Val(true)) && !without(() -> deferred(model, Val(false)), "F142")
+        s = model.timestepper.substepper
+        # A store in another type of number rounds the difference, so it has to stay
+        other = FT === Float32 ? Float64 : Float32
+        stored = (u = XFaceField(model.grid, other), v = YFaceField(model.grid, other), w = nothing)
+        @test !CompressibleEquations.starts_from_difference(CompressibleEquations.KnownStart{false}(), nothing, model.timestepper.U⁰, stored)
+        forget!() = foreach(a -> fill!(parent(a), NaN), (s.momentum_perturbation.u, s.momentum_perturbation.v))
+        expected = without(() -> after_steps(moist_bubble(topology; substeps), 3), "F142,F133")
+        @test same_values([(forget!(); after_steps(model, 1)) for _ in 1:3][end], expected)
+        @test finite_inside(model)
+        @test same_values(without(() -> after_steps(moist_bubble(topology; substeps), 3), "F133"), expected)
+        @test same_values(without(() -> after_steps(moist_bubble(topology; substeps), 3), "F142"), expected)
+    end
+end

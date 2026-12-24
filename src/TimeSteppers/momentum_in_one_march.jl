@@ -11,7 +11,7 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, Centered, excee
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: Bounded, Periodic, XYRegularRG, topology
 using Oceananigans.Operators: Δz⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ
-using Oceananigans.Solvers: Solvers, march_columns!, marches_columns
+using Oceananigans.Solvers: can_march_columns, march_columns!, marches_columns
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.AtmosphereModels: DensityWeightedColumns, DensityWeightedImplicitOperator, DensityWeightedImplicitSolver, boundary_condition_args,
                                face_densities, prepare_cow_write!
@@ -39,6 +39,19 @@ end
 @inline without_implicit_advection(columns::DensityWeightedColumns) =
     DensityWeightedColumns(columns.f, columns.p, Base.setindex(columns.args, DensityWeightedImplicitOperator(nothing, columns.args[10].density), 10))
 
+# The solutions, the systems, and the arrays for the ratios and the velocities
+function march_of_momentum(model, Δt)
+    substepper, solver = model.timestepper.substepper, model.timestepper.implicit_solver
+    w, ρᵈ = advecting_state(model)
+    scheme = implicit_step_scheme(model.advection.momentum, continuity_density(model.dynamics))
+    columns = map(field -> implicit_step_column(field, nothing, scheme, (; w)), values(model.momentum))
+    closure, closure_fields = implicit_step_closures(model.closure, model.closure_fields)
+    shared = (; closure, closure_fields, Δt, model.clock, model_fields = fields(model), density = ρᵈ)
+    momentum, right_hand_sides, quotients = map(names -> map(field_data, values(names)), (model.momentum, borrowed_momentum(substepper), model.velocities))
+    systems = ColumnBatch(momentum, right_hand_sides, solver.parameters, implicit_step_arguments, shared, columns)
+    return momentum, systems, (; ratios = implicit_step_scratch(substepper, solver)[1:3], quotients)
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -47,34 +60,30 @@ anything but a copy, or somebody could read the momenta before their solve: with
 conditions with an implicit part, several regions or ranks, terrain, immersed boundaries, callbacks inside of a stage, or tendencies that are
 computed between the substeps and the solve. Listing `F192` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
 """
-function marches_momentum(model, callbacks)
+marches_momentum(model, callbacks) =
+    marches_columns(architecture(model.grid), model.grid) && is_autonomous_step(model, callbacks) && momentum_can_march(model)
+
+function momentum_can_march(model)
     (; grid, timestepper) = model
-    is_autonomous_step(model, callbacks) && marches_columns(architecture(grid), grid) || return false
-    scheme = AtmosphereModels.implicit_step_scheme(model.advection.momentum, continuity_density(model.dynamics)).scheme
-    return grid isa XYRegularRG && topology(grid) === (Periodic, Periodic, Bounded) &&
-           timestepper.implicit_solver isa DensityWeightedImplicitSolver && builds_scalar_tendencies_before_loop(timestepper) &&
-           ends_in_one_launch(timestepper.substepper, model) && !AtmosphereModels.needs_post_loop_velocities(model.closure) &&
-           !any(field -> needs_implicit_solver(field.boundary_conditions), prognostic_fields(model)) &&
-           scheme isa AdaptiveImplicitVerticalAdvection && averages_two_velocities(vertical_scheme(scheme))
+    grid isa XYRegularRG && topology(grid) === (Periodic, Periodic, Bounded) &&
+        timestepper.implicit_solver isa DensityWeightedImplicitSolver && builds_scalar_tendencies_before_loop(timestepper) &&
+        ends_in_one_launch(timestepper.substepper, model) && !AtmosphereModels.needs_post_loop_velocities(model.closure) &&
+        !any(field -> needs_implicit_solver(field.boundary_conditions), prognostic_fields(model)) || return false
+    (; scheme) = implicit_step_scheme(model.advection.momentum, continuity_density(model.dynamics))
+    scheme isa AdaptiveImplicitVerticalAdvection && averages_two_velocities(vertical_scheme(scheme)) || return false
+    momentum, systems, arrays = march_of_momentum(model, zero(eltype(grid)))
+    return can_march_columns(momentum, systems, grid; arrays...)
 end
 
-function march_momentum!(model, requests, implicit_solver, scratch, Δt, ρᵈ)
-    grid, density = model.grid, continuity_density(model.dynamics)
+function march_momentum!(model, Δt)
+    density = continuity_density(model.dynamics)
     # The velocities read the density of the cells beside them, and their own memory may still be shared with the velocity that advects
     fill_halo_regions!(density, boundary_condition_args(model)...)
     prepare_cow_write!(model.velocities.w)
 
-    closure, closure_fields = implicit_step_closures(model.closure, model.closure_fields)
-    shared = (; closure, closure_fields, Δt, model.clock, model_fields = fields(model), density = ρᵈ)
-    momentum = map(request -> field_data(first(request)), requests)
-    right_hand_sides = map(field_data, values(borrowed_momentum(model.timestepper.substepper)))
-    systems = ColumnBatch(momentum, right_hand_sides, implicit_solver.parameters, implicit_step_arguments, shared,
-                          map(request -> implicit_step_column(request...), requests))
-    _, _, (; scheme), (; w) = first(requests)
-
-    march_columns!(momentum, systems, grid; ratios = scratch[1:3], quotients = map(field_data, values(model.velocities)),
-                   divisors = face_densities, arguments = (density,), simpler = without_implicit_advection,
-                   differs = advection_of_momentum_may_be_implicit, question = (w, time_discretization(vertical_scheme(scheme)))) ||
-        error("the momenta are in borrowed fields, but their systems can't be solved in one march")
+    momentum, systems, arrays = march_of_momentum(model, Δt)
+    (; advection, w) = first(systems.specific)
+    march_columns!(momentum, systems, model.grid; arrays..., divisors = face_densities, arguments = (density,), simpler = without_implicit_advection,
+                   differs = advection_of_momentum_may_be_implicit, question = (w, time_discretization(vertical_scheme(advection.scheme))))
     return nothing
 end

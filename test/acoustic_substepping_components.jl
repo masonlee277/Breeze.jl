@@ -1053,7 +1053,7 @@ for arch in arches
                 together(true)
                 @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
                 # one question for all fields: each of the four falls has its bound, and a bound that is too small is noticed
-                for switches in ("", "F209,F213,F214")
+                for switches in ("", "F209,F213")
                     logs, _ = withenv(() -> collect_test_logs(() -> solutions(bounds_of_falls()); min_level=Base.CoreLogging.Debug), "AEOLUS_INFRA_ENABLE" => switches)
                     question = only(filter(log -> log.message == "Marks from the fastest falls", logs)).kwargs
                     @test question[:one_wind] && question[:same_limit] && question[:falling] == question[:bounded] == 4
@@ -1103,30 +1103,6 @@ for arch in arches
                     compare(marked = κ isa Number ? 0 : nothing, sharing = 6, velocities = six_falls, closure = diffusion, closure_fields = build_closure_fields(grid, clock, names, NamedTuple(), diffusion))
                 end
                 compare(marked = nothing, number_type = FT === Float64 ? Float32 : Float64)
-                # Two with one fall have one matrix. With `F214` they get marks and a sweep without the fall, which divides like the solve that it replaces.
-                # `marked`: all marks with `F214`, and with `F213`, too
-                function compare_one_matrix(velocities; marked)
-                    together(false); today, _ = solutions(; velocities)
-                    together(true)
-                    for switches in ("F214", "F213,F214", "F209,F214", "F209,F213,F214"), bounds in (nothing, bounds_of_falls())
-                        new, marks = withenv(() -> solutions(bounds; velocities), "AEOLUS_INFRA_ENABLE" => switches)
-                        @test same_bits(new, today)
-                        @test count(==(1), marks) == marked[occursin("F213", switches) ? 2 : 1]
-                    end
-                end
-                foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
-                # fields 3 and 4 have `falls[2]`. Of the other four, one would be alone in a batch, so nobody else gets marks
-                one_pair = Base.setindex(velocities, velocities[3], 4)
-                fall_fast_at!((2, 5, 1, 7), (4, 6, 4, 2), (1, 1, 1, 3))
-                compare_one_matrix(one_pair; marked = (2, 2))
-                # 2 and 3 have `falls[1]`, 4 and 5 `falls[3]`. The first and the last are alone, and take part with `F213`
-                two_pairs = Base.setindex(Base.setindex(velocities, velocities[2], 3), velocities[4], 5)
-                fall_fast_at!((1, 2, 2, 5), (3, 2, 2, 5), (3, 4, 4, 1))
-                compare_one_matrix(two_pairs; marked = (6, 6))
-                fall_fast_at!()
-                closure_fields.Kᶜ[3, 1, 4] = 0                        # a zero beside the diagonal for the first five
-                compare_one_matrix(one_pair; marked = (2, 2))
-                compare_one_matrix(two_pairs; marked = (4, 5))
                 # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
                 @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
             end

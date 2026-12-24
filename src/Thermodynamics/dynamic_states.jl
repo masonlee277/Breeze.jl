@@ -357,11 +357,16 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return the thermodynamic state `𝒰` with its temperature, for code that asks for it more than once: `temperature` solves for it once here, and
 not again. A compiler can't join two solves if they iterate. States with a closed form for their temperature stay as they are.
 """
-@inline with_known_temperature(𝒰::AbstractThermodynamicState, constants) = 𝒰
+@inline with_known_temperature(𝒰::AbstractThermodynamicState, constants) = first(with_known_temperature(𝒰, constants, nothing))
 
-@inline with_known_temperature(𝒰::LiquidIceDensityState, constants) =
-    LiquidIceDensityState(𝒰.potential_temperature, 𝒰.moisture_mass_fractions, 𝒰.standard_pressure, 𝒰.density,
-                          𝒰.temperature_solver, 𝒰.exner_exponent, temperature(𝒰, constants))
+# The same, and θ ∂T/∂θ of this solve if `sensitivity = Val(true)`, as `temperature_and_sensitivity` returns it
+@inline with_known_temperature(𝒰::AbstractThermodynamicState, constants, sensitivity) = 𝒰, nothing
+
+@inline function with_known_temperature(𝒰::LiquidIceDensityState, constants, sensitivity)
+    T, θ∂T∂θ = temperature_solution(𝒰, constants, sensitivity)
+    return LiquidIceDensityState(𝒰.potential_temperature, 𝒰.moisture_mass_fractions, 𝒰.standard_pressure, 𝒰.density,
+                                 𝒰.temperature_solver, 𝒰.exner_exponent, T), θ∂T∂θ
+end
 
 # (T, θ ∂T/∂θ) at fixed density and composition, the sensitivity of the returned T. Scaling by θ
 # keeps the uninitialized θ = 0 finite, with zero sensitivity.

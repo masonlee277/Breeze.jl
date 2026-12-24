@@ -5,7 +5,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: storage_of_visits
+using Breeze.AtmosphereModels: AtmosphereModels, storage_of_visits, tracers_of_one_sweep
 using Oceananigans
 using Oceananigans.Advection: BoundsPreservation, tracer_lines
 using Oceananigans.Utils: smooth_storage
@@ -46,7 +46,24 @@ end
     @test has(visited, advection.ρc.bounds.limiter) && has(visited, advection.ρd.bounds.limiter)
     @test has(visited, timestepper.Gⁿ.ρc) && !has(visited, timestepper.Gⁿ.ρd) && !has(visited, timestepper.Gⁿ.ρu)
     @test length(flatten(visited)) == 1 + 3 + 2 + 1
+    # The tendencies of some tracers can stay in plain memory
+    lines = merge(advection, (; ρc = pretend_lines(advection.ρc), ρd = pretend_lines(advection.ρd)))
+    apart = storage_of_visits(lines, dynamics, timestepper, (:ρd,))
+    @test has(apart, timestepper.Gⁿ.ρc) && !has(apart, timestepper.Gⁿ.ρd) && has(apart, advection.ρd.bounds.limiter)
     withenv("AEOLUS_INFRA_DISABLE" => "F156") do
         @test isempty(storage_of_visits(merge(advection, (; ρc = pretend_lines(advection.ρc))), dynamics, timestepper))
     end
+end
+
+# Speeds of fall by name: the two of ρa and ρb are the same object, ρc has one of its own, and ρv doesn't fall
+struct FourSpeeds end
+const COMMON_SPEED, OWN_SPEED = Ref(1), Ref(1)
+AtmosphereModels.sedimentation_velocity(::FourSpeeds, fields, ::Union{Val{:ρa}, Val{:ρb}}) = COMMON_SPEED
+AtmosphereModels.sedimentation_velocity(::FourSpeeds, fields, ::Val{:ρc}) = OWN_SPEED
+AtmosphereModels.sedimentation_velocity(::FourSpeeds, fields, ::Val{:ρv}) = nothing
+
+@testset "Tracers that fall at a speed of their own" begin
+    model = (; microphysics = FourSpeeds(), microphysical_fields = (;), advection = (; ρa = 1, ρb = 1, ρc = 1, ρv = 1))
+    @test withenv(() -> tracers_of_one_sweep(model), "AEOLUS_INFRA_ENABLE" => nothing) == ()
+    @test withenv(() -> tracers_of_one_sweep(model), "AEOLUS_INFRA_ENABLE" => "F11,F140p") == (:ρc,)
 end

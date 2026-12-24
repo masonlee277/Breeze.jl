@@ -86,6 +86,13 @@ end
         @test count(==(true), today) > 100
         @test all(is_clear -> count(answer -> answer !== true && answer[1] == is_clear, today) > 100, (true, false))
 
+        # Stages that start from what is there now, without or with the memory of the start, and tendencies held apart
+        apart = map(field -> set!(similar(field), 2 .* interior(field)), G)
+        for other in (AM.StageStart(stage.initial, stage.current, false, stage.Δt), AM.StageStart(nothing, stage.current, false, stage.Δt),
+                      AM.StageStart(stage.initial, stage.current, true, stage.Δt, apart))
+            @test all(answers(ask_one_by_one, model, other, G) .=== answers(ask_together, model, other, G))
+        end
+
         # A stage that begins with what is there now gives other answers
         present = AM.StageStart(stage.current, stage.current, true, stage.Δt)
         @test count(today .!== answers(ask_together, model, present, G)) > 100

@@ -459,8 +459,9 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     return nothing
 end
 
-# The most registers that a thread of this launch may take. `nothing` leaves it to the compiler, which goes from 64 to 80 if it had to spill
-const REGISTERS_OF_SEDIMENTATION_TENDENCY = nothing
+# The most registers that a thread of this launch may take. With the bounds of the falls it needs 72 for all that it holds. With 64 it has to spill,
+# and the compiler would then go on to 80, where fewer groups of 128 threads run beside each other on an H100
+const REGISTERS_OF_SEDIMENTATION_TENDENCY = 72
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

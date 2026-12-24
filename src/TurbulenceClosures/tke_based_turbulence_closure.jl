@@ -1080,7 +1080,7 @@ end
 
 # The most registers that a thread of the launch with two sweeps may take. `nothing` leaves it to the compiler, which goes from 64 to 80 if it
 # had to spill
-const REGISTERS_OF_TWO_SWEEPS = nothing
+const REGISTERS_OF_TWO_SWEEPS = 64
 
 # With the approximate saturation (F200) the launch asks for 64 itself. Timed on an H100 with 768x768x100 cells: 0.977 of the time that the
 # kernel takes without F200, and 1.070 if the launch says nothing. It gets 64 registers then, too, but other code, which loads 16 numbers on

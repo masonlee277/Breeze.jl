@@ -228,3 +228,10 @@ end
 @inline lines_without_condensate(microphysics, microphysical_fields) = nothing
 # The fields of the fall speeds, in the order of the numbers in `FastestFalls`
 fall_speeds(microphysics, microphysical_fields) = ()
+
+# The `FastestFalls` of the model with the fall speeds that it bounds, for the question which columns of the implicit solve have an
+# implicit fall. `nothing` without them. (`F210` switches it on)
+function bounds_of_falls(model)
+    falls = sedimentation_active_warps(model.microphysics, model.microphysical_fields)
+    return falls isa FastestFalls && Utils.switched_on("F210") ? (falls, fall_speeds(model.microphysics, model.microphysical_fields)) : nothing
+end

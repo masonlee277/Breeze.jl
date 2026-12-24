@@ -10,6 +10,7 @@ using Oceananigans.Utils: LineWords, SumOfArrays, launch!, pack_bounds, store_li
 const AM = Breeze.AtmosphereModels
 const TH = Breeze.Thermodynamics
 const ADV = Breeze.Advection
+const CE = Breeze.CompressibleEquations
 
 # A test-only scheme: one condensate, prescribed velocity, no phase changes/sources.
 struct SedimentationOnly{P, FT}
@@ -386,6 +387,20 @@ end
     @test count(c -> implicit(c...), cells) > 100
     @test count(c -> !question(falls)(c...), cells) > 1000
 
+    # The marks of the implicit solve have the same answers with the bounds (F210), also for a field that doesn't fall
+    falling(speeds) = (map(speed -> AM.OutflowEnabledVelocity(SumOfArrays{2}(w, speed)), speeds)..., w)
+    question_of_marks(asked, ws) = CE.question_of_marks(asked, ws, map(_ -> td, ws))
+    marks(asked, ws = falling(speeds)) = [CE.advection_may_be_implicit(c..., grid, question_of_marks(asked, ws)...) for c in cells]
+    @test last(question_of_marks((falls, speeds), falling(speeds))) == (Val(1), Val(2), Val(3), nothing)
+    @test marks((falls, speeds)) == marks(nothing)
+    @test marks((fastest_falls(grid, speeds; scale = 1/2), speeds)) != marks(nothing)
+    # where a bound decides, no speed is loaded: NaN in its place would be a yes
+    unknown = map(speed -> fill!(similar(speed), NaN), speeds)
+    @test count(!any, marks((falls, unknown), falling(unknown))) > 1000
+    # speeds without a bound, and fields in different winds
+    @test marks((falls, ())) == marks(nothing)
+    @test marks((falls, speeds), (falling(speeds)..., ice)) == marks(nothing, (falling(speeds)..., ice))
+
     # Numbers that are too small are noticed, and those of the fields before a change, too
     @test hidden(fastest_falls(grid, speeds; scale = 1/2)) > 0
     rain[64, 2, 1] = -50      # at the ground, where there is no wind, in the last cell of its line
@@ -422,4 +437,5 @@ end
     falls = fastest_falls(grid, speeds)
     @test all(question(falls)(i, 1, k) for i in 33:64, k in 4:5)
     @test hidden(falls) == 0
+    @test marks((falls, speeds)) == marks(nothing)
 end

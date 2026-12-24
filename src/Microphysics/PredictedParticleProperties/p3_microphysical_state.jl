@@ -360,12 +360,12 @@ const NO_CONDENSATE = (; qᶜˡ = 0, qʳ = 0, nʳ = 0, qⁱ = 0, nⁱ = 0, qᶠ 
                          wᶜˡ = -0.0, wʳ = -0.0, wⁿʳ = -0.0, wⁱ = -0.0, wⁿⁱ = -0.0)
 
 # What the diagnosis leaves behind for each line of 32 cells, in one word for each question: which of its fields hold nothing there
-# (F141), and how fast something falls there at most (F144). Without F144 a mask says in which warps something falls
+# (F141), and how fast something falls there at most (F144, F210). Without them a mask says in which warps something falls
 function p3_sedimentation_workspace(p3::P3, grid)
     p3_supports_sparse_warp_mask(grid) || return (;)
     arch = grid.architecture
     keeps_book = switched_on("F141") && supports_empty_lines(arch, grid)
-    bounds_falls = switched_on("F144") && sparse_warp_sedimentation() && supports_warp_maximum(child_architecture(arch))
+    bounds_falls = (switched_on("F144") || switched_on("F210")) && sparse_warp_sedimentation() && supports_warp_maximum(child_architecture(arch))
     number = keeps_book + bounds_falls
     words = number > 0 ? LineWords{number}(arch, grid) : nothing
 

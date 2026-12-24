@@ -182,7 +182,7 @@ function fused_scalar_substeps!(model, names, U⁰, velocities, implicit_solver,
 
     @apply_regionally scalar_implicit_steps!(implicit_requests, model.timestepper.substepper, implicit_solver,
                                              model.closure, model.closure_fields, model.clock, fields(model),
-                                             kernel_Δt, ρ)
+                                             kernel_Δt, ρ, AtmosphereModels.bounds_of_falls(model))
     return nothing
 end
 
@@ -208,9 +208,9 @@ function explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
 end
 
 function scalar_implicit_steps!(requests, substepper, implicit_solver, closure, closure_fields, clock, model_fields,
-                                Δt, density)
+                                Δt, density, falls)
     scratch = implicit_step_scratch(substepper, implicit_solver)
-    implicit_steps_in_place!(requests, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
+    implicit_steps_in_place!(requests, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density, falls)
     return nothing
 end
 

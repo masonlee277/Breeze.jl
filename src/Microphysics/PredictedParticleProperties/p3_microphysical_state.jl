@@ -358,7 +358,7 @@ end
 function p3_sedimentation_workspace(p3::P3, grid)
     if sparse_warp_sedimentation() && p3_supports_sparse_warp_mask(grid)
         lines = switched_on("F144") && supports_warp_maximum(child_architecture(grid.architecture))
-        return (; sedimentation_active_warps = lines ? AM.FastestFalls{3}(grid.architecture, grid, 5) :
+        return (; sedimentation_active_warps = lines ? AM.FastestFalls{3}(grid.architecture, grid) :
                                                        AM.allocate_warp_mask(grid.architecture, grid))
     end
     return (;)
@@ -1009,7 +1009,7 @@ end
 @inline function mark_p3_sedimentation_warps!(falls::AM.FastestFalls, i, j, k, grid, p3, result)
     speeds = (result.𝕎ᶜˡ, result.𝕎ʳ, result.𝕎ⁱ, result.𝕎ⁿʳ, result.𝕎ⁿⁱ)      # as in `fall_speeds`
     at_face(𝕎) = ifelse(k == 1, AM.bottom_sedimentation_velocity(p3.precipitation_boundary_condition, 𝕎), 𝕎)
-    ntuple(n -> AM.store_fastest_fall!(falls, i, j, k, at_face(speeds[n]), n), Val(5))
+    AM.store_fastest_falls!(falls, i, j, k, map(at_face, speeds))
     return nothing
 end
 

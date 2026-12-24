@@ -47,7 +47,7 @@ using Oceananigans.Advection:
 
 using Oceananigans.Grids: Center, Face, ZDirection
 using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume
-using Oceananigans.Utils: SumOfArrays, switched_on
+using Oceananigans.Utils: SumOfArrays, line_bound, switched_on
 using Oceananigans.TurbulenceClosures:
     ScalarDiffusivity,
     VerticallyImplicitDiffusionLowerDiagonal,
@@ -398,18 +398,18 @@ end
 @inline may_fall_implicitly(falls, i, j, k, grid, condensates, speed_numbers, wᵗ) = warp_active(falls, i, j, k, grid.Nx, grid.Ny)
 
 @inline function may_fall_implicitly(falls::FastestFalls, i, j, k, grid, condensates, speed_numbers, wᵗ)
-    warp_active(falls, i, j, k, grid.Nx, grid.Ny) || return false
+    word⁻, word⁺ = fastest_falls(falls, i, j, k)
+    mass_falls(falls, word⁻ | word⁺) || return false
     @inbounds w⁻, w⁺ = abs(wᵗ[i, j, k]), abs(wᵗ[i, j, k + 1])
-    return reduce(|, map((condensate, n) -> condensate_may_fall_implicitly(falls, i, j, k, grid, condensate.advection, n, w⁻, w⁺),
+    return reduce(|, map((condensate, n) -> condensate_may_fall_implicitly(i, j, k, grid, condensate.advection, n, word⁻, word⁺, w⁻, w⁺),
                          condensates, speed_numbers))
 end
 
-@inline condensate_may_fall_implicitly(falls, i, j, k, grid, advection, speed_number, w⁻, w⁺) = false
-@inline function condensate_may_fall_implicitly(falls, i, j, k, grid, advection::AIVA, ::Val{n}, w⁻, w⁺) where n
+@inline condensate_may_fall_implicitly(i, j, k, grid, advection, speed_number, word⁻, word⁺, w⁻, w⁺) = false
+@inline function condensate_may_fall_implicitly(i, j, k, grid, advection::AIVA, n, word⁻, word⁺, w⁻, w⁺)
     scheme = vertical_scheme(advection)
     td = time_discretization(scheme)
-    line = line_of_cell(i)
-    @inbounds F⁻, F⁺ = falls.array[line, n, j, k], falls.array[line, n, j, k + 1]
+    F⁻, F⁺ = line_bound(word⁻, n, eltype(grid)), line_bound(word⁺, n, eltype(grid))
     return ((F⁻ != 0) & may_be_implicitᶜᶜᶠ(i, j, k, grid, scheme, td, w⁻ + F⁻)) |
            ((F⁺ != 0) & may_be_implicitᶜᶜᶠ(i, j, k + 1, grid, scheme, td, w⁺ + F⁺))
 end

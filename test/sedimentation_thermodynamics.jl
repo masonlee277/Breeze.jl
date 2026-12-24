@@ -4,7 +4,7 @@ using Breeze, Oceananigans, Test
 using KernelAbstractions: @kernel, @index
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, BoundsPreservingWENO
 using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ, ℑzᵃᵃᶠ
-using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.TimeSteppers: fields_were_written!, update_state!
 using Oceananigans.Utils: SumOfArrays, launch!
 
 const AM = Breeze.AtmosphereModels
@@ -336,12 +336,12 @@ end
 ##### Which lines of 32 cells can fall implicitly? (`FastestFalls`)
 #####
 
-# The numbers that the kernel of the fall speeds leaves on a GPU, from the finished fields
-function fastest_falls(grid, speeds)
-    falls = AM.FastestFalls{3}(CPU(), grid, length(speeds))
-    for (n, w) in enumerate(speeds), k in 1:(grid.Nz + 1), j in 1:grid.Ny, i in 1:grid.Nx
-        line = AM.line_of_cell(i)
-        falls.array[line, n, j, k] = max(falls.array[line, n, j, k], abs(w[i, j, k]))
+# What the kernel of the fall speeds leaves on a GPU, from the finished fields. `scale` below one plants a fault
+function fastest_falls(grid, speeds; scale = 1)
+    falls = AM.FastestFalls{3}(CPU(), grid)
+    for k in 1:(grid.Nz + 1), j in 1:grid.Ny, i₁ in 1:32:grid.Nx
+        largest = map(w -> maximum(abs(w[i, j, k]) for i in i₁:(i₁ + 31)), speeds)
+        AM.store_fastest_falls!(falls, i₁, j, k, map(w -> scale * w, largest))
     end
     return falls
 end
@@ -383,22 +383,31 @@ end
     @test count(c -> !question(falls)(c...), cells) > 1000
 
     # Numbers that are too small are noticed, and those of the fields before a change, too
-    @test hidden(AM.FastestFalls{3}(falls.array ./ 2)) > 0
+    @test hidden(fastest_falls(grid, speeds; scale = 1/2)) > 0
     rain[64, 2, 1] = -50      # at the ground, where there is no wind, in the last cell of its line
     @test implicit(64, 2, 1)
     @test hidden(falls) > 0
     @test hidden(fastest_falls(grid, speeds)) == 0
 
     # A state from a file, whose rain falls faster than that of the storm that stood in memory before: the numbers are those of the
-    # old speeds, until somebody doubts them
+    # old speeds, until somebody says that the fields were written
     falls = fastest_falls(grid, speeds)
     for i in 33:64
         rain[i, 4, 6] = -45
     end
     @test hidden(falls) > 0
-    AM.doubt_fastest_falls!(falls)
+    fields_were_written!(falls)
     @test hidden(falls) == 0
     @test all(c -> question(falls)(c...), cells)
+
+    # The explicit part, too, asks whether a mass falls: the speeds of numbers of particles, behind the masses, don't count
+    active(i, j, k) = AM.warp_active(falls, i, j, k, grid.Nx, grid.Ny)
+    falls = fastest_falls(grid, speeds)
+    @test all(active(i, j, k) == any(w[l, j, m] != 0 for w in speeds, l in (32 * ((i - 1) ÷ 32) + 1):(32 * ((i - 1) ÷ 32) + 32), m in k:(k + 1))
+              for i in (1, 40), j in 1:8, k in 1:12)
+    numbers_only = AM.FastestFalls{3}(CPU(), grid)
+    foreach(k -> AM.store_fastest_falls!(numbers_only, 1, 1, k, (0f0, 0f0, 0f0, 5f0, 5f0)), 1:2)
+    @test !AM.warp_active(numbers_only, 1, 1, 1, grid.Nx, grid.Ny)
 
     # NaN says "yes" for all of its line
     ice[33, 1, 5] = FT(NaN)

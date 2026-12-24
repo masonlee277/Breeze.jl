@@ -100,58 +100,45 @@ end
 ##### The fastest fall in each line of 32 cells
 #####
 ##### In half of the lines nothing falls, and in few of the others it falls so fast that the vertical solve takes a part of it
-##### implicitly. The kernel that computes the fall speeds leaves the largest of each line here, so that another one can tell
-##### from one number for 32 cells whether it has to load the speeds. Whoever computes new speeds writes these with them.
-##### `FastestFalls` stands where a mask of active warps does, and says more.
-#####
-##### After a restart from a file, or a callback that may write the fall speeds itself, `doubt_fastest_falls!` has to run before
-##### the next launch that reads them. NOBODY CALLS IT YET, so the switch F144 isn't safe there.
+##### implicitly. The kernel that computes the fall speeds leaves a bound for each line and speed here, so that another one can
+##### tell from one word for 32 cells whether it has to load the speeds. `FastestFalls` stands where a mask of active warps does,
+##### and says more. Who may write it, and when it is valid: see `Oceananigans.Utils.LineWords`.
 #####
 
 """
 $(TYPEDEF)
 
-The largest fall speed of each line of 32 cells along x, for each fall speed of the microphysics. The first `M` speeds are those
-of the masses in `model.sedimentation`.
+A bound for the fall speeds of each line of 32 cells along x, for up to five speeds of the microphysics in one word. The first `M`
+speeds are those of the masses in `model.sedimentation`.
 """
-struct FastestFalls{M, A}
-    "Speeds at the faces: line, number of the speed, j, k, with the face above the highest cell"
-    array :: A
+struct FastestFalls{M, W}
+    "One word a line and level, at the lower face of the cells"
+    words :: W
+    FastestFalls{M}(words::W) where {M, W} = new{M, W}(words)
 end
 
-FastestFalls{M}(array::A) where {M, A} = FastestFalls{M, A}(array)
-Adapt.adapt_structure(to, falls::FastestFalls{M}) where M = FastestFalls{M}(Adapt.adapt(to, falls.array))
-
-function FastestFalls{M}(arch, grid, speeds) where M
-    Nx, Ny, Nz = size(grid)
-    array = array_type(child_architecture(arch)){eltype(grid)}(undef, cld(Nx, 32), speeds, Ny, Nz + 1)
-    return FastestFalls{M}(fill!(array, 0))
-end
+FastestFalls{M}(arch, grid) where M = FastestFalls{M}(Utils.LineWords{1}(arch, grid))
+Adapt.adapt_structure(to, falls::FastestFalls{M}) where M = FastestFalls{M}(Adapt.adapt(to, falls.words))
+TimeSteppers.fields_were_written!(falls::FastestFalls) = Utils.forget_lines!(falls.words)
 
 reset_warp_mask!(::FastestFalls) = nothing      # every line is written anew
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
+# All cells of a line reach this together. (Nobody writes the speeds at the uppermost face, so its words say "anything" for ever.
+# That is right for every value there, and costs one level a look.)
+@inline store_fastest_falls!(falls::FastestFalls, i, j, k, speeds::Tuple) =
+    Utils.store_line_word!(falls.words, Val(1), i, j, k, Utils.bounds_of_line(speeds))
 
-Say that anything may fall in every line. This is always right, and it costs one stage in which every line is looked at. It has to
-run after something other than the microphysics may have written the fall speeds: a restart from a file, or a callback. It is a
-launch on the device, so it also belongs before a step that is replayed.
-"""
-doubt_fastest_falls!(falls::FastestFalls) = (fill!(falls.array, convert(eltype(falls.array), Inf)); nothing)
-doubt_fastest_falls!(mask) = nothing
+# The words at the lower and the upper face of a cell
+@inline fastest_falls(falls::FastestFalls, i, j, k) =
+    Utils.line_word(falls.words, Val(1), i, j, k), Utils.line_word(falls.words, Val(1), i, j, k + 1)
 
-@inline line_of_cell(i) = (i - 1) >> 5 + 1
+@inline mass_falls(::FastestFalls{M}, word) where M = word & (one(UInt32) << (Utils.BOUND_BITS * M) - one(UInt32)) != 0
 
-# All cells of a line reach this together (see `Utils.warp_maximum`), and the first one writes
-@inline function store_fastest_fall!(falls::FastestFalls, i, j, k, speed, n)
-    fastest = Utils.warp_maximum(abs(speed))
-    (i - 1) & 31 == 0 && (@inbounds falls.array[line_of_cell(i), n, j, k] = fastest)
-    return nothing
+# Does a mass fall through the bottom or the top of a cell of this line?
+@inline function warp_active(falls::FastestFalls, i, j, k, Nx, Ny)
+    word⁻, word⁺ = fastest_falls(falls, i, j, k)
+    return mass_falls(falls, word⁻ | word⁺)
 end
-
-# Does anything fall through the bottom or the top of a cell of this line? (`!=`, so that NaN says "yes")
-@inline warp_active(falls::FastestFalls{M}, i, j, k, Nx, Ny) where M =
-    reduce(|, ntuple(n -> (@inbounds (falls.array[line_of_cell(i), n, j, k] != 0) | (falls.array[line_of_cell(i), n, j, k + 1] != 0)), Val(M)))
 
 #####
 ##### Copy-on-Write scalar prognostic swap hooks

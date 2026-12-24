@@ -502,7 +502,7 @@ function implicit_substep!(model, implicit_solver, Δt_stage, marches)
 
     scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
     if marches isa Val{true}
-        march_momentum!(model, requests[1:3], implicit_solver, scratch, Δt, ρᵈ)
+        march_momentum!(model, Δt)
         requests = requests[4:4]
     end
     implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,

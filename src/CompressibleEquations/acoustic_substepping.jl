@@ -3814,7 +3814,7 @@ shares_sweep_without_advection() = SHARES_SWEEP_WITHOUT_ADVECTION[]
 # whose marks and second launch it shares; for fields that have one matrix with their fall, too, which divide like the solve that this replaces; and
 # sweeps that ask once a column, and not at every level, what `Oceananigans.Solvers.AsksOnceAColumn` leaves out.
 takes_groups_of_one() = switched_on("F213")
-takes_groups_with_one_matrix() = switched_on("F214")
+takes_groups_with_one_matrix() = false      # (`F214`. Off whatever the variable says: on an H100 the solves of a step took 1.1 and 0.7 ms more with it)
 asks_once_a_column() = switched_on("F209")
 
 # Fields with the same key, which isn't `nothing`, have the same system but for its advection

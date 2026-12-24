@@ -306,8 +306,7 @@ function AM.materialize_microphysical_fields(p3::P3, grid, bcs)
                  aerosol_fields(p3.aerosol, grid),
                  vapor_excess_fields(p3.process_rates, grid),
                  p3_ice_dispatch_workspace(p3, grid),
-                 p3_sedimentation_workspace(p3, grid),
-                 p3_empty_lines(grid))
+                 p3_sedimentation_workspace(p3, grid))
 end
 
 const P3_WARP_SIZE = 32
@@ -356,20 +355,24 @@ function p3_ice_dispatch_workspace(p3::P3, grid)
     return (;)
 end
 
-function p3_sedimentation_workspace(p3::P3, grid)
-    if sparse_warp_sedimentation() && p3_supports_sparse_warp_mask(grid)
-        return (; sedimentation_active_warps = AM.allocate_warp_mask(grid.architecture, grid))
-    end
-    return (;)
-end
-
 # What the diagnosis stores where there is no condensate: a ratio of 0, and a fall speed of -0, because it stores `-𝕎`
 const NO_CONDENSATE = (; qᶜˡ = 0, qʳ = 0, nʳ = 0, qⁱ = 0, nⁱ = 0, qᶠ = 0, bᶠ = 0, qʷⁱ = 0,
                          wᶜˡ = -0.0, wʳ = -0.0, wⁿʳ = -0.0, wⁱ = -0.0, wⁿⁱ = -0.0)
 
-function p3_empty_lines(grid)
-    keeps_book = switched_on("F141") && supports_empty_lines(grid.architecture, grid) && p3_supports_sparse_warp_mask(grid)
-    return keeps_book ? (; empty_lines = EmptyLines(LineWords{1}(grid.architecture, grid), Val(1), NO_CONDENSATE)) : (;)
+# What the diagnosis leaves behind for each line of 32 cells, in one word for each question: which of its fields hold nothing there
+# (F141), and how fast something falls there at most (F144). Without F144 a mask says in which warps something falls
+function p3_sedimentation_workspace(p3::P3, grid)
+    p3_supports_sparse_warp_mask(grid) || return (;)
+    arch = grid.architecture
+    keeps_book = switched_on("F141") && supports_empty_lines(arch, grid)
+    bounds_falls = switched_on("F144") && sparse_warp_sedimentation() && supports_warp_maximum(child_architecture(arch))
+    number = keeps_book + bounds_falls
+    words = number > 0 ? LineWords{number}(arch, grid) : nothing
+
+    empty_lines = keeps_book ? (; empty_lines = EmptyLines(words, Val(1), NO_CONDENSATE)) : (;)
+    sparse_warp_sedimentation() || return empty_lines
+    sedimentation_active_warps = bounds_falls ? AM.FastestFalls{3, number}(words) : AM.allocate_warp_mask(arch, grid)
+    return (; sedimentation_active_warps, empty_lines...)
 end
 
 @inline AM.microphysical_model_fields(::P3, μ) =
@@ -377,6 +380,7 @@ end
 
 @inline AM.lines_without_condensate(::P3, μ) = get(μ, :empty_lines, nothing)
 
+AM.fall_speeds(::P3, μ) = (μ.wᶜˡ, μ.wʳ, μ.wⁱ, μ.wⁿʳ, μ.wⁿⁱ)
 @inline AM.sedimentation_active_warps(::P3, μ) = get(μ, :sedimentation_active_warps, nothing)
 @inline AM.should_flush_p3_subfloor(::P3) = p3_floor_flush()
 
@@ -1032,6 +1036,13 @@ end
 end
 
 @inline mark_p3_sedimentation_warps!(::Nothing, i, j, k, grid, p3, result) = nothing
+
+@inline function mark_p3_sedimentation_warps!(falls::AM.FastestFalls, i, j, k, grid, p3, result)
+    speeds = (result.𝕎ᶜˡ, result.𝕎ʳ, result.𝕎ⁱ, result.𝕎ⁿʳ, result.𝕎ⁿⁱ)      # as in `fall_speeds`
+    at_face(𝕎) = ifelse(k == 1, AM.bottom_sedimentation_velocity(p3.precipitation_boundary_condition, 𝕎), 𝕎)
+    AM.store_fastest_falls!(falls, i, j, k, map(at_face, speeds))
+    return nothing
+end
 
 @inline function mark_p3_sedimentation_warps!(sedimentation_mask, i, j, k, grid, p3, result)
     has_fall_speed = (result.𝕎ᶜˡ != 0) | (result.𝕎ʳ != 0) | (result.𝕎ⁱ != 0)

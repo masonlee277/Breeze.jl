@@ -100,9 +100,20 @@ end
 ##### Copy-on-Write scalar prognostic swap hooks
 #####
 
+# A field of the state takes turns with its start state: both share their memory at the start of a step, and the first launch that
+# overwrites the field stores to the other one, so that nothing is copied. Between two steps the field lies in the memory that the next
+# step starts from, so who reads or changes it there finds the right values. Keep the field, its interior or a view, which follow it. The bare
+# array beneath (`parent(parent(field))`, or a pointer) is only one of the two memories, and holds the start of the last step after every other one.
 const COW_SCALAR_SWAP = Ref{Bool}(false)
 
 cow_scalar_swap() = COW_SCALAR_SWAP[]
+
+"""
+    cow_scalar_swap!(enabled)
+
+Let the prognostic fields of models that are made from now on take turns with their start state instead of being copied in each step. Fields and
+views of them follow the values. A bare array that is taken out of a field (`parent(parent(field))`) doesn't.
+"""
 cow_scalar_swap!(enabled::Bool) = (COW_SCALAR_SWAP[] = enabled)
 cow_scalar_swap_available() = COW_SCALAR_SWAP[] && isdefined(Utils, :cow_pair)
 
@@ -121,6 +132,9 @@ function prepare_cow_write!(field; overwrite_mode::Symbol = :full_interior)
 end
 
 @inline cow_parent_parity(arr) = isdefined(Utils, :cow_parity) ? Bool(getfield(Utils, :cow_parity)(arr)) : false
+
+# Which of its memories a field lies in. A dry density has three.
+memory_number(field) = isdefined(Utils, :buffer_number) ? getfield(Utils, :buffer_number)(parent(field)) : 1 + cow_parent_parity(parent(field))
 
 function rewrap_field_data(field::Field, new_parent)
     data = field.data
@@ -146,6 +160,20 @@ function shareable_field(field)
     return Field(instantiated_location(field), field.grid; data = rewrap_field_data(field, memory),
                  field.boundary_conditions, field.indices)
 end
+
+# A field of the flow, and its start state, which take turns. The recovery at the end of a stage overwrites the field. Listing `F157` in
+# `AEOLUS_INFRA_DISABLE` turns it off, and `F157d` for the dry density, whose stages take turns, too.
+flow_field(field) = Utils.switched_off("F157") ? field : shareable_field(field)
+
+function start_state_of_flow(name, field)
+    start_state = similar(field)
+    copied = Utils.switched_off("F157") || name === :ρᵈ && Utils.switched_off("F157d")
+    return copied ? start_state : shareable_field(start_state)
+end
+
+# Who holds the values of `field` once it has got other memory to be overwritten (`prepare_cow_write!`): the first copy that shares its memory now
+holder_of_values(field) = field
+holder_of_values(field, copy, copies...) = copy isa Field && same_memory(field, copy) ? copy : holder_of_values(field, copies...)
 
 same_memory(field, copy) = getfield(Utils, :active_data)(parent(field)) === getfield(Utils, :active_data)(parent(copy))
 same_memory(field, ::Nothing) = false

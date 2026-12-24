@@ -1838,6 +1838,13 @@ function launch_stage_start!(substepper, model, before, starts...)
     return nothing
 end
 
+lid_of(grid) = (Nx = size(grid, 1); Ny = size(grid, 2); Nz = size(grid, 3); KernelParameters(1:Nx, 1:Ny, Nz+1:Nz+1))
+
+@kernel function _copy_cells!(to, from)
+    i, j, k = @index(Global, NTuple)
+    @inbounds to[i, j, k] = from[i, j, k]
+end
+
 @kernel function _set_to_zero!(field)
     i, j, k = @index(Global, NTuple)
     @inbounds field[i, j, k] = 0
@@ -4295,15 +4302,19 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # (the substep loop only touched substepper.* perturbation fields). The
     # recovery kernel reads them as Uᴸ AND writes the full state back to the
     # same fields; per-thread read-before-write makes this aliasing safe
-    # because all reads are local to the same grid point. The sums are rounded with `rounding`;
-    # field numbers from 0x8000 keep their keys apart from those of the scalar updates.
+    # because all reads are local to the same grid point. In the first stage of a step the state still shares
+    # its memory with the start state `U⁰`: it gets other memory here, and `U⁰` holds the old values.
+    # The sums are rounded with `rounding`; field numbers from 0x8000 keep their keys apart from those of the scalar updates.
     ρᵡ = thermodynamic_density(model.formulation)
     key = rounding_key(rounding, model.clock.iteration, model.clock.stage, 0x8000)
     residual = recovered_state_residual(model.timestepper)
     # (what `cache_advecting_state!` shared keeps the memory of the start of the stage, and the recovered density gets another)
-    ρᴸ = at_once || AtmosphereModels.same_memory(model.dynamics.dry_density, substepper.density_cache) ?
-         substepper.density_cache : model.dynamics.dry_density
-    prepare_cow_write!(model.dynamics.dry_density)
+    ρᴸ = at_once ? substepper.density_cache : AtmosphereModels.holder_of_values(model.dynamics.dry_density, substepper.density_cache, Uᴸ.ρᵈ)
+    ρᵡᴸ = AtmosphereModels.holder_of_values(ρᵡ, Uᴸ[AtmosphereModels.thermodynamic_density_name(model.formulation)])
+    momentumᴸ = map(AtmosphereModels.holder_of_values, model.momentum, NamedTuple{keys(model.momentum)}(Uᴸ))
+    foreach(prepare_cow_write!, (model.dynamics.dry_density, ρᵡ, model.momentum...))
+    # The recovery stores the cells, and `ρw` has one more level, the lid: the implicit solve reads it before anybody fills halos
+    momentumᴸ.ρw === model.momentum.ρw || launch!(arch, grid, lid_of(grid), _copy_cells!, model.momentum.ρw, momentumᴸ.ρw)
     recovery = (:xyz, _recover_full_state!,
                 model.dynamics.dry_density, ρᵡ,
                 stage_end_momentum,
@@ -4313,10 +4324,10 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                 damped(substepper.momentum_perturbation.v),
                 substepper.momentum_perturbation.w,
                 ρᴸ,
-                model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
-                ρᵡ,
+                momentumᴸ.ρu, momentumᴸ.ρv, momentumᴸ.ρw,
+                ρᵡᴸ,
                 grid, model.dynamics, rounding, key, residual_fields(residual))
-    at_once ? finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, recovery) :
+    at_once ? finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, momentumᴸ, recovery) :
               @apply_regionally launch!(arch, grid, recovery...)
     fill_residual_halos!(residual, model)
 
@@ -4394,7 +4405,8 @@ accumulating_in(substepper::AcousticSubstepper, fields) =
 
 stored_rewind(substepper, model) = ends_in_one_launch(substepper, model) ? model.timestepper.Gⁿ.ρw : nothing
 
-function finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, recovery)
+# (`momentumᴸ` holds the momentum of the stage's start, which the recovery may overwrite in place)
+function finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewind, momentumᴸ, recovery)
     (; Nτ, Δτ) = stage
     grid = model.grid
     arch = architecture(grid)
@@ -4404,7 +4416,7 @@ function finish_stage_in_one_launch!(substepper, model, averages, stage, no_rewi
     rewind = no_rewind isa Val{true} ? ZeroField(eltype(grid)) : stored_rewind(substepper, model)
     (; momentum_perturbation, density_potential_temperature_perturbation) = substepper
 
-    averaging(extent) = velocity_averaging(extent, averages, substepper.time_averaged_velocities, model.momentum, substepper.density_cache,
+    averaging(extent) = velocity_averaging(extent, averages, substepper.time_averaged_velocities, momentumᴸ, substepper.density_cache,
                                            momentum_perturbation.w, nothing, nothing, rewind, grid, model.dynamics, inv_Nτ, ωˢ⁻)
 
     launches = (moisture_content_removal(substepper, model, (ρu = nothing, ρv = nothing, ρw = rewind), Δτ), averaging(:xyz), recovery)

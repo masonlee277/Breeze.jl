@@ -145,7 +145,7 @@ AtmosphereModels.materialize_formulation(::Val{:LiquidIcePotentialTemperature}, 
 
 function AtmosphereModels.materialize_formulation(formulation::LiquidIcePotentialTemperatureFormulation,
                                                   dynamics, grid, boundary_conditions)
-    potential_temperature_density = CenterField(grid, boundary_conditions=boundary_conditions.ρθ)
+    potential_temperature_density = AtmosphereModels.flow_field(CenterField(grid, boundary_conditions=boundary_conditions.ρθ))
     potential_temperature = CenterField(grid)  # θ = ρθ / ρ (diagnostic)
     temperature_solver = materialize_temperature_solver(formulation.temperature_solver, dynamics, grid)
     return LiquidIcePotentialTemperatureFormulation(potential_temperature_density,

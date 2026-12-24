@@ -661,7 +661,7 @@ function AtmosphereModels.materialize_momentum_and_velocities(::CompressibleDyna
     # (ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv ⟺ w̃|₁ = 0), dispatched by grid type; other
     # grids keep their given BCs. See `terrain_ρw_boundary_conditions`.
     ρw = ZFaceField(grid, boundary_conditions=terrain_ρw_boundary_conditions(grid, boundary_conditions.ρw))
-    momentum = (; ρu, ρv, ρw)
+    momentum = map(AtmosphereModels.flow_field, (; ρu, ρv, ρw))
 
     # Velocity is diagnostic (u = ρu/ρ via compute_velocities!). Use the auxiliary-field
     # default BCs (`nothing` on Bounded-Face sides, Periodic on Periodic sides), which

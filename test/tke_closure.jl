@@ -1335,4 +1335,40 @@ Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
     @test !isequal(after_change(false, true), expected)
 end
 
+# A scheme that Breeze doesn't know. It heats: it adds to a tendency that is computed after the scalars if the sources go with it
+struct HeatingScheme end
+let AM = Breeze.AtmosphereModels
+    AM.prognostic_field_names(::HeatingScheme) = ()
+    AM.moisture_prognostic_name(::HeatingScheme) = :ρqᵛ
+    AM.materialize_microphysical_fields(::HeatingScheme, grid, boundary_conditions) = (; qᵛ = CenterField(grid))
+    AM.liquid_mass_fraction(::HeatingScheme, model) = nothing
+    AM.ice_mass_fraction(::HeatingScheme, model) = nothing
+    @inline AM.microphysical_state(::HeatingScheme, ρ, μ, 𝒰, velocities) = AM.NothingMicrophysicalState(typeof(ρ))
+    @inline AM.maybe_adjust_thermodynamic_state(𝒰, ::HeatingScheme, qᵛ, constants) = 𝒰
+    AM.microphysics_model_update!(::HeatingScheme, model) = nothing
+    AM.compute_microphysical_tendencies!(::HeatingScheme, model) = (parent(model.timestepper.Gⁿ.ρθ) .+= 1; nothing)
+end
+
+@testset "A microphysics that heats keeps its place behind the thermodynamic tendency" begin
+    AM = Breeze.AtmosphereModels
+    grid = RectilinearGrid(default_arch; size = (4, 4, 4), halo = (5, 5, 5), extent = (400, 400, 400))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
+    model_with(microphysics) = AtmosphereModel(grid; dynamics, microphysics, closure = TKEBasedTurbulenceClosure())
+
+    @test all(m -> AM.leaves_thermodynamic_tendency_alone(m), (nothing, SaturationAdjustment(), InstantaneousPrecipitation(),
+                                                              PredictedParticlePropertiesMicrophysics(),
+                                                              Breeze.Microphysics.DCMIP2016KesslerMicrophysics()))
+    @test AM.sources_can_follow_fluxes(model_with(nothing))
+
+    model = model_with(HeatingScheme())
+    @test !AM.sources_can_follow_fluxes(model)
+    set!(model; θ = 300)
+    heating(compute!) = (compute!(); Array(interior(model.timestepper.Gⁿ.ρθ)))
+    with_tendencies[] = true
+    @test all(heating(() -> AM.compute_tendencies!(model)) .≈ 1)
+    with_tendencies[] = false
+    # In front of it, the heat would be lost
+    @test all(abs.(heating(() -> AM.launch_compute_tendencies!(model, true))) .< 0.1)
+end
+
 Base.delete_method(which(Breeze.AtmosphereModels.adds_sources_with_tendencies, Tuple{AtmosphereModel}))

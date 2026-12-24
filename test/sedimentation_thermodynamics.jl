@@ -361,7 +361,7 @@ end
 #####
 
 # The word of the falls stands behind that of somebody else, as when the diagnosis also keeps a book of its empty lines
-new_falls(grid) = AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid))
+new_falls(grid) = AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid; levels_above = 6))
 store_falls!(falls, i, j, k, speeds) = store_line_word!(falls.words, Val(2), i, j, k, pack_bounds(speeds))
 
 # An array that checks its bounds also where a kernel says `@inbounds`
@@ -574,7 +574,7 @@ end
     visits(falls, condensates...) = AM.visits_falling_levels(grid, falls, condensates, FT)
     @test !visits(new_falls(grid), known)      # switched off
     withenv("AEOLUS_INFRA_ENABLE" => "F232") do
-        @test visits(new_falls(grid), known, known)
+        @test visits(new_falls(grid), known, known) == AM.goes_up_by_words()
         @test !visits(new_falls(grid), known, other)
         @test !visits(nothing, known)
         @test !visits(AM.allocate_warp_mask(CPU(), grid), known)

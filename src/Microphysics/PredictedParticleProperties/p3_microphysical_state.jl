@@ -367,7 +367,7 @@ function p3_sedimentation_workspace(p3::P3, grid)
     keeps_book = switched_on("F141") && supports_empty_lines(arch, grid)
     bounds_falls = (switched_on("F144") || switched_on("F210")) && sparse_warp_sedimentation() && supports_warp_maximum(child_architecture(arch))
     number = keeps_book + bounds_falls
-    words = number > 0 ? LineWords{number}(arch, grid) : nothing
+    words = number > 0 ? LineWords{number}(arch, grid; levels_above = AM.goes_up_by_words() ? 6 : 1) : nothing
 
     empty_lines = keeps_book ? (; empty_lines = EmptyLines(words, Val(1), NO_CONDENSATE)) : (;)
     sparse_warp_sedimentation() || return empty_lines

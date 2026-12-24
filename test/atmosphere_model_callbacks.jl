@@ -80,6 +80,16 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         @test count_during(step) == 1
         @test count_during(step) == 0
 
+        # After `set!` and after a restart of the model alone, though the clock stays the same, and after a step that ended with an error
+        @test count_during(() -> set!(model; θ=300)) == 1
+        @test count_during(step) == 0
+        state = deepcopy(Oceananigans.prognostic_state(model))
+        @test count_during(() -> Oceananigans.restore_prognostic_state!(model, state)) == 1
+        @test count_during(step) == 0
+        fails(m) = error("a step that ends in the middle")
+        @test_throws ErrorException step(callbacks = [Callback(fails, IterationInterval(1); callsite=UpdateStateCallsite())])
+        @test count_during(step) == 1
+
         # After each callback inside of a step, once a stage, unless it only reads
         for callsite in (UpdateStateCallsite(), TendencyCallsite())
             fired = Ref(0)

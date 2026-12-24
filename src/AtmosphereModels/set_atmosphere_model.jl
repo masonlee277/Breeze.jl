@@ -255,6 +255,8 @@ Variables are set via keyword arguments. Supported variables include:
 """
 function Fields.set!(model::AtmosphereModel; time=nothing, enforce_mass_conservation=true,
                      compute_reference_state=false, balancer=false, intrinsic_velocities=false, kw...)
+    fields_were_written!(model)      # (the clock may stay the same)
+
     if !isnothing(time)
         model.clock.time = time
     end

@@ -9,13 +9,12 @@
 
 using Adapt: Adapt
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, Centered, exceeds_explicit_limit
-using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: Bounded, Periodic, XYRegularRG, topology
 using Oceananigans.Operators: Δz⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ
 using Oceananigans.Solvers: can_march_columns, march_columns!, marches_columns
 using Oceananigans.TimeSteppers: time_discretization
-using Breeze.AtmosphereModels: DensityWeightedColumns, DensityWeightedImplicitOperator, DensityWeightedImplicitSolver, boundary_condition_args,
-                               face_densities, prepare_cow_write!
+using Breeze.AtmosphereModels: DensityWeightedColumns, DensityWeightedImplicitOperator, DensityWeightedImplicitSolver, face_densities,
+                               prepare_cow_write!
 using Breeze.CompressibleEquations: ColumnBatch, builds_scalar_tendencies_before_loop, ends_in_one_launch, field_data,
                                     implicit_step_arguments, implicit_step_column
 
@@ -85,8 +84,7 @@ end
 
 function march_momentum!(model, Δt)
     density = continuity_density(model.dynamics)
-    # The velocities read the density of the cells beside them, and their own memory may still be shared with the velocity that advects
-    fill_halo_regions!(density, boundary_condition_args(model)...)
+    # The memory of the velocities may still be shared with the velocity that advects. (The end of the stage has filled the density's halos)
     prepare_cow_write!(model.velocities.w)
 
     momentum, systems, arrays = march_of_momentum(model, Δt)

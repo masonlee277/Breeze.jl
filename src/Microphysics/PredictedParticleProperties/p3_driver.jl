@@ -165,6 +165,27 @@ end
 @inline p3_activation_supersaturation_threshold(::Nothing, parameters) = parameters.activation_supersaturation_threshold
 @inline p3_activation_supersaturation_threshold(aerosol::AerosolActivation, parameters) = aerosol.activation_supersaturation_threshold
 
+# Is a dry cell whose stage began with more vapor than it has now asked whether that vapor could condense? Otherwise it takes the full
+# rates, which find out. Signs of zeros in the tendencies change, so it needs fields without -0.0 (F136). Off unless `F149` is in the
+# environment variable `AEOLUS_INFRA_ENABLE` when Julia starts. Not for predicted aerosol, whose droplet number changes in its last
+# digit, nor for condensation on subgrid saturation
+asks_about_start_vapor() = false
+@inline asks_about_start_vapor(p3) = asks_about_start_vapor() && isnothing(p3.aerosol) && p3.condensation isa GridMeanCondensation
+
+# A stage gives the vapor that it began with back to the state that the rates see, with its latent heat: the sum is that of
+# `implicit_liquid_vapor_rates`. If it isn't above saturation over liquid, nothing condenses, evaporates or is activated in a cell without
+# condensate. Numbers of rain or ice without their mass are relaxed by the full rates. (The two sums may be rounded differently, which
+# an activation threshold of less than a few last digits would notice.)
+@inline function start_vapor_stays_dry(i, j, k, p3, μ, constants, ρ, T, qᵛ, qᵛ⁺ˡ, Δρqᵛ)
+    FT = typeof(ρ)
+    no_numbers = @inbounds (μ.ρnʳ[i, j, k] == 0) & (μ.ρnⁱ[i, j, k] == 0)
+    ℒˡ = vaporization_latent_heat(constants, T)
+    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, FT(vapor_gas_constant(constants)), T)
+    vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * (Δρqᵛ / ρ)
+    threshold = p3_activation_supersaturation_threshold(p3.aerosol, p3.process_rates)
+    return no_numbers & (vapor_excess <= 0) & (threshold >= 8eps(FT))
+end
+
 # True when a condensate-free cell is subsaturated over liquid with no liquid stage remainder
 # or activation trigger; also returns `(ρᵗʰ, qᵛ⁺ˡ)` so cold cells can check ice nucleation.
 @inline function p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
@@ -181,11 +202,12 @@ end
     if (ρqᶜˡ != 0) | (ρqʳ != 0)
         return false, zero(FT), zero(FT)
     end
+    Δρqᵛ = zero(FT)
     if stage_known
         ρq̃ᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ))
         ρq̃ʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))
         Δρqᵛ = AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - @inbounds(stage.current.ρqᵛ[i, j, k])
-        if (ρq̃ᶜˡ != 0) | (ρq̃ʳ > 0) | (Δρqᵛ > 0)
+        if (ρq̃ᶜˡ != 0) | (ρq̃ʳ > 0) | ((Δρqᵛ > 0) & !asks_about_start_vapor(p3))
             return false, zero(FT), zero(FT)
         end
     end
@@ -194,6 +216,9 @@ end
     ρᵗʰ = density(𝒰, constants, T)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
     clear = (qᵛ <= qᵛ⁺ˡ) & (p3_activation_supersaturation_threshold(p3.aerosol, parameters) >= 0)
+    if asks_about_start_vapor(p3) && clear && Δρqᵛ > 0
+        clear = start_vapor_stays_dry(i, j, k, p3, μ, constants, ρ, T, qᵛ, qᵛ⁺ˡ, Δρqᵛ)
+    end
     return clear, ρᵗʰ, qᵛ⁺ˡ
 end
 

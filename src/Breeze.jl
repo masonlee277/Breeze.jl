@@ -396,6 +396,10 @@ function __init__()
     AtmosphereModels.vmm_sel48_enabled!(parse_vmm_sel48_env())
 
     !precompiling && Oceananigans.Utils.switched_on("F136") && @eval Microphysics.PredictedParticleProperties clears_leftovers() = true
+    if !precompiling && Oceananigans.Utils.switched_on("F149")
+        Oceananigans.Utils.switched_on("F136") || error("F149 needs F136: it is only right for fields without -0.0")
+        @eval Microphysics.PredictedParticleProperties asks_about_start_vapor() = true
+    end
 
     # Redefining a function recompiles its callers, which packages can't do while they are precompiled
     precompiling = ccall(:jl_generating_output, Cint, ()) == 1

@@ -12,7 +12,7 @@ using Oceananigans.Fields: AbstractField, ConstantField, Field, ZeroField
 using Oceananigans.Forcings: DirectionalMask, LinearTarget, MultipleForcings, Relaxation,
                              onefunction, zerofunction
 using Oceananigans.Architectures: ReactantState, child_architecture
-using Oceananigans.Grids: AbstractGrid, Center
+using Oceananigans.Grids: AbstractGrid, Center, wraps_around_itself
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: div_xyᶜᶜᶜ
@@ -123,13 +123,14 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG, LS} <: AcousticTimeSte
     scalar_tendencies :: ST
     graph_cache :: CG
     last_step :: LS
+    has_run :: Base.RefValue{Bool}
 
     function AcousticRungeKutta3(β₁::FT, β₂::FT, β₃::FT, U⁰::U0, Gⁿ::TG, implicit_solver::TI,
                                  substepper::AS, rounding::R, scalar_tendencies::ST,
                                  graph_cache::CG = nothing,
-                                 last_step::LS = nothing) where {FT, U0, TG, TI, AS, R, ST, CG, LS}
+                                 last_step::LS = nothing, has_run = Ref(false)) where {FT, U0, TG, TI, AS, R, ST, CG, LS}
         return new{FT, U0, TG, TI, AS, R, ST, CG, LS}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
-                                                      substepper, rounding, scalar_tendencies, graph_cache, last_step)
+                                                      substepper, rounding, scalar_tendencies, graph_cache, last_step, has_run)
     end
 end
 
@@ -602,9 +603,14 @@ is_autonomous_step(model, callbacks = ()) = false
 function is_autonomous_step(model::CompressibleAcousticModel, callbacks = ())
     arch = architecture(model.grid)
     supports_graphs(arch) || return false
-    is_autonomous_grid(model.grid) || return false
     model.timestepper isa AcousticRungeKutta3 || return false
     model.timestepper.rounding isa RoundToNearest || return false
+    return runs_only_known_code(model, callbacks)
+end
+
+# Whether nothing takes part in a step that a user has written, or that depends on the time
+function runs_only_known_code(model, callbacks)
+    is_autonomous_grid(model.grid) || return false
     isnothing(model.radiation) || return false
     isnothing(model.particles) || return false
     has_field_time_series(typeof(model)) && return false
@@ -834,6 +840,34 @@ function stage_replaces_tracers(model)
     return !any(conditions_read_tracers, values(prognostic_fields(model))) && !OceananigansUtils.switched_off("F129a")
 end
 
+# Whether the halos in x and y that no cell reads from its neighbors can wait for the end of the step. In between they hold old numbers. Not with
+# callbacks, forcings or boundary conditions that we don't know, nor with a microphysics or a closure that has a part from elsewhere, whose kernels may
+# read them, and not beside walls, other ranks and other regions. Listing `F155` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
+leaves_halos_unread(model, callbacks) =
+    !OceananigansUtils.switched_off("F155") && wraps_around_itself(model.grid) && runs_only_known_code(model, callbacks) &&
+    !has_foreign_part(typeof(model.microphysics)) && !has_foreign_part(typeof(model.closure)) &&
+    !isnothing(AtmosphereModels.fields_without_halos(model.closure_fields, model.closure))
+
+# In the first step that a time stepper takes they hold NaN, so that a run with a kernel that reads them all the same ends at once
+function takes_its_first_step!(model)
+    (; has_run) = model.timestepper
+    is_first, has_run[] = !has_run[], true
+    return is_first
+end
+
+# Whether something of type `T` has a part that neither Julia, Oceananigans nor this package defines, or of which the type doesn't say what it is
+function has_foreign_part(T, seen)
+    (T === Union{} || T in seen) && return false
+    push!(seen, T)
+    T isa Union && return has_foreign_part(T.a, seen) || has_foreign_part(T.b, seen)
+    T isa DataType && isconcretetype(T) || return true
+    T <: AbstractArray && return has_foreign_part(eltype(T), seen)
+    Base.moduleroot(parentmodule(T)) in (Core, Base, Oceananigans, Base.moduleroot(@__MODULE__)) || return true
+    return any(part -> has_foreign_part(part, seen), fieldtypes(T)) || any(part -> part isa Type && has_foreign_part(part, seen), T.parameters)
+end
+
+@generated has_foreign_part(::Type{T}) where T = has_foreign_part(T, Base.IdSet{Any}())
+
 sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top, bcs.immersed)
 
 # Whether something of type `T` has a part of type `S`, or may have one because the type of a part isn't known
@@ -874,7 +908,8 @@ function eager_acoustic_time_step!(model, Δt, callbacks)
 
     left_to_stage = ((stage_replaces_tracers(model) ? (:tracer_density,) : ())...,
                      (starts_in_one_launch(ts.substepper, model) ? (:dry_mass_fraction, :transport_density_tendency) : ())...,
-                     (marches_momentum(model, callbacks) ? (:velocities,) : ())...)
+                     (marches_momentum(model, callbacks) ? (:velocities,) : ())...,
+                     (leaves_halos_unread(model, callbacks) ? (:unread_halos, (takes_its_first_step!(model) ? (:spoiled_halos,) : ())...) : ())...)
     begins = begins_next_stage(model, callbacks)
     behind_z = begins ? vertical_start_launches(ts.substepper, model, stage_start_state(ts, model), Δt) : ()
 

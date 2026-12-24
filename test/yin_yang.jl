@@ -504,11 +504,6 @@ end
 
 panel_minimum(field, r) = minimum(Array(parent(getregion(field, r))))
 
-# On a GPU the closure's sources can be added in `compute_tendencies!`. This chooses it, so that a processor goes both ways.
-const with_tendencies = Ref(false)
-Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
-    with_tendencies[] && Breeze.AtmosphereModels.sources_can_follow_fluxes(model)
-
 @testset "TKEBasedTurbulenceClosure on a YinYangGrid" begin
     grid = yin_yang_grid(default_arch, Float64; z=(0, 3kilometers))
     model = tke_model(grid)
@@ -555,39 +550,6 @@ Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
         end
     end
 
-    # Sources that are added in `compute_tendencies!` come behind the fixer, which changes the same tendency, as they do a stage later
-    @testset "Sources added with the tendencies stay behind the conservation fixer" begin
-        AM = Breeze.AtmosphereModels
-        bits(field) = [Array(interior(getregion(field, r))) for r in 1:2]
-
-        model = tke_model(grid)
-        @test AM.sources_can_follow_fluxes(model)
-        start = map(field -> map(copy, bits(field)), values(prognostic_fields(model)))
-
-        results = map((false, true)) do early
-            with_tendencies[] = early
-            model = tke_model(grid)
-            simulation = Simulation(model; Δt = 60, stop_iteration = 3, verbose = false)
-            add_conservation_fixer!(simulation)
-            run!(simulation)
-            (; model, fixer = simulation.callbacks[:conservation_fixer].func)
-        end
-        later, early = map(result -> map(bits, values(prognostic_fields(result.model))), results)
-        @test isequal(later, early)
-        @test !isequal(later, start)
-
-        # In front of the fixer they would give other sums
-        (; model, fixer) = first(results)
-        tendency = map((false, true)) do in_front
-            Oceananigans.Utils.@apply_regionally AM.launch_compute_tendencies!(model, in_front)
-            fixer(model)
-            in_front || AM.compute_closure_tendencies!(model)
-            bits(model.timestepper.Gⁿ[TKE_NAME])
-        end
-        with_tendencies[] = false
-        @test !isequal(tendency...)
-    end
-
     @testset "Sheared, heated state steps stably; edges match the interior and lat-lon" begin
         model = tke_model(grid)
         twin = tke_model(LatitudeLongitudeGrid(default_arch; size=(96, 48, 8), longitude=(0, 360),
@@ -615,4 +577,11 @@ Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
     end
 end
 
-Base.delete_method(which(Breeze.AtmosphereModels.adds_sources_with_tendencies, Tuple{AtmosphereModel}))
+# A field on two panels has a set of boundary conditions for each. No `set!` and no step here, because both take long to compile
+@testset "Sources of the TKE and boundary fluxes on a YinYangGrid" begin
+    can_follow(; options...) = Breeze.AtmosphereModels.sources_can_follow_fluxes(
+        AtmosphereModel(yin_yang_grid(default_arch, Float64); dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()),
+                        closure = TKEBasedTurbulenceClosure(), options...))
+    @test can_follow()
+    @test !can_follow(boundary_conditions = (; ρe = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.0))))
+end

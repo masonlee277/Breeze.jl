@@ -201,7 +201,7 @@ vertical velocity the moisture and tracer tendencies were built with, which the 
 sedimentation term pairs its content fluxes with (see
 [`sedimentation_tendency`](@ref)). The two need not agree: a time stepper may advect
 the thermodynamic variable with a velocity its tracers do not share. `sources` are launches of the
-turbulence closure that go into the same launch, see `launch_with_sources!`.
+turbulence closure that go into the same launch, see `launch_group!`.
 """
 function compute_thermodynamic_tendency! end
 

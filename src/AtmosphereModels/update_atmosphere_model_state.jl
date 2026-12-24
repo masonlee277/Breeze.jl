@@ -373,7 +373,7 @@ with `boundary_condition_args(model)` and has not written momentum since, and li
 `fill_density = false` for the continuity density. Filling again would recompute identical
 halo values (and, on distributed grids, repeat a blocking halo exchange per field).
 """
-function compute_velocities!(model::AtmosphereModel; fill_momentum = true, fill_density = true)
+function compute_velocities!(model::AtmosphereModel; fill_momentum = true, fill_density = true, only_top = false)
     # Ensure halos are filled before velocity computation (not every caller is `update_state!`).
     # Thread clock and model fields so time-dependent boundary conditions
     # (e.g. continuous-callable or FieldTimeSeries Open BCs) on density/momentum
@@ -385,7 +385,7 @@ function compute_velocities!(model::AtmosphereModel; fill_momentum = true, fill_
     fill_density && fill_halo_regions!(density, boundary_condition_args(model)...)
     fill_momentum && fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
 
-    @apply_regionally launch_compute_velocities!(model)
+    @apply_regionally launch_compute_velocities!(model, only_top)
 
     fill_horizontal_velocity_halos!(model.velocities)
 
@@ -397,7 +397,8 @@ end
 
 # Per-dim launch size from `Base.length(::Face, ::AbstractTopology, N)`:
 # N+1 for Bounded (covers the boundary face), N for Periodic (halo refilled afterwards), N for Flat.
-function launch_compute_velocities!(model)
+# With `only_top`, only at the top faces: the solve of the momenta has computed the levels below.
+function launch_compute_velocities!(model, only_top = false)
     grid = model.grid
     arch = grid.architecture
     Nx, Ny, Nz = size(grid)
@@ -405,7 +406,7 @@ function launch_compute_velocities!(model)
     prepare_cow_write!(model.velocities.w)
     launch!(arch, grid, KernelParameters(1:length(Face(), TX(), Nx),
                                          1:length(Face(), TY(), Ny),
-                                         1:length(Face(), TZ(), Nz)),
+                                         (only_top ? Nz + 1 : 1):length(Face(), TZ(), Nz)),
             _compute_velocities!,
             model.velocities.u, model.velocities.v, model.velocities.w,
             model.momentum.ρu,   model.momentum.ρv,   model.momentum.ρw,
@@ -542,7 +543,7 @@ Compute auxiliary model variables:
 function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true,
                                       compute_thermodynamics = true, left_to_stage = ())
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
-    compute_velocities!(model; fill_momentum, fill_density)
+    compute_velocities!(model; fill_momentum, fill_density, only_top = :velocities in left_to_stage)
 
     # Dispatch on thermodynamic formulation type
     compute_thermodynamics && compute_auxiliary_thermodynamic_variables!(model)
@@ -655,12 +656,14 @@ end
     return ρ
 end
 
+@inline face_densities(i, j, k, grid, ρ) = (ℑxᶠᵃᵃ(i, j, k, grid, ρ), ℑyᵃᶠᵃ(i, j, k, grid, ρ), ℑzᵃᵃᶠ(i, j, k, grid, ρ))
+
 @kernel function _compute_velocities!(u, v, w, ρu, ρv, ρw, grid, dynamics)
     i, j, k = @index(Global, NTuple)
-    ρ = continuity_density(dynamics)
-    @inbounds u[i, j, k] = ρu[i, j, k] / ℑxᶠᵃᵃ(i, j, k, grid, ρ)
-    @inbounds v[i, j, k] = ρv[i, j, k] / ℑyᵃᶠᵃ(i, j, k, grid, ρ)
-    @inbounds w[i, j, k] = ρw[i, j, k] / ℑzᵃᵃᶠ(i, j, k, grid, ρ)
+    ρˣ, ρʸ, ρᶻ = face_densities(i, j, k, grid, continuity_density(dynamics))
+    @inbounds u[i, j, k] = ρu[i, j, k] / ρˣ
+    @inbounds v[i, j, k] = ρv[i, j, k] / ρʸ
+    @inbounds w[i, j, k] = ρw[i, j, k] / ρᶻ
 end
 
 # Everything that this launch diagnoses in a cell. Returns the total density
@@ -1261,7 +1264,9 @@ end
 # Listing `F165` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts does it. It is a choice, because it moves the
 # sources to the state that the other tendencies are computed from: if something changes the state between two time steps, `set!` for
 # example, the next stage adds the sources of the state before that, and not of the new one.
-sources_go_with_heat() = false
+# (Only host code asks, so it's a value: a method that `__init__` replaces throws away the host code that was built with it.)
+const SOURCES_GO_WITH_HEAT = Ref(false)
+sources_go_with_heat() = SOURCES_GO_WITH_HEAT[]
 adds_sources_with_tendencies(model) =
     sources_go_with_heat() && joins_launches(model.grid.architecture) && sources_can_follow_fluxes(model)
 
@@ -1272,11 +1277,6 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 """
 compute_closure_tendencies_of_stage!(model; overwrite = Val(false)) =
     adds_sources_with_tendencies(model) ? nothing : compute_closure_tendencies!(model; overwrite)
-
-# The kernel of the thermodynamic tendency, in one launch with the `sources` of a closure. Without the limit of registers, the
-# compiler begins loads early, which takes 128 and half of the threads: 24 % slower than with 64 (H100).
-launch_with_sources!(arch, grid, launch, ::Tuple{}) = launch!(arch, grid, launch...)
-launch_with_sources!(arch, grid, launch, sources::Tuple) = launch_together!(arch, grid, launch, sources...; maxregs = 64)
 
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model, overwrite) = compute_closure_tendencies!(Gⁿ, closure_fields, closure, model)
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model) = nothing

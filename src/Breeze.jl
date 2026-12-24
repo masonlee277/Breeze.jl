@@ -376,7 +376,7 @@ function __init__()
     load_kernel_compile_hints_from_env!()
     precompiling = ccall(:jl_generating_output, Cint, ()) == 1
     !precompiling && Oceananigans.Utils.switched_off("F114") && @eval AtmosphereModels leaves_out_zero_fluxes() = false
-    !precompiling && Oceananigans.Utils.switched_on("F165") && @eval AtmosphereModels sources_go_with_heat() = true
+    AtmosphereModels.SOURCES_GO_WITH_HEAT[] = Oceananigans.Utils.switched_on("F165")
     acoustic_enabled = CompressibleEquations.parse_capture_env(
         get(ENV, "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS", "false"), "BREEZE_CAPTURE_ACOUSTIC_SUBSTEPS")
     CompressibleEquations.capture_acoustic_substeps!(acoustic_enabled)
@@ -395,7 +395,7 @@ function __init__()
     AtmosphereModels.colblk_layout_mode!(parse_colblk_layout_env())
     AtmosphereModels.vmm_sel48_enabled!(parse_vmm_sel48_env())
 
-    !precompiling && Oceananigans.Utils.switched_on("F140") && @eval CompressibleEquations shares_sweep_without_advection() = true
+    CompressibleEquations.SHARES_SWEEP_WITHOUT_ADVECTION[] = Oceananigans.Utils.switched_on("F140")
     !precompiling && Oceananigans.Utils.switched_on("F203") && @eval CompressibleEquations leaves_out_absent_base_fluxes() = true
     !precompiling && Oceananigans.Utils.switched_on("F136") && @eval Microphysics.PredictedParticleProperties clears_leftovers() = true
 

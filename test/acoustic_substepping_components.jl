@@ -1012,7 +1012,7 @@ for arch in arches
 
         equations = Breeze.CompressibleEquations
         @eval Oceananigans.Solvers column_scratch_width(::CPU, grid, slots, Nz = size(grid, 3)) = 1
-        together(on) = @eval equations shares_sweep_without_advection() = $on
+        together(on) = equations.SHARES_SWEEP_WITHOUT_ADVECTION[] = on
         function compare(; marked, options...)
             together(false); today, _ = solutions(; options...)
             together(true); new, marks = solutions(; options...)

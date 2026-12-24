@@ -1078,6 +1078,23 @@ function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
     return nothing
 end
 
+computes_in_two_sweeps(closure, buoyancy) =
+    closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength && buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
+
+# In the place of an array that nobody reads: what a kernel writes to it isn't stored
+struct NotStored end
+@inline Base.setindex!(::NotStored, value, indices...) = value
+
+# The two sweeps compute with `ℓˢ`, and `ℓᵐ` is for those who look at the model after a step. So it is only stored by the last stage
+# (a step that ends with an error between its stages leaves the `ℓᵐ` of the step before)
+# It runs only if `F231` is listed in the environment variable `AEOLUS_INFRA_ENABLE`, and is held off by this value until it has been timed
+const MIXING_LENGTH_WAITS = Ref(false)
+function AtmosphereModels.closure_fields_between_stages(fields::TKEClosureFields, closure::FlavorOfTKEClosure, model)
+    MIXING_LENGTH_WAITS[] && switched_on("F231") && computes_in_two_sweeps(closure, Oceananigans.TurbulenceClosures.buoyancy_force(model)) || return fields
+    (; Kᵘ, Kᶜ, Kᵉ, N², ℓˢ, Lᵉ) = fields
+    return (; Kᵘ, Kᶜ, Kᵉ, N², ℓᵐ = NotStored(), ℓˢ, Lᵉ)
+end
+
 # The most registers that a thread of the launch with two sweeps may take. `nothing` leaves it to the compiler, which goes from 64 to 80 if it
 # had to spill
 # (With the approximate saturation of F200 the limit matters more: 0.977 of the time without F200, and 1.070 if the launch says nothing. Timed on an
@@ -1098,8 +1115,7 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     buoyancy = Oceananigans.TurbulenceClosures.buoyancy_force(model)
     column_parameters = column_kernel_parameters(parameters)
 
-    if closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength &&
-       buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
+    if computes_in_two_sweeps(closure, buoyancy)
         # Listing `F200` in the environment variable `AEOLUS_INFRA_ENABLE` turns the first look on
         closure = switched_on("F200") ? with_first_look(closure) : closure
         launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,

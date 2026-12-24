@@ -259,3 +259,40 @@ end
         @test observed ≈ expected rtol=1e-6
     end
 end
+
+@testset "A state that knows its temperature doesn't solve for it again [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    pˢᵗ = FT(1e5)
+    for solver in (TD.NewtonSolver(FT), TD.FixedIterations(3), nothing), θ in FT[0, 250, 300, 340, NaN], ρ in FT[0.1, 1.2], condensate in FT[0, 1e-9, 1e-3, 2e-2]
+        q = TD.MoistureMassFractions(FT(0.01), condensate, condensate / 3)
+        𝒰 = TD.LiquidIceDensityState(θ, q, pˢᵗ, ρ, solver)
+        known = TD.with_known_temperature(𝒰, constants)
+        T = TD.temperature(𝒰, constants)
+        @test isequal(TD.temperature(known, constants), T)
+        @test isequal(TD.air_pressure(known, constants), TD.air_pressure(𝒰, constants))
+        @test isequal(TD.exner_function(known, constants), TD.exner_function(𝒰, constants))
+        @test known.known_temperature isa FT && isnothing(𝒰.known_temperature)
+        # another state is another temperature
+        @test isnothing(TD.with_moisture(known, q).known_temperature)
+        @test isnothing(TD.with_temperature(known, FT(280), constants).known_temperature)
+    end
+    # it returns what it was given, and asks nobody
+    q = TD.MoistureMassFractions(FT(0.01), FT(1e-3), zero(FT))
+    @test TD.temperature(TD.LiquidIceDensityState(FT(300), q, pˢᵗ, FT(1.2), TD.NewtonSolver(FT), TD.VaporEquivalentExponent(), FT(17)), constants) == 17
+    # states with a closed form stay as they are
+    𝒰 = TD.LiquidIcePotentialTemperatureState(FT(300), q, pˢᵗ, FT(9e4))
+    @test TD.with_known_temperature(𝒰, constants) === 𝒰
+end
+
+@testset "The diagnosis solves for the temperature once only if it is asked to (F233)" begin
+    waits = Breeze.AtmosphereModels.TEMPERATURE_IS_SOLVED_ONCE
+    before = waits[]
+    waits[] = true
+    solves(enable, hold_off) = withenv(Breeze.AtmosphereModels.solves_temperature_once, "AEOLUS_INFRA_ENABLE" => enable, "HOLD_OFF_F233" => hold_off)
+    @test !solves("", nothing) && !solves("", "0") && !solves("", "1")
+    @test solves("F233", nothing) && solves("F233", "0") && !solves("F233", "1")
+    for wrong in ("", "2", "true", "yes", " 1")
+        @test_throws ArgumentError solves("F233", wrong)
+    end
+    waits[] = before
+end

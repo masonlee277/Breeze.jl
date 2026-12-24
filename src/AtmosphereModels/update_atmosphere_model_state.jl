@@ -46,8 +46,12 @@ end
 # prognostic fields by a full `Δt` and so must run exactly once per step — the
 # time-steppers invoke it directly. (The tendency-interface microphysics still runs
 # every RK stage as part of `compute_tendencies!`.)
-TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
+#
+# Whoever calls it may have written into a field before, so nothing that a scheme remembers about the fields is relied on.
+function TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true)
+    fields_were_written!(model)
+    return update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
+end
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
 update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=()) =

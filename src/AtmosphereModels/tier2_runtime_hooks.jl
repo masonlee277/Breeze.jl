@@ -120,6 +120,7 @@ end
 FastestFalls{M}(arch, grid) where M = FastestFalls{M}(Utils.LineWords{1}(arch, grid))
 Adapt.adapt_structure(to, falls::FastestFalls{M}) where M = FastestFalls{M}(Adapt.adapt(to, falls.words))
 TimeSteppers.fields_were_written!(falls::FastestFalls) = Utils.forget_lines!(falls.words)
+TimeSteppers.remembers_fields(::FastestFalls) = true
 
 reset_warp_mask!(::FastestFalls) = nothing      # every line is written anew
 

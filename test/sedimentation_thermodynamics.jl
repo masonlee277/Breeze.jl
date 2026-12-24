@@ -4,7 +4,7 @@ using Breeze, Oceananigans, Test
 using KernelAbstractions: @kernel, @index
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, BoundsPreservingWENO
 using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ, ℑzᵃᵃᶠ
-using Oceananigans.TimeSteppers: fields_were_written!, update_state!
+using Oceananigans.TimeSteppers: fields_were_written!, remembers_fields, update_state!
 using Oceananigans.Utils: SumOfArrays, bounds_of_line, launch!
 
 const AM = Breeze.AtmosphereModels
@@ -396,6 +396,7 @@ end
         rain[i, 4, 6] = -45
     end
     @test hidden(falls) > 0
+    @test remembers_fields(falls)
     fields_were_written!(falls)
     @test hidden(falls) == 0
     @test all(c -> question(falls)(c...), cells)

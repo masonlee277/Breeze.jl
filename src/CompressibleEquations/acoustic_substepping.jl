@@ -35,7 +35,7 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
-using Oceananigans.Solvers: AsksOnceAColumn, BatchedTridiagonalSolver, column_scratch_width, compute_factorization!, factors_of_level!, factors_of_system!, first_pivot!,
+using Oceananigans.Solvers: AsksOnceAColumn, BatchedTridiagonalSolver, column_scratch_width, compute_factorization!, factors_of_level!, factors_of_system!, first_pivot!, factors_for_solve,
                             is_identity, mark_columns!, solve!, masked_multiply
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
@@ -3595,7 +3595,7 @@ function launch_march!(substepper, model, stage, start, n)
     before = zero_perturbations(substepper, start, :w)
     predictors = implicit_predictor_arguments(before, model, stage, n == 1, density_after(n - 1, before, stage))
     solve = column_solve_arguments(dynamics, zero_perturbations(substepper, start), model, stage, n == 1)
-    launch!(architecture(grid), grid, :xy, _predict_and_solve_in_one_march!, predictors, solve, (solver.a, solver.b, solver.c), dᵐ⁺, Val(n == 1))
+    launch!(architecture(grid), grid, :xy, _predict_and_solve_in_one_march!, predictors, solve, (solver.a, solver.b, solver.c), dᵐ⁺, factors_for_solve(n == 1))
     return nothing
 end
 

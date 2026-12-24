@@ -130,7 +130,7 @@ reset_warp_mask!(::FastestFalls) = nothing      # every line is written anew
 
 # The words at the lower and the upper face of a cell
 @inline fastest_falls(falls::FastestFalls{M, n}, i, j, k) where {M, n} =
-    Utils.line_word(falls.words, Val(n), i, j, k), Utils.line_word(falls.words, Val(n), i, j, k + 1)
+    @inbounds (Utils.line_word(falls.words, Val(n), i, j, k), Utils.line_word(falls.words, Val(n), i, j, k + 1))      # of interior cells only
 
 @inline mass_falls(::FastestFalls{M}, word) where M = word & (one(UInt32) << (Utils.BOUND_BITS * M) - one(UInt32)) != 0
 

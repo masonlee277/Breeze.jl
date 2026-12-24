@@ -357,7 +357,9 @@ function launch_compute_velocities!(model)
     return nothing
 end
 
-function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
+# `behind_z`: launches `(workspec, kernel!, arguments...)` that go behind that of the vertical momentum, in one launch with it. They
+# may read what it stores in their own cell
+function compute_momentum_tendencies!(model::AtmosphereModel, model_fields; behind_z = ())
     Gρu = model.timestepper.Gⁿ.ρu
     Gρv = model.timestepper.Gⁿ.ρv
     Gρw = model.timestepper.Gⁿ.ρw
@@ -389,21 +391,24 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.thermodynamic_constants)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
-    # The three kernels load the same momenta. In one launch, a thread loads them once
-    launches = (momentum_tendency_launch(model, Gρu, Val(1), model.velocities.u, u_parameters,
-                                         compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args),
-                momentum_tendency_launch(model, Gρv, Val(2), model.velocities.v, v_parameters,
-                                         compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args),
-                vertical_momentum_tendency_launches(model, Gρw, w_args)...)
-    grid = model.grid
-    if switched_off("F169")
-        foreach(launch -> launch!(grid.architecture, grid, launch...), launches)
-    else
-        launch_together!(grid.architecture, grid, launches...)
-    end
+    u_launch = momentum_tendency_launch(model, Gρu, Val(1), model.velocities.u, u_parameters,
+                                        compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args)
+    v_launch = momentum_tendency_launch(model, Gρv, Val(2), model.velocities.v, v_parameters,
+                                        compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args)
+    w_launches = (vertical_momentum_tendency_launches(model, Gρw, w_args)..., behind_z...)
+
+    # The three kernels load the same momenta. In one launch, a thread loads them once. With launches behind it, the vertical one
+    # goes with them, because there are no registers for all
+    groups = switched_off("F169") ? ((u_launch,), (v_launch,), w_launches) :
+             isempty(behind_z) ? ((u_launch, v_launch, w_launches...),) : ((u_launch, v_launch), w_launches)
+    foreach(launches -> launch_group!(model.grid, launches), groups)
 
     return nothing
 end
+
+launch_group!(grid, ::Tuple{}) = nothing
+launch_group!(grid, launches::Tuple{Any}) = launch!(grid.architecture, grid, only(launches)...)
+launch_group!(grid, launches::Tuple) = launch_together!(grid.architecture, grid, launches...)
 
 # What `launch!` takes behind `arch` and `grid` to finish the tendency `G` of one momentum component
 function momentum_tendency_launch(model, G, direction, velocity, parameters,
@@ -637,7 +642,7 @@ function compute_tendencies!(model::AtmosphereModel, callbacks=[])
 end
 
 # The tendency kernels, launched region by region; the callbacks run once on the whole model.
-function launch_compute_tendencies!(model)
+function launch_compute_tendencies!(model; sources_with_heat = launches_sources_with_heat(model))
     grid = model.grid
     arch = grid.architecture
 
@@ -663,7 +668,7 @@ function launch_compute_tendencies!(model)
     # The thermodynamic variable may advect with its own velocities, but its condensate
     # sedimentation term pairs with the moisture and tracer tendencies, so it reads theirs.
     # The closure's sources go into its launch if they can. They are added to the scalars' fluxes, which come first then.
-    sources = launches_sources_with_heat(model) ?
+    sources = sources_with_heat ?
               closure_source_launches(model.timestepper.Gⁿ, model.closure_fields, model.closure, model, Val(true)) : ()
     isempty(sources) || compute_scalar_tendencies!(model, model_fields, advecting_velocities, compute_scalar_tendency!)
     compute_thermodynamic_tendency!(model, thermodynamic_tendency_arguments(model, model_fields), advecting_velocities.w, sources)
@@ -1138,15 +1143,18 @@ end
 # The launches, `(workspec, kernel!, arguments...)`, that add the sources of a closure to the tendencies, if it has told them
 closure_source_launches(Gⁿ, closure_fields, closure, model, accumulate) = ()
 
-# Whether the sources of the closure are added in `compute_tendencies!`, in the launch of the thermodynamic tendency, and not at
-# the start of the next stage. The sums keep their order only if nothing else is added to the scalar in between, and the closure
-# can't read the tracers there, which hold specific values. It follows from the model alone, so that both places agree.
-function launches_sources_with_heat(model)
+# Whether the sources of the closure can be added right behind the scalars' fluxes with the same sums as at the start of the next
+# stage: nothing else is added to these scalars in between, and the closure doesn't read the tracers, which hold specific values
+# in `compute_tendencies!`. It follows from the model alone, so that all who ask agree.
+function sources_can_follow_fluxes(model)
     names = closure_tendency_names(model.closure)
-    return !isempty(names) && joins_launches(model.grid.architecture) && !switched_off("F165") &&
-           scalar_tendencies_in_update_state(model.timestepper) && !closure_tendencies_read_tracers(model.closure) &&
+    return !isempty(names) && scalar_tendencies_in_update_state(model.timestepper) && !closure_tendencies_read_tracers(model.closure) &&
            !any(name -> has_flux_bc(prognostic_fields(model)[name].boundary_conditions), names)
 end
+
+# Then they go into the launch of the thermodynamic tendency, if launches can be joined at all
+launches_sources_with_heat(model) =
+    joins_launches(model.grid.architecture) && !switched_off("F165") && sources_can_follow_fluxes(model)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

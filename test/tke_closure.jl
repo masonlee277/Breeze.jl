@@ -577,6 +577,35 @@ end
         end
     end
 
+    @testset "the sources go into the launch of the thermodynamic tendency" begin
+        AM = Breeze.AtmosphereModels
+        can_follow(; closure = closure, options...) = AM.sources_can_follow_fluxes(AtmosphereModel(grid; closure, options...))
+        @test can_follow()
+        # Not if something is added to the TKE's tendency in between, or if the closure reads the density of the TKE
+        @test !can_follow(; boundary_conditions = (; ρe = FieldBoundaryConditions(bottom = FluxBoundaryCondition(FT(1)))))
+        @test !can_follow(; closure = TKEBasedTurbulenceClosure(ExplicitTimeDiscretization()))
+        @test !can_follow(; closure = ScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = FT(1), κ = FT(1)))
+        @test !can_follow(; closure = nothing)
+
+        # Both orders give the same bits
+        model = AtmosphereModel(grid; closure, advection = WENO())
+        set!(model; θ = z -> 300 + FT(0.003) * z, u = z -> sin(z / 7), v = z -> cos(z / 5))
+        set_tke!(model, FT(0.5))
+        Gⁿ = model.timestepper.Gⁿ
+        tendencies(compute!) = (foreach(G -> fill!(parent(G), NaN), Gⁿ); compute!(); map(G -> Array(interior(G)), Tuple(Gⁿ)))
+        function compute!(sources_with_heat)
+            AM.tracer_density_to_specific!(model)
+            AM.launch_compute_tendencies!(model; sources_with_heat)
+            AM.tracer_specific_to_density!(model)
+            sources_with_heat || AM.compute_closure_tendencies!(model)
+        end
+        separate, together = tendencies(() -> compute!(false)), tendencies(() -> compute!(true))
+        @test all(G -> all(isfinite, G), separate)
+        @test all(map(isequal, separate, together))
+        without_sources = tendencies(() -> (AM.tracer_density_to_specific!(model); AM.launch_compute_tendencies!(model; sources_with_heat = false); AM.tracer_specific_to_density!(model)))
+        @test !isequal(without_sources[findfirst(==(:ρe), keys(Gⁿ))], together[findfirst(==(:ρe), keys(Gⁿ))])
+    end
+
     @testset "dissipation decays TKE at the analytic rate" begin
         # No TKE diffusion, no wind, no stratification: each cell decays as ∂ₜe = -ℂᴰ e^{3/2}/ℓ
         # with ℓ = ℂˢ z, i.e. e(t) = (e₀^{-1/2} + ℂᴰ t / 2ℓ)^{-2}

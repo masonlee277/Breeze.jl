@@ -1085,8 +1085,10 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
 
     if closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength &&
        buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
+        # With F200 the kernel takes 64 registers without a limit, too, but then other passes load five numbers a level more, and it is
+        # 9 % slower than with one (H100). FOR TIMING, until the passes find that out
         launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,
-                closure_fields, grid, closure, model.velocities, tracers, buoyancy)
+                closure_fields, grid, closure, model.velocities, tracers, buoyancy; maxregs = asks_approximate_saturation_first() ? 64 : nothing)
         return nothing
     end
 

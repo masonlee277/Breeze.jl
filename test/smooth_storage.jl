@@ -84,10 +84,10 @@ end
         @test length(smooth_ratios(model)) == 5 && !has(smooth_storage(model), μ.qᵛ) && has(smooth_storage(model), μ.qᶜˡ)
     end
     # The other three only if both are asked for: without `F200` the closure would load them on every level
-    withenv("AEOLUS_INFRA_ENABLE" => "F200,F187r") do
+    withenv("AEOLUS_INFRA_ENABLE" => "F200,F217") do
         @test length(smooth_ratios(model)) == 9 && all(name -> has(smooth_storage(model), μ[name]), (:qʳ, :qⁱ, :qʷⁱ))
     end
-    withenv(() -> (@test length(smooth_ratios(model)) == 6), "AEOLUS_INFRA_ENABLE" => "F187r")
+    withenv(() -> (@test length(smooth_ratios(model)) == 6), "AEOLUS_INFRA_ENABLE" => "F217")
     # Without ice only its ratios are missing, and a scheme that says nothing has none
     @test AtmosphereModels.smooth_ratios(model.microphysics, (; μ.qᵛ, μ.qᶜˡ, μ.nʳ, μ.qʳ)) === (μ.qᵛ, μ.qᶜˡ, μ.nʳ)
     @test AtmosphereModels.smooth_ratios(nothing, μ) === ()

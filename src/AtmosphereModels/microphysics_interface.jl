@@ -29,7 +29,8 @@ using Breeze.Utils: sum_properties
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.BoundaryConditions: BoundaryCondition, NormalFlow
 using Oceananigans.Fields: set!, ZeroField, ZFaceField
-using Oceananigans.Grids: Flat, Periodic, topology
+using Oceananigans.Grids: Flat, Periodic, inactive_cell, topology
+using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
 using Oceananigans.Operators: Azᶜᶜᶠ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, V⁻¹ᶜᶜᶜ, δzᵃᵃᶜ
 
 #####
@@ -812,6 +813,13 @@ moisture_forcing_names(microphysics) = (moisture_prognostic_name(microphysics), 
     qᵖ = precipitating_mass_fraction(i, j, k, microphysics, microphysical_fields)
     return qᵖ, abs(qᵖ)
 end
+
+# Is a cell below the top outside of the walls, or inside of the ground? (Not `inactive_cell`: in a loop up a column that begins above the
+# ground the compiler sees that this one is false, and loads nothing for the other case)
+@inline behind_wall(i, j, k, grid) = (k < 1) | outside(i, topology(grid, 1), grid.Nx) | outside(j, topology(grid, 2), grid.Ny)
+@inline behind_wall(i, j, k, grid::ImmersedBoundaryGrid) = inactive_cell(i, j, k, grid)
+@inline outside(i, ::Type{<:Union{Periodic, Flat}}, N) = false
+@inline outside(i, topology, N) = (i < 1) | (i > N)
 
 
 """

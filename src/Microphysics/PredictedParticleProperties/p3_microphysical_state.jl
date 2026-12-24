@@ -16,7 +16,7 @@ const P3 = PredictedParticlePropertiesMicrophysics
     @inbounds μ.qʳ[i, j, k] + μ.qⁱ[i, j, k] + μ.qʷⁱ[i, j, k]
 
 @inline function AM.approximate_precipitating_mass_fraction(i, j, k, grid, p3::P3, μ, ρ)
-    if inactive_cell(i, j, k, grid)
+    if AM.behind_wall(i, j, k, grid)
         qᵖ = AM.precipitating_mass_fraction(i, j, k, p3, μ)
         return qᵖ, abs(qᵖ)
     end
@@ -376,11 +376,11 @@ end
     Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps)})
 
 # The closure reads vapor, rain, ice and the water on it. Of these only vapor is here, and `F187v` in the environment variable
-# `AEOLUS_INFRA_DISABLE` takes it out. With `F200` it reads the other three on a hundredth of its levels only, and `F187r` beside that
+# `AEOLUS_INFRA_DISABLE` takes it out. With `F200` it reads the other three on a hundredth of its levels only, and `F217` beside that
 # in `AEOLUS_INFRA_ENABLE` brings them here, too
 function AM.smooth_ratios(::P3, μ)
     names = Utils.switched_off("F187v") ? (:qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ) : (:qᵛ, :qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ)
-    names = Utils.switched_on("F200") && Utils.switched_on("F187r") ? (names..., :qʳ, :qⁱ, :qʷⁱ) : names
+    names = Utils.switched_on("F200") && Utils.switched_on("F217") ? (names..., :qʳ, :qⁱ, :qʷⁱ) : names
     return values(μ[filter(in(keys(μ)), names)])
 end
 

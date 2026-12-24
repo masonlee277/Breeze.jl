@@ -11,6 +11,9 @@ using Oceananigans.Advection:
     biased_interpolate_zᶜᶜᶠ,
     BoundsPreservation,
     BoundsPreservingWENO,
+    BoundsPreservingWENO5,
+    explicit_velocity_scale_scalar,
+    extrapolate_stencil,
     LeftBias,
     RightBias,
     upwind_biased_product,
@@ -21,6 +24,7 @@ using Oceananigans.Advection:
     bounded_tracer_flux_divergence_z,
     explicit_velocity_scaleᶜᶜᶠ,
     vertical_scheme,
+    weno_reconstruct_stencil,
     WENO
 
 using Adapt: Adapt
@@ -170,6 +174,29 @@ end
     need_right = (wᵉ < 0) | (wᵗᵉ < 0)
     cᴸ = need_left  ? rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias,  q), i, j, k - 1, grid, θ, q) : zero(grid)
     cᴿ = need_right ? rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, q), i, j, k,     grid, θ, q) : zero(grid)
+    Az = Azᶜᶜᶠ(i, j, k, grid)
+    return (Az * upwind_biased_product(wᵉ, cᴸ, cᴿ), Az * upwind_biased_product(wᵗᵉ, cᴸ, cᴿ))
+end
+
+# The same fluxes for one fall speed `wˢ`, with all that the face needs loaded before the first question, so that a warp waits once. Without
+# anything in the six values both fluxes are zero, and all six are asked, so that they are loaded together.
+AtmosphereModels.loads_whole_face(::BoundsPreservingWENO5) = true
+
+@inline function AtmosphereModels.loaded_sedimentation_face_fluxes(i, j, k, grid, advection::BoundsPreservingWENO5, wˢ, wᵗ, q, Δz⁻¹)
+    ψ = ntuple(n -> (@inline; @inbounds q[i, j, k + n - 4]), Val(6))
+    θ⁻, θ⁺ = @inbounds advection.bounds.limiter[i, j, k - 1], advection.bounds.limiter[i, j, k]
+    zero_pair = (zero(grid), zero(grid))
+    holds_something = reduce(|, map(c -> reinterpret(Unsigned, c) << 1, ψ)) != 0      # (any bit but the sign)
+    (wˢ == 0) | !holds_something && return zero_pair
+    td = time_discretization(advection)
+    w = wᵗ + wˢ
+    wᵉ  = explicit_velocity_scale_scalar(w,  Δz⁻¹, td) * w
+    wᵗᵉ = explicit_velocity_scale_scalar(wᵗ, Δz⁻¹, td) * wᵗ
+    (wᵉ == 0) & (wᵗᵉ == 0) && return zero_pair
+    ψₛ = extrapolate_stencil(ψ, i, j, k, grid, advection, Val(3), (Center(), Center(), Center()), q)
+    reconstruction(bias, c, θ) = (@inline; rescaled_reconstruction(weno_reconstruct_stencil(ψₛ, grid, advection, bias), c, θ))
+    cᴸ = (wᵉ > 0) | (wᵗᵉ > 0) ? reconstruction(LeftBias,  @inbounds(ψ[3]), θ⁻) : zero(grid)
+    cᴿ = (wᵉ < 0) | (wᵗᵉ < 0) ? reconstruction(RightBias, @inbounds(ψ[4]), θ⁺) : zero(grid)
     Az = Azᶜᶜᶠ(i, j, k, grid)
     return (Az * upwind_biased_product(wᵉ, cᴸ, cᴿ), Az * upwind_biased_product(wᵗᵉ, cᴸ, cᴿ))
 end

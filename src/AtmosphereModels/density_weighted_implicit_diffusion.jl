@@ -480,6 +480,10 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     microphysics = sedimentation_microphysics(model.microphysics)
     microphysical_fields = sedimentation_microphysical_fields(model.microphysics, model.microphysical_fields)
     sedimentation_mask = sedimentation_active_warps(model.microphysics, model.microphysical_fields)
+    visits_falling_levels(grid, sedimentation_mask, condensates, eltype(G)) &&
+        return launch_falling_levels!(G, model, sedimentation_mask, condensates, tracer_transport_velocity, model.formulation, model.dynamics,
+                                      model.thermodynamic_constants, microphysics, microphysical_fields, specific_prognostic_moisture(model),
+                                      model.temperature)
     workgroup = isnothing(sedimentation_mask) ? nothing : Val((32, 4))
     launch!(grid.architecture, grid, :xyz, _add_sedimentation_tendency!,
             G, grid, condensates, tracer_transport_velocity, model.formulation, model.dynamics,

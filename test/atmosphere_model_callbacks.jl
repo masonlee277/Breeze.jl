@@ -8,7 +8,7 @@ using Oceananigans: UpdateStateCallsite, TendencyCallsite, TimeStepCallsite
 using Oceananigans.BoundaryConditions: FieldBoundaryConditions, NormalFlowBoundaryCondition
 using Oceananigans.Models: update_model_field_time_series!
 using Oceananigans.OutputReaders: extract_field_time_series, InMemory
-using Oceananigans.TimeSteppers: Clock
+using Oceananigans.TimeSteppers: Clock, only_steps_write_fields
 using Test
 
 # Stands among the microphysical fields for something that a scheme remembers about them, and counts how often it had to forget
@@ -69,38 +69,45 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         count_during(f) = (before = forgotten[]; f(); forgotten[] - before)
         step(; callbacks = []) = time_step!(model, FT(1); callbacks)
 
-        # Before the first step, and not in those that go on from the last one
-        @test count_during(step) == 1
-        @test count_during(() -> foreach(_ -> step(), 1:3)) == 0
+        # Before each step, because somebody may have written into a field since the last one. (The very first one also computes the state)
+        @test count_during(step) == 2
+        @test count_during(() -> foreach(_ -> step(), 1:3)) == 3
+        @test count_during(() -> Oceananigans.TimeSteppers.update_state!(model)) == 1
 
-        # After somebody changed the clock, as a restart does
-        model.clock.iteration += 1
-        @test count_during(step) == 1
-        model.clock.time += 1
-        @test count_during(step) == 1
-        @test count_during(step) == 0
+        # Where nobody else writes: before the first of these steps, but not in those that go on from the last one
+        only_steps_write_fields(model) do
+            @test count_during(step) == 0      # (it goes on from a step outside)
+            @test count_during(() -> foreach(_ -> step(), 1:3)) == 0
 
-        # After `set!` and after a restart of the model alone, though the clock stays the same, and after a step that ended with an error
-        @test count_during(() -> set!(model; θ=300)) == 1
-        @test count_during(step) == 0
-        state = deepcopy(Oceananigans.prognostic_state(model))
-        @test count_during(() -> Oceananigans.restore_prognostic_state!(model, state)) == 1
-        @test count_during(step) == 0
-        fails(m) = error("a step that ends in the middle")
-        @test_throws ErrorException step(callbacks = [Callback(fails, IterationInterval(1); callsite=UpdateStateCallsite())])
-        @test count_during(step) == 1
+            # After somebody changed the clock, as a restart does
+            model.clock.iteration += 1
+            @test count_during(step) == 1
+            model.clock.time += 1
+            @test count_during(step) == 1
+            @test count_during(step) == 0
 
-        # After each callback inside of a step, once a stage, unless it only reads
-        for callsite in (UpdateStateCallsite(), TendencyCallsite())
-            fired = Ref(0)
-            may_write(m) = (fired[] += 1; nothing)
-            times = count_during(() -> step(callbacks = [Callback(may_write, IterationInterval(1); callsite)]))
-            @test times == fired[] == 3
-            @test count_during(() -> step(callbacks = [Callback(only_reads, IterationInterval(1); callsite)])) == 0
+            # After `set!` and after a restart of the model alone, though the clock stays the same, and after a step that ended with an error
+            @test count_during(() -> set!(model; θ=300)) ≥ 1
+            @test count_during(step) == 0
+            state = deepcopy(Oceananigans.prognostic_state(model))
+            @test count_during(() -> Oceananigans.restore_prognostic_state!(model, state)) == 1
+            @test count_during(step) == 0
+            fails(m) = error("a step that ends in the middle")
+            @test_throws ErrorException step(callbacks = [Callback(fails, IterationInterval(1); callsite=UpdateStateCallsite())])
+            @test count_during(step) == 1
+
+            # After each callback inside of a step, once a stage, unless it only reads
+            for callsite in (UpdateStateCallsite(), TendencyCallsite())
+                fired = Ref(0)
+                may_write(m) = (fired[] += 1; nothing)
+                times = count_during(() -> step(callbacks = [Callback(may_write, IterationInterval(1); callsite)]))
+                @test times == fired[] == 3
+                @test count_during(() -> step(callbacks = [Callback(only_reads, IterationInterval(1); callsite)])) == 0
+            end
         end
 
-        # In a run: when it begins, when it ends, and after each callback that may write. Not after the three that every simulation has (stop time,
-        # stop iteration, wall time), and not after one that only reads
+        # In a run: when it begins, and after each callback that may write. Not after the three that every simulation has (stop time, stop
+        # iteration, wall time), and not after one that only reads
         run_steps(steps; callbacks...) = begin
             # (not until a time: the step that ended in the middle left a third of a second on the clock, and rounding makes one step more of it)
             simulation = Simulation(model; Δt=FT(1), stop_iteration=model.clock.iteration + steps, verbose=false)

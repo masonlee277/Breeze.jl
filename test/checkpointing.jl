@@ -187,3 +187,58 @@ end
         end
     end
 end
+
+#####
+##### Closure sources that are added with the tendencies
+#####
+
+# On a GPU the sources of a closure are added in `compute_tendencies!`, and not at the start of the next stage. `with_tendencies`
+# chooses it here, so that a processor goes both ways. The bits have to be the same, also if the way changes at a restart: a
+# checkpoint holds no tendencies, and `run!` makes them anew.
+const with_tendencies = Ref(false)
+Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
+    with_tendencies[] && Breeze.AtmosphereModels.sources_can_follow_fluxes(model)
+
+add_to_tke_tendency!(model) = (parent(model.timestepper.Gⁿ.ρe) .+= 1e-3; nothing)
+tendency_callback() = Callback(add_to_tke_tendency!; callsite = Oceananigans.TracerTendencyCallsite())
+
+function run_ways(build, before, after, dir; callback = false)
+    with_tendencies[] = before
+    model = build()
+    simulation = Simulation(model; Δt, stop_iteration = NSPIN, verbose = false)
+    callback && add_callback!(simulation, tendency_callback())
+    simulation.output_writers[:checkpointer] = Checkpointer(model; schedule = IterationInterval(NSPIN), dir)
+    run!(simulation)
+    with_tendencies[] = after
+    model = build()
+    simulation = Simulation(model; Δt, stop_iteration = NSPIN + 1, verbose = false)
+    callback && add_callback!(simulation, tendency_callback())
+    @test_logs (:info, r"Picking up simulation from checkpoint file") run!(simulation; pickup = joinpath(dir, "checkpoint_iteration$(NSPIN).jld2"))
+    return snapshot(model)
+end
+
+same_bits(a, b) = all(name -> isequal(a[name], b[name]), keys(a))
+
+@testset "Checkpoint restart, closure sources added with the tendencies or a stage later [$FT]" for FT in test_float_types()
+    build() = compressible_model(FT; time_discretization = SplitExplicitTimeDiscretization(), closure = TKEBasedTurbulenceClosure(), advection = WENO())
+    @test Breeze.AtmosphereModels.sources_can_follow_fluxes(build())
+    for callback in (false, true)
+        later = mktempdir(dir -> run_ways(build, false, false, dir; callback))
+        for (before, after) in ((true, true), (false, true), (true, false))
+            @test same_bits(later, mktempdir(dir -> run_ways(build, before, after, dir; callback)))
+        end
+    end
+
+    # The test notices a source that is lost, or added twice: here the way changes between two steps, without new tendencies
+    results = map(((false, false), (true, false), (false, true))) do (first_way, second_way)
+        model = build()
+        with_tendencies[] = first_way
+        foreach(_ -> time_step!(model, Δt), 1:3)
+        with_tendencies[] = second_way
+        time_step!(model, Δt)
+        snapshot(model)
+    end
+    @test !same_bits(results[1], results[2])
+    @test !same_bits(results[1], results[3])
+    with_tendencies[] = false
+end

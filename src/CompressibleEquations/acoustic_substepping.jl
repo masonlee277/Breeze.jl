@@ -4218,6 +4218,7 @@ the accumulated perturbations is rounded with the round-off treatment `rounding`
 function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stage, Uᴸ, advection, rounding;
                                     refresh_velocities_and_halos = true,
                                     stage_end_momentum = model.momentum,
+                                    solves_compute_velocities = false,
                                     no_rewind = Val(false),
                                     implicit_advection_base = nothing,
                                     linearize = Val(false),
@@ -4327,7 +4328,10 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
         fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
         AtmosphereModels.compute_velocities!(model; fill_momentum = false, fill_density = false) # filled just above
     elseif !isnothing(model.timestepper.implicit_solver)
-        fill_vertical_halos!(model.dynamics.dry_density, boundary_condition_args(model)...)
+        # The solves read the levels above and below, and with the velocities also the cells beside them. Nobody writes this density until the
+        # next stage, so all of it is filled here. Behind the scalars' solves, those would have to end before the one for the momenta can start
+        fill_density_halos! = solves_compute_velocities ? fill_halo_regions! : fill_vertical_halos!
+        fill_density_halos!(model.dynamics.dry_density, boundary_condition_args(model)...)
     end
 
     return nothing

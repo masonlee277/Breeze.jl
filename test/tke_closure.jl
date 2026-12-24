@@ -1,6 +1,7 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
+using Breeze.AtmosphereModels: ConservationFixer
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,
                                  tke_sink_rate
 using Oceananigans
@@ -1287,12 +1288,20 @@ Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
 
     prognostics(model) = map(field -> Array(interior(field)), values(Oceananigans.prognostic_fields(model)))
 
-    # It adds to the tendency of the TKE, between its fluxes and its sources
-    add_to_tendency!(model) = (parent(model.timestepper.Gⁿ[TKE_NAME]) .+= FT(1e-3); nothing)
+    # Callbacks that add to the tendency of the TKE, between its fluxes and its sources: one of a user, and Breeze's `ConservationFixer`.
+    # That has nothing to correct on a grid without seams, so it gets budgets of 1e-4 of each content per second.
+    a_user(model) = model -> (parent(model.timestepper.Gⁿ[TKE_NAME]) .+= FT(1e-3); nothing)
+    function the_fixer(model)
+        (; densities, positive_contents, acoustic_budgets) = ConservationFixer(model)
+        return ConservationFixer(densities, map(ρc -> Field(Integral(FT(1e-4) * ρc)), densities), positive_contents, acoustic_budgets, Ref(0))
+    end
 
     function simulation_until(iteration, callback)
         simulation = Simulation(sheared_model(); Δt, stop_iteration = iteration, verbose = false)
-        callback && add_callback!(simulation, Callback(add_to_tendency!; callsite = Oceananigans.TracerTendencyCallsite()))
+        isnothing(callback) && return simulation
+        change! = callback(simulation.model)
+        # (as a function, because a checkpoint doesn't restore a fixer)
+        add_callback!(simulation, Callback(model -> change!(model); callsite = Oceananigans.TracerTendencyCallsite()))
         return simulation
     end
 
@@ -1311,13 +1320,25 @@ Breeze.AtmosphereModels.adds_sources_with_tendencies(model::AtmosphereModel) =
     end
 
     @test Breeze.AtmosphereModels.sources_can_follow_fluxes(sheared_model())
-    later = map(callback -> after_restart(false, false, callback), (false, true))
-    @test all(field -> all(isfinite, field), later[1])
-    @test !isequal(later...)
+    without, others... = later = map(callback -> after_restart(false, false, callback), (nothing, a_user, the_fixer))
+    @test all(field -> all(isfinite, field), without)
+    @test all(other -> !isequal(other, without), others)
     @testset "callback: $callback, with the tendencies before and after: $before, $after" for
-            callback in (false, true), (before, after) in ((true, true), (false, true), (true, false))
-        @test isequal(after_restart(before, after, callback), later[1 + callback])
+            (callback, expected) in zip((nothing, a_user, the_fixer), later), (before, after) in ((true, true), (false, true), (true, false))
+        @test isequal(after_restart(before, after, callback), expected)
     end
+
+    # In front of the fixer, the sources would give other sums
+    fixed = map((false, true)) do in_front
+        model = sheared_model()
+        fixer = the_fixer(model)
+        foreach(_ -> time_step!(model, Δt), 1:2)
+        Breeze.AtmosphereModels.launch_compute_tendencies!(model, in_front)
+        fixer(model)
+        in_front || Breeze.AtmosphereModels.compute_closure_tendencies!(model)
+        Array(interior(model.timestepper.Gⁿ[TKE_NAME]))
+    end
+    @test !isequal(fixed...)
 
     # A source that is lost, or added twice, is noticed: here the way changes between two steps, without new tendencies
     function after_change(before, after)
@@ -1343,7 +1364,6 @@ let AM = Breeze.AtmosphereModels
     AM.materialize_microphysical_fields(::HeatingScheme, grid, boundary_conditions) = (; qᵛ = CenterField(grid))
     AM.liquid_mass_fraction(::HeatingScheme, model) = nothing
     AM.ice_mass_fraction(::HeatingScheme, model) = nothing
-    @inline AM.microphysical_state(::HeatingScheme, ρ, μ, 𝒰, velocities) = AM.NothingMicrophysicalState(typeof(ρ))
     @inline AM.maybe_adjust_thermodynamic_state(𝒰, ::HeatingScheme, qᵛ, constants) = 𝒰
     AM.microphysics_model_update!(::HeatingScheme, model) = nothing
     AM.compute_microphysical_tendencies!(::HeatingScheme, model) = (parent(model.timestepper.Gⁿ.ρθ) .+= 1; nothing)
@@ -1351,18 +1371,23 @@ end
 
 @testset "A microphysics that heats keeps its place behind the thermodynamic tendency" begin
     AM = Breeze.AtmosphereModels
-    grid = RectilinearGrid(default_arch; size = (4, 4, 4), halo = (5, 5, 5), extent = (400, 400, 400))
+    grid = RectilinearGrid(default_arch; size = (8, 8, 8), halo = (5, 5, 5), extent = (1000, 1000, 1000))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
     model_with(microphysics) = AtmosphereModel(grid; dynamics, microphysics, closure = TKEBasedTurbulenceClosure())
 
     @test all(m -> AM.leaves_thermodynamic_tendency_alone(m), (nothing, SaturationAdjustment(), InstantaneousPrecipitation(),
                                                               PredictedParticlePropertiesMicrophysics(),
                                                               Breeze.Microphysics.DCMIP2016KesslerMicrophysics()))
+    # Of `BulkMicrophysics`, both parts have to be known
+    bulk(cloud_formation, categories = nothing) = Breeze.Microphysics.BulkMicrophysics(cloud_formation, categories, nothing, nothing)
+    @test AM.leaves_thermodynamic_tendency_alone(bulk(SaturationAdjustment()))
+    @test !AM.leaves_thermodynamic_tendency_alone(bulk(HeatingScheme()))
+    @test !AM.leaves_thermodynamic_tendency_alone(bulk(SaturationAdjustment(), HeatingScheme()))
     @test AM.sources_can_follow_fluxes(model_with(nothing))
 
     model = model_with(HeatingScheme())
     @test !AM.sources_can_follow_fluxes(model)
-    set!(model; θ = 300)
+    set!(model; ρ = model.dynamics.reference_state.density, θ = 300)      # at rest, so that nothing but the scheme heats
     heating(compute!) = (compute!(); Array(interior(model.timestepper.Gⁿ.ρθ)))
     with_tendencies[] = true
     @test all(heating(() -> AM.compute_tendencies!(model)) .≈ 1)

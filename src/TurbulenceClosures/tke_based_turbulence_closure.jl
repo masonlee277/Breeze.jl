@@ -1080,12 +1080,9 @@ end
 
 # The most registers that a thread of the launch with two sweeps may take. `nothing` leaves it to the compiler, which goes from 64 to 80 if it
 # had to spill
+# (With the approximate saturation of F200 the limit matters more: 0.977 of the time without F200, and 1.070 if the launch says nothing. Timed on an
+# H100 with 768x768x100 cells. A compiler pass only begins loads early if it knows that they have to fit into 64 registers)
 const REGISTERS_OF_TWO_SWEEPS = 64
-
-# With the approximate saturation (F200) the launch asks for 64 itself. Timed on an H100 with 768x768x100 cells: 0.977 of the time that the
-# kernel takes without F200, and 1.070 if the launch says nothing. It gets 64 registers then, too, but other code, which loads 16 numbers on
-# a level on the way down and not 11. TODO: why the compiler does that isn't known. If it finds the better code by itself, this can go.
-registers_of_two_sweeps() = asks_approximate_saturation_first() ? 64 : REGISTERS_OF_TWO_SWEEPS
 
 function launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
     grid = model.grid
@@ -1097,7 +1094,7 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     if closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength &&
        buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
         launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,
-                closure_fields, grid, closure, model.velocities, tracers, buoyancy; maxregs = registers_of_two_sweeps())
+                closure_fields, grid, closure, model.velocities, tracers, buoyancy; maxregs = REGISTERS_OF_TWO_SWEEPS)
         return nothing
     end
 

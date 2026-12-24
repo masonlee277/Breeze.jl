@@ -633,17 +633,21 @@ end
 end
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[]; behind_z=())
-    @apply_regionally launch_compute_tendencies!(model, behind_z)
+    # The closure's sources are the last that a scalar's tendency gets, so they come behind the callbacks if there are any
+    sources, called = adds_sources_with_tendencies(model), any(callback -> callback.callsite isa TendencyCallsite, callbacks)
+    @apply_regionally launch_compute_tendencies!(model, sources && !called, behind_z)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)
     end
 
+    sources && called && compute_closure_tendencies!(model)
     return nothing
 end
 
 # The tendency kernels, launched region by region; the callbacks run once on the whole model.
-function launch_compute_tendencies!(model, behind_z = (); sources_with_heat = launches_sources_with_heat(model))
+# `sources_with_heat`: whether the closure's sources go into the launch of the thermodynamic tendency. `behind_z`: see `compute_momentum_tendencies!`
+function launch_compute_tendencies!(model, sources_with_heat = false, behind_z = ())
     grid = model.grid
     arch = grid.architecture
 
@@ -1144,18 +1148,20 @@ end
 # The launches, `(workspec, kernel!, arguments...)`, that add the sources of a closure to the tendencies, if it has told them
 closure_source_launches(Gⁿ, closure_fields, closure, model, accumulate) = ()
 
-# Whether the sources of the closure can be added right behind the scalars' fluxes with the same sums as at the start of the next
-# stage: nothing else is added to these scalars in between, and the closure doesn't read the tracers, which hold specific values
-# in `compute_tendencies!`. It follows from the model alone, so that all who ask agree.
+# Whether the sources of the closure can be added in `compute_tendencies!` with the same sums as at the start of the next stage:
+# nothing else is added to these scalars in between, and the closure doesn't read the tracers, which hold specific values there.
+# It follows from the model alone, so that all who ask agree.
 function sources_can_follow_fluxes(model)
     names = closure_tendency_names(model.closure)
     return !isempty(names) && scalar_tendencies_in_update_state(model.timestepper) && !closure_tendencies_read_tracers(model.closure) &&
            !any(name -> has_flux_bc(prognostic_fields(model)[name].boundary_conditions), names)
 end
 
-# Then they go into the launch of the thermodynamic tendency, if launches can be joined at all
-launches_sources_with_heat(model) =
-    joins_launches(model.grid.architecture) && !switched_off("F165") && sources_can_follow_fluxes(model)
+# Then they are, if launches can be joined at all: in the launch of the thermodynamic tendency they cost less.
+# Listing `F165` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts leaves them to the next stage.
+sources_go_with_heat() = true
+adds_sources_with_tendencies(model) =
+    sources_go_with_heat() && joins_launches(model.grid.architecture) && sources_can_follow_fluxes(model)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -1163,7 +1169,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 [`compute_closure_tendencies!`](@ref) at the start of a stage, unless `compute_tendencies!` has added the sources already.
 """
 compute_closure_tendencies_of_stage!(model; overwrite = Val(false)) =
-    launches_sources_with_heat(model) ? nothing : compute_closure_tendencies!(model; overwrite)
+    adds_sources_with_tendencies(model) ? nothing : compute_closure_tendencies!(model; overwrite)
 
 # The kernel of the thermodynamic tendency, in one launch with the `sources` of a closure. Without the limit of registers, the
 # compiler begins loads early, which takes 128 and half of the threads: 24 % slower than with 64 (H100).

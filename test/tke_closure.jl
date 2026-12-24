@@ -595,14 +595,14 @@ end
         tendencies(compute!) = (foreach(G -> fill!(parent(G), NaN), Gⁿ); compute!(); map(G -> Array(interior(G)), Tuple(Gⁿ)))
         function compute!(sources_with_heat)
             AM.tracer_density_to_specific!(model)
-            AM.launch_compute_tendencies!(model; sources_with_heat)
+            AM.launch_compute_tendencies!(model, sources_with_heat)
             AM.tracer_specific_to_density!(model)
             sources_with_heat || AM.compute_closure_tendencies!(model)
         end
         separate, together = tendencies(() -> compute!(false)), tendencies(() -> compute!(true))
         @test all(G -> all(isfinite, G), separate)
         @test all(map(isequal, separate, together))
-        without_sources = tendencies(() -> (AM.tracer_density_to_specific!(model); AM.launch_compute_tendencies!(model; sources_with_heat = false); AM.tracer_specific_to_density!(model)))
+        without_sources = tendencies(() -> (AM.tracer_density_to_specific!(model); AM.launch_compute_tendencies!(model); AM.tracer_specific_to_density!(model)))
         @test !isequal(without_sources[findfirst(==(:ρe), keys(Gⁿ))], together[findfirst(==(:ρe), keys(Gⁿ))])
     end
 

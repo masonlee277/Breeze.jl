@@ -113,6 +113,39 @@ end
     end
 end
 
+@testset "The mixing length is only stored by the last stage" begin
+    before = Breeze.TurbulenceClosures.MIXING_LENGTH_WAITS[]
+    Breeze.TurbulenceClosures.MIXING_LENGTH_WAITS[] = true
+    enabled(f, names) = withenv(f, "AEOLUS_INFRA_ENABLE" => names)
+    # A step leaves the same behind, also if the mixing length holds NaN when it begins
+    function steps_from_NaN(model)
+        foreach(_ -> (interior(model.closure_fields.ℓᵐ) .= NaN; time_step!(model, 3)), 1:3)
+        return left_behind(model)
+    end
+    expected = enabled(() -> steps(turbulent_bubble()), "F129c")
+    @test all(isfinite, expected.ℓᵐ)
+    @test different(enabled(() -> steps(turbulent_bubble()), "F129c,F231"), expected) == ()
+    @test different(enabled(() -> steps_from_NaN(turbulent_bubble()), "F129c,F231"), expected) == ()
+
+    # What an update leaves behind, and how many numbers of the mixing length it hasn't stored
+    function after_an_update(names, left_to_stage)
+        enabled(names) do
+            model = turbulent_bubble()
+            interior(model.closure_fields.ℓᵐ) .= NaN
+            update_atmosphere_state!(update_radiation!, model, (); compute_tendencies = true, left_to_stage)
+            return left_behind(model), count(isnan, interior(model.closure_fields.ℓᵐ)), length(interior(model.closure_fields.ℓᵐ))
+        end
+    end
+    # Between two stages it is left out, and nothing else changes. If somebody could look, or without the kernel that is meant, it is stored
+    for (names, others, left_to_stage, is_stored) in (("F129c,F231", "F129c", (:unread_halos,), false), ("F129c,F231", "F129c", (), true), ("F231", "", (:unread_halos,), true))
+        (fields, missing_numbers, all_numbers), (control, missing_in_control, _) = after_an_update(names, left_to_stage), after_an_update(others, left_to_stage)
+        @test missing_in_control == 0
+        @test missing_numbers == (is_stored ? 0 : all_numbers)
+        @test different(fields, control) == (is_stored ? () : (:ℓᵐ,))
+    end
+    Breeze.TurbulenceClosures.MIXING_LENGTH_WAITS[] = before
+end
+
 # A scheme from elsewhere that spreads the moisture horizontally, from densities in the halos
 struct SpreadsMoisture end
 struct ForeignLength <: Breeze.TurbulenceClosures.AbstractMixingLength end

@@ -60,7 +60,7 @@ update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=t
 function compute_closure_fields_and_halos!(model, left_to_stage = ())
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
         if :unread_halos in left_to_stage
-            compute_closure_fields!(model.closure_fields, model.closure, model; parameters = :xyz)
+            compute_closure_fields!(closure_fields_between_stages(model.closure_fields, model.closure, model), model.closure, model; parameters = :xyz)
             spoils_halos(left_to_stage) && foreach(field -> forget_halo_regions!((field,); only_rim = true), fields_without_halos(model.closure_fields, model.closure))
         else
             @apply_regionally compute_horizontally_extended_closure_fields!(model)
@@ -606,6 +606,9 @@ end
 # to be all: then the closure is computed one cell past the interior, and what it reads there needs halos.
 fields_without_halos(closure_fields, closure) = nothing
 fields_without_halos(::Nothing, ::Nothing) = ()
+
+# What `compute_closure_fields!` gets between two stages, where nobody but this package looks at the fields: a closure can leave out what only others read
+closure_fields_between_stages(closure_fields, closure, model) = closure_fields
 
 # Closure fields are computed one cell past the interior in x and y, from inputs whose halos are
 # already filled, so that across a seam between ranks only local halos need filling.

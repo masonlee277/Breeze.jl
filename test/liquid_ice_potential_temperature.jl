@@ -285,14 +285,10 @@ end
 end
 
 @testset "The diagnosis solves for the temperature once only if it is asked to (F233)" begin
-    waits = Breeze.AtmosphereModels.TEMPERATURE_IS_SOLVED_ONCE
-    before = waits[]
-    waits[] = true
     solves(enable, hold_off) = withenv(Breeze.AtmosphereModels.solves_temperature_once, "AEOLUS_INFRA_ENABLE" => enable, "HOLD_OFF_F233" => hold_off)
     @test !solves("", nothing) && !solves("", "0") && !solves("", "1")
     @test solves("F233", nothing) && solves("F233", "0") && !solves("F233", "1")
     for wrong in ("", "2", "true", "yes", " 1")
         @test_throws ArgumentError solves("F233", wrong)
     end
-    waits[] = before
 end

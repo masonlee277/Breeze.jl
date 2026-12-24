@@ -853,6 +853,9 @@ end
 
 # Σ over the condensate masses of their sensitivity times the value of `fields` at (i, j, k). A
 # mass with liquid fraction f holds f Λˡ + (1 − f) Λⁱ.
+@inline condensate_sensitivity_sum(i, j, k, λˡ, λⁱ, liquid_fractions::Utils.KeptNumbers, fields) =
+    condensate_sensitivity_sum(i, j, k, λˡ, λⁱ, liquid_fractions[], fields)
+
 @inline condensate_sensitivity_sum(i, j, k, λˡ, λⁱ, ::Tuple{}, ::Tuple{}) = zero(λˡ)
 
 @inline function condensate_sensitivity_sum(i, j, k, λˡ, λⁱ, liquid_fractions::Tuple, fields::Tuple)
@@ -878,7 +881,7 @@ function moisture_content_state(substepper, model)
             ρᵈ = model.dynamics.dry_density, ρ = model.dynamics.total_density,
             temperature = model.temperature,
             qᵛᵉ = specific_prognostic_moisture(model), Λᴴ = substepper.fixed_composition_sensitivity,
-            liquid_fractions = condensate_liquid_fractions(microphysics, condensate_vals))
+            liquid_fractions = Utils.KeptNumbers(condensate_liquid_fractions(microphysics, condensate_vals)))
 end
 
 function moisture_content_densities(substepper, model, U⁰)

@@ -19,12 +19,15 @@ using Test
 FT = Float32
 constants = ThermodynamicConstants(FT)
 
-# Sides that keep the state outside of the domain in the field itself, of all kinds of fields that take turns
-function radiating_sides()
-    scheme = PerturbationAdvection(FT)
-    value(c) = (bc = ValueBoundaryCondition(FT(c); scheme); FieldBoundaryConditions(west = bc, east = bc))
-    flow = NormalFlowBoundaryCondition(FT(6); scheme)
-    return (ρu = FieldBoundaryConditions(west = flow, east = flow), ρθ = value(330), ρqᵉ = value(0.01), ρc = value(0.5))
+# Sides that keep a state outside of the cells, in the field itself. A radiating scheme does so, and a function that reads its own old value
+own_old_face(j, k, grid, clock, fields) = @inbounds fields.ρu[grid.Nx + 1, j, k] / 2 + 3
+own_old_halo(j, k, grid, clock, fields) = @inbounds fields.ρc[grid.Nx + 1, j, k] / 2 + FT(0.2)
+
+function sides_with_a_state()
+    radiating(c) = (bc = ValueBoundaryCondition(FT(c); scheme = PerturbationAdvection(FT)); FieldBoundaryConditions(west = bc, east = bc))
+    return (ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(FT(6)), east = NormalFlowBoundaryCondition(own_old_face; discrete_form = true)),
+            ρc = FieldBoundaryConditions(west = ValueBoundaryCondition(FT(0.5)), east = ValueBoundaryCondition(own_old_halo; discrete_form = true)),
+            ρθ = radiating(330), ρqᵉ = radiating(0.01))
 end
 
 # A moist bubble in shear. The closure solves for the momentum in columns, too, right behind the acoustic loop
@@ -66,7 +69,7 @@ end
 
 contents(model) = map(field -> Array(interior(field)), prognostic_fields(model))
 
-@testset "Memories that hold nothing between two steps, $name" for (name, sides) in ("periodic" => (;), "radiating sides" => radiating_sides())
+@testset "Memories that hold nothing between two steps, $name" for (name, sides) in ("periodic" => (;), "sides with a state" => sides_with_a_state())
     expected = let model = sheared_bubble(false, sides)
         map(_ -> (time_step!(model, 3); contents(model)), 1:5)
     end
@@ -83,21 +86,26 @@ end
 # A scheme that this package has never heard of
 struct SchemeOfAUser end
 
-@testset "Only fields whose halos can be filled anew take turns" begin
-    keeps_state = AtmosphereModels.keeps_state
-    for bc in (nothing, FluxBoundaryCondition(1), GradientBoundaryCondition(1), ValueBoundaryCondition(1), NormalFlowBoundaryCondition(1), NormalFlowBoundaryCondition(nothing))
-        @test !keeps_state(bc)
+@testset "Only fields whose halos are filled anew take turns" begin
+    grid = RectilinearGrid(default_arch, FT; size = (4, 4), extent = (1, 1), topology = (TwoSided{Open, Open}, Flat, Bounded))
+    keeps_state(east) = AtmosphereModels.keeps_state_outside(CenterField(grid; boundary_conditions = FieldBoundaryConditions(grid, (Center(), Center(), Center()); east)))
+    reads_itself(z, t, ρc) = ρc
+    for east in (FluxBoundaryCondition(1), FluxBoundaryCondition(own_old_halo; discrete_form = true), GradientBoundaryCondition(1), ValueBoundaryCondition(1),
+                 ValueBoundaryCondition((z, t) -> z))
+        @test !keeps_state(east)
     end
-    for scheme in (PerturbationAdvection(FT), SchemeOfAUser())
-        @test keeps_state(ValueBoundaryCondition(1; scheme))
-        @test keeps_state(NormalFlowBoundaryCondition(1; scheme))
+    for east in (nothing, ValueBoundaryCondition(1; scheme = PerturbationAdvection(FT)), ValueBoundaryCondition(1; scheme = SchemeOfAUser()),
+                 ValueBoundaryCondition(own_old_halo; discrete_form = true), GradientBoundaryCondition(own_old_halo; discrete_form = true),
+                 ValueBoundaryCondition(reads_itself; field_dependencies = :ρc))
+        @test keeps_state(east)
     end
     @testset "Sharing memory: $share" for share in (true, false)
         # none of them gets lost because of a harmless condition: that would only cost time, and nobody would see it
-        fields = prognostic_fields(sheared_bubble(share, (;)))
-        @test all(field -> is_cow_parent(parent(field)) == share, fields)
-        fields = prognostic_fields(sheared_bubble(share, radiating_sides()))
-        @test !any(name -> is_cow_parent(parent(fields[name])), keys(radiating_sides()))
+        model = sheared_bubble(share, (;))
+        @test all(field -> is_cow_parent(parent(field)) == share, (prognostic_fields(model)..., model.timestepper.U⁰...))
+        @test all(pair -> is_cow_parent(parent(first(pair))) == share, fields_and_copies(model))
+        fields = prognostic_fields(sheared_bubble(share, sides_with_a_state()))
+        @test !any(name -> is_cow_parent(parent(fields[name])), keys(sides_with_a_state()))
         @test is_cow_parent(parent(fields.ρe)) == share
     end
 end

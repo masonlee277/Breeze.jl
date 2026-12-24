@@ -2,10 +2,11 @@
 ##### Opt-in runtime hooks for GPU field layouts, VMM tagging, sparse warp masks, and CoW swaps
 #####
 
-using Oceananigans: instantiated_location
+using Oceananigans: Face, instantiated_location, location
 using Oceananigans.Architectures: ReactantState, architecture, array_type, child_architecture
+using Oceananigans.BoundaryConditions: BoundaryConditions, BoundaryCondition, ContinuousBoundaryFunction, DistributedCommunication, Flux, Gradient, NormalFlow, Value
 using Oceananigans.Fields: Field
-using Oceananigans.Grids: Grids, offset_data
+using Oceananigans.Grids: Flat, Grids, offset_data, topology
 using Oceananigans.Utils: Utils, StaticStridesOffsetArray, isregional, rewrap
 
 #####
@@ -147,15 +148,20 @@ end
 # The field, and a second one for copies of it that shares its memory until one of them is written to (`prepare_cow_write!`), so that
 # a copy moves nothing. `nothing` in its place where fields can't share memory. Listing `F16w` in the environment variable
 # `AEOLUS_INFRA_DISABLE` turns it off.
-field_with_copy(field) = can_share_memory(field) && !Utils.switched_off("F16w") ? cow_pair_scalar_field(field) : (field, nothing)
+function field_with_copy(field)
+    lid_is_computed = true      # (of both vertical velocities)
+    shares = can_share_memory(field; lid_is_computed) && !Utils.switched_off("F16w")
+    return shares ? cow_pair_scalar_field(field; lid_is_computed) : (field, nothing)
+end
 
-can_share_memory(field) = cow_scalar_swap_available() && !isregional(field.grid) && field.data isa StaticStridesOffsetArray && !keeps_state_outside(field) &&
-                          !(child_architecture(architecture(field.grid)) isa ReactantState)
+can_share_memory(field; lid_is_computed = false) =
+    cow_scalar_swap_available() && !isregional(field.grid) && field.data isa StaticStridesOffsetArray &&
+    !(child_architecture(architecture(field.grid)) isa ReactantState) && !keeps_state_outside(field; lid_is_computed)
 
 # The field, with memory that it can share with another one after `copy_parent!`, until one of them is written to. For a pair that is
 # made in two places. Listing `F16d` in `AEOLUS_INFRA_DISABLE` turns it off.
-function shareable_field(field)
-    can_share_memory(field) && !Utils.switched_off("F16d") || return field
+function shareable_field(field; lid_is_computed = false)
+    can_share_memory(field; lid_is_computed) && !Utils.switched_off("F16d") || return field
     memory = getfield(Utils, :CoWPointerSwapArray)(parent(field); allocate_spare = false)
     return Field(instantiated_location(field), field.grid; data = rewrap_field_data(field, memory),
                  field.boundary_conditions, field.indices)
@@ -168,7 +174,7 @@ flow_field(field) = Utils.switched_off("F157") ? field : shareable_field(field)
 function start_state_of_flow(name, field)
     start_state = similar(field)
     copied = Utils.switched_off("F157") || name === :ρᵈ && Utils.switched_off("F157d") || keeps_state_outside(field)
-    return copied ? start_state : shareable_field(start_state)
+    return copied ? start_state : shareable_field(start_state; lid_is_computed = true)      # (the lid moves along with that of the field)
 end
 
 # Who holds the values of `field` once it has got other memory to be overwritten (`prepare_cow_write!`): the first copy that shares its memory now
@@ -178,23 +184,31 @@ holder_of_values(field, copy, copies...) = copy isa Field && same_memory(field, 
 same_memory(field, copy) = getfield(Utils, :active_data)(parent(field)) === getfield(Utils, :active_data)(parent(copy))
 same_memory(field, ::Nothing) = false
 
-# Whether a field holds something outside of its cells that nobody can compute again, and that it would lose with other memory. A boundary
-# condition with a scheme like `PerturbationAdvection` keeps its state there, in the halo or at the last face. These are the conditions
-# that keep nothing, because each fill of the halos writes all of it. Of any other one, like a scheme of a user, it isn't known.
-function keeps_state_outside(field)
+# Whether a field may hold something outside of its cells that a fill of its halos doesn't compute anew: it would lose that with other
+# memory. A condition with a scheme like `PerturbationAdvection` keeps its state in the halo or at the last face, a function may read its
+# own old value there, and a side without a condition isn't filled at all. So this knows the conditions that keep nothing, and any other
+# one, like a scheme of a user, counts as one that does. That costs only time. With `lid_is_computed`, whoever computes the field does so on
+# its walls, too.
+function keeps_state_outside(field; lid_is_computed = false)
     bcs = field.boundary_conditions
-    return !isnothing(bcs) && any(keeps_state, (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top))
+    isnothing(bcs) && return true
+    ways = ((bcs.west, bcs.east), (bcs.south, bcs.north), (bcs.bottom, bcs.top))
+    return any(zip(ways, topology(field.grid), location(field))) do (way, topo, loc)
+        needs_none = topo === Flat || loc === Nothing || lid_is_computed && loc === Face
+        any(bc -> isnothing(bc) ? !needs_none : !is_filled_anew(bc), way)
+    end
 end
 
-# (`Periodic` is also the name of a topology.)
-const StatelessClassification = Union{BoundaryConditions.Periodic, BoundaryConditions.Flux, BoundaryConditions.Gradient, BoundaryConditions.Mixed,
-                                      BoundaryConditions.Value{Nothing}, BoundaryConditions.NormalFlow{Nothing}, BoundaryConditions.Zipper,
-                                      BoundaryConditions.DistributedCommunication, BoundaryConditions.MultiRegionCommunication}
-keeps_state(::Union{Nothing, BoundaryConditions.BoundaryCondition{<:StatelessClassification}}) = false
-keeps_state(boundary_condition) = true
+# (Filling a halo doesn't ask for a flux. `Periodic` is also the name of a topology.)
+is_filled_anew(bc) = false
+is_filled_anew(::BoundaryCondition{<:Union{BoundaryConditions.Periodic, Flux, DistributedCommunication}}) = true
+is_filled_anew(bc::BoundaryCondition{<:Union{Value{Nothing}, Gradient, NormalFlow{Nothing}}}) = is_given(bc.condition)
 
-function cow_pair_scalar_field(field::Field)
-    if !(field.data isa StaticStridesOffsetArray) || keeps_state_outside(field)
+is_given(condition) = condition isa Union{Nothing, Number, AbstractArray}
+is_given(condition::ContinuousBoundaryFunction) = isempty(condition.field_dependencies)
+
+function cow_pair_scalar_field(field::Field; lid_is_computed = false)
+    if !(field.data isa StaticStridesOffsetArray) || keeps_state_outside(field; lid_is_computed)
         initial_field = with_gpu_field_layout(:default; compressed = false) do
             similar(field)
         end

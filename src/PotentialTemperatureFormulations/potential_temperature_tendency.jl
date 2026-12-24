@@ -50,7 +50,6 @@ end
 
 function AtmosphereModels.compute_thermodynamic_tendency!(model::PotentialTemperatureModel, common_args, tracer_transport_velocity, sources = ())
     grid = model.grid
-    arch = grid.architecture
 
     ρθ_args = (
         Val(1),
@@ -62,7 +61,7 @@ function AtmosphereModels.compute_thermodynamic_tendency!(model::PotentialTemper
         model.temperature)
 
     Gρθ = model.timestepper.Gⁿ.ρθ
-    AtmosphereModels.launch_with_sources!(arch, grid, (:xyz, compute_potential_temperature_tendency!, Gρθ, grid, ρθ_args), sources)
+    AtmosphereModels.launch_group!(grid, ((:xyz, compute_potential_temperature_tendency!, Gρθ, grid, ρθ_args), sources...))
     add_sedimentation_tendency!(Gρθ, model, tracer_transport_velocity)
     return nothing
 end

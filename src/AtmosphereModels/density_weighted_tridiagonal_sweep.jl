@@ -8,11 +8,12 @@
 using Oceananigans.Advection: implicit_vertical_velocityᶜᶜᶜ
 using Oceananigans.Architectures: CPU, GPU
 using Oceananigans.DistributedComputations: Distributed
-using Oceananigans.Grids: AbstractGrid, ZFlatGrid, TwoSided, Closed, peripheral_node, topology
+using Oceananigans.Grids: AbstractGrid, RectilinearGrid, ZFlatGrid, TwoSided, Closed, peripheral_node, topology
 using Oceananigans.Operators: Δz⁻¹, V⁻¹
-using Oceananigans.Solvers: BatchedTridiagonalSolver, LoadLevels, float_eltype, get_coefficient, load_arguments, load_spacings, masked_multiply,
+using Oceananigans.Solvers: AsksOnceAColumn, BatchedTridiagonalSolver, LoadLevels, float_eltype, get_coefficient, load_arguments, load_spacings, masked_multiply,
                             solve_columns_locally!
 using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, getclosure, ivd_diffusivity
+using Oceananigans.Utils: as_from_memory
 
 const NativeArchitecture = Union{CPU, GPU, Distributed{<:Union{CPU, GPU}}}
 const NativeGrid = AbstractGrid{<:Any, <:Any, <:Any, <:Any, <:NativeArchitecture}
@@ -180,20 +181,41 @@ end
            masked_multiply(advective_upper, advection_inverse_density)
 end
 
+#####
+##### Entries of a row
+#####
+##### An entry is masked: where its flux is zero, the inverse density may be infinite. A sweep without advection that asks once a column whether an entry
+##### was zero (`AsksOnceAColumn`, in the place of the advection scheme) needs no mask, and no question whether a face lies at an end of the column.
+#####
+
+const UnmaskedOperator = DensityWeightedImplicitOperator{AsksOnceAColumn}
+
+@inline row_entry(operator, diffusive_term, advective_term, inverse_densities) = combine_flux(operator.density, diffusive_term, advective_term, inverse_densities)
+@inline row_entry(::UnmaskedOperator, diffusive_term, advective_term, (inverse_density, _)) = as_from_memory(diffusive_term * inverse_density)
+
+@inline upper_term(operator, diffusive_upper, advective_upper) = upper_flux(operator.density, diffusive_upper, advective_upper)
+@inline upper_term(::UnmaskedOperator, diffusive_upper, advective_upper) = diffusive_upper
+
+@inline upper_entry(operator, upper, inverse_densities) = scale_upper(upper, inverse_densities)
+@inline upper_entry(::UnmaskedOperator, upper, (inverse_density, _)) = as_from_memory(upper * inverse_density)
+
+# The conductance of a face between two cells of the column, zero where the face is on or behind a boundary
+@inline inner_conductance(operator, conductance, i, j, k, grid, ℓx, ℓy) = conductance * !peripheral_node(i, j, k, grid, ℓx, ℓy, Face())
+@inline inner_conductance(::UnmaskedOperator, conductance, i, j, k, grid::RectilinearGrid, ::Center, ::Center) = as_from_memory(conductance)
+
 @inline function row_diagonal(i, j, k, grid, ℓz, args, diffusive_diagonal, advective_diagonal, inverse_densities)
     clo, K, id, ℓx, ℓy, _, Δt, clk, fields, operator, _, _, top_bc, bottom_bc, immersed_bc, ϕ_bc = args
     linear_term = _implicit_linear_coefficient(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
     boundary_diagonal = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ_bc)
-    flux_diagonal = combine_flux(operator.density, diffusive_diagonal, advective_diagonal, inverse_densities)
+    flux_diagonal = row_entry(operator, diffusive_diagonal, advective_diagonal, inverse_densities)
     return one(grid) - Δt * linear_term + flux_diagonal + boundary_diagonal
 end
 
-@inline center_diffusive_conductance(i, j, k, grid, ::Nothing, K, id, ℓx, ℓy, Δt, clk, fields, face_density) = zero(grid)
+@inline center_diffusive_conductance(i, j, k, grid, ::Nothing, K, id, ℓx, ℓy, Δt, clk, fields, face_density, operator) = zero(grid)
 
-@inline function center_diffusive_conductance(i, j, k, grid, clo, K, id, ℓx, ℓy, Δt, clk, fields, face_density)
+@inline function center_diffusive_conductance(i, j, k, grid, clo, K, id, ℓx, ℓy, Δt, clk, fields, face_density, operator)
     diffusivity = total_ivd_diffusivity(i, j, k, grid, clo, K, id, ℓx, ℓy, Face(), clk, fields)
-    active = !peripheral_node(i, j, k, grid, ℓx, ℓy, Face())
-    return Δt * diffusivity * Δz⁻¹(i, j, k, grid, ℓx, ℓy, Face()) * face_density * active
+    return inner_conductance(operator, Δt * diffusivity * Δz⁻¹(i, j, k, grid, ℓx, ℓy, Face()) * face_density, i, j, k, grid, ℓx, ℓy)
 end
 
 @inline center_advective_face_flux(i, j, k, grid, scheme, w, Δt, ℓx, ℓy, face_density) = (zero(grid), zero(grid), false, false)
@@ -258,18 +280,18 @@ end
     downward_flux_below = boundary_bottom_advection(i, j, grid, scheme, w, Δt, ℓx, ℓy, ρ)
 
     if Nz >= 2
-        conductance_above = center_diffusive_conductance(i, j, 2, grid, clo, K, id, ℓx, ℓy, Δt, clk, fields, face_densities[1])
+        conductance_above = center_diffusive_conductance(i, j, 2, grid, clo, K, id, ℓx, ℓy, Δt, clk, fields, face_densities[1], operator)
         upward_flux, downward_flux, active_face, active_diagonal =
             center_advective_face_flux(i, j, 2, grid, scheme, w, Δt, ℓx, ℓy, face_densities[2])
         upward_flux_above = upward_flux * active_diagonal
         downward_flux_above = downward_flux * active_diagonal
-        upper_numerator = upper_flux(operator.density, -conductance_above * inverse_spacing, downward_flux * active_face * inverse_volume)
+        upper_numerator = upper_term(operator, -conductance_above * inverse_spacing, downward_flux * active_face * inverse_volume)
     else
         conductance_above = zero(grid)
         upward_flux = zero(grid)
         upward_flux_above = boundary_top_advection(i, j, 1, grid, scheme, w, Δt, ℓx, ℓy, ρ)
         downward_flux_above = zero(grid)
-        upper_numerator = upper_flux(operator.density, zero(grid), zero(grid))
+        upper_numerator = upper_term(operator, zero(grid), zero(grid))
     end
 
     b¹ = row_diagonal(i, j, 1, grid, Center(), args,
@@ -294,21 +316,21 @@ end
     upward_flux_below = scheme isa AIVA ? advection_state[1] : zero(grid)
     downward_flux_below = scheme isa AIVA ? advection_state[2] : zero(grid)
 
-    conductance_above = center_diffusive_conductance(i, j, k + 1, grid, clo, K, id, ℓx, ℓy, Δt, clk, fields, face_densities[1])
+    conductance_above = center_diffusive_conductance(i, j, k + 1, grid, clo, K, id, ℓx, ℓy, Δt, clk, fields, face_densities[1], operator)
     upward_flux, downward_flux, active_face, active_diagonal =
         center_advective_face_flux(i, j, k + 1, grid, scheme, w, Δt, ℓx, ℓy, face_densities[2])
     upward_flux_above = upward_flux * active_diagonal
     downward_flux_above = downward_flux * active_diagonal
 
-    cᵏ⁻¹ = scale_upper(upper_numerator, inverse_densities)
+    cᵏ⁻¹ = upper_entry(operator, upper_numerator, inverse_densities)
     active_below = scheme isa AIVA ? !peripheral_node(i, j, k - 1, grid, ℓx, ℓy, Center()) : false
-    aᵏ⁻¹ = combine_flux(operator.density, -conductance_below * inverse_spacing,
-                        -upward_flux_below * active_below * inverse_volume, previous_inverse_densities)
+    aᵏ⁻¹ = row_entry(operator, -conductance_below * inverse_spacing,
+                     -upward_flux_below * active_below * inverse_volume, previous_inverse_densities)
     bᵏ = row_diagonal(i, j, k, grid, Center(), args,
                       inverse_spacing * (conductance_above + conductance_below),
                       inverse_volume * (upward_flux_above - downward_flux_below), inverse_densities)
 
-    next_upper_numerator = upper_flux(operator.density, -conductance_above * inverse_spacing, downward_flux * active_face * inverse_volume)
+    next_upper_numerator = upper_term(operator, -conductance_above * inverse_spacing, downward_flux * active_face * inverse_volume)
     next_diffusion_state = isnothing(clo) ? nothing : conductance_above
     next_advection_state = scheme isa AIVA ? (upward_flux, downward_flux_above) : nothing
     next_state = (next_upper_numerator, next_diffusion_state, next_advection_state, inverse_densities, next_density_cursor)
@@ -329,10 +351,10 @@ end
     downward_flux_below = scheme isa AIVA ? advection_state[2] : zero(grid)
     upward_flux_above = boundary_top_advection(i, j, Nz, grid, scheme, w, Δt, ℓx, ℓy, ρ)
 
-    cᴺ⁻¹ = scale_upper(upper_numerator, inverse_densities)
+    cᴺ⁻¹ = upper_entry(operator, upper_numerator, inverse_densities)
     active_below = scheme isa AIVA ? !peripheral_node(i, j, Nz - 1, grid, ℓx, ℓy, Center()) : false
-    aᴺ⁻¹ = combine_flux(operator.density, -conductance_below * inverse_spacing,
-                        -upward_flux_below * active_below * inverse_volume, previous_inverse_densities)
+    aᴺ⁻¹ = row_entry(operator, -conductance_below * inverse_spacing,
+                     -upward_flux_below * active_below * inverse_volume, previous_inverse_densities)
     bᴺ = row_diagonal(i, j, Nz, grid, Center(), args,
                       inverse_spacing * conductance_below, inverse_volume * (upward_flux_above - downward_flux_below),
                       inverse_densities)

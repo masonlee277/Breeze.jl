@@ -1013,12 +1013,18 @@ for arch in arches
         equations = Breeze.CompressibleEquations
         @eval Oceananigans.Solvers column_scratch_width(::CPU, grid, slots, Nz = size(grid, 3)) = 1
         together(on) = @eval equations shares_sweep_without_advection() = $on
-        function compare(; marked, options...)
+        # `marked`: columns with a mark in the first five fields, which have a diffusivity in common, and `marked_alone` in the sixth
+        function compare(; marked, marked_alone = 0, options...)
             together(false); today, _ = solutions(; options...)
-            together(true); new, marks = solutions(; options...)
-            @test same_bits(new, today)
-            # `nothing`: no marks were made
-            @test isnothing(marked) ? all(==(7), marks) : (count(==(1), marks[:, :, 1:5]), count(==(0), marks[:, :, 1:5])) == (marked, 5Nx * Ny - marked)
+            together(true)
+            for switches in ("", "F209", "F213", "F209,F213")
+                new, marks = withenv(() -> solutions(; options...), "AEOLUS_INFRA_ENABLE" => switches)
+                @test same_bits(new, today)
+                count_marks(levels) = (count(==(1), marks[:, :, levels]), count(==(0), marks[:, :, levels]))
+                # `nothing`: no marks were made
+                @test isnothing(marked) ? all(==(7), marks) : count_marks(1:5) == (marked, 5Nx * Ny - marked)
+                isnothing(marked) || @test occursin("F213", switches) ? count_marks(6:6) == (marked_alone, Nx * Ny - marked_alone) : all(==(7), marks[:, :, 6])
+            end
         end
         try
             fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
@@ -1038,7 +1044,7 @@ for arch in arches
             compare(marked = 1)
             compare(marked = 1, windowed = true)
             wind[1, 2, 5] = 2
-            compare(marked = 6)                                   # the column (1, 2) in all five
+            compare(marked = 6, marked_alone = 1)                 # the column (1, 2) in all five
             # Without diffusion at a face, the velocity decides the sign of an entry, and that the sign of a zero in the solution
             fall_fast_at!()
             parent(wind) .= FT(-0.1)
@@ -1047,9 +1053,42 @@ for arch in arches
                 parent(f)[:, :, 1:2:end] .= -zero(FT)
             end
             compare(marked = 10)
+            closure_fields.Kᵉ[2, 2, 5] = 0
+            compare(marked = 10, marked_alone = 1)
+            closure_fields.Kᵉ[2, 2, 5] = NaN      # a doubt for the sweep that asks once, and no zero for the other one
+            together(false); today, _ = solutions()
+            together(true)
+            for (switches, marked_alone) in (("F213", 0), ("F209,F213", 1))
+                new, marks = withenv(solutions, "AEOLUS_INFRA_ENABLE" => switches)
+                @test same_bits(new, today) && count(==(1), marks[:, :, 6]) == marked_alone
+            end
             # the second solve would read what the first one has written, so nothing changes for these
             compare(marked = nothing, aliased = true)
             compare(marked = nothing, in_place = true)
+            # Two with one fall have one matrix. With `F214` they get marks and a sweep without the fall, which divides like the solve that it replaces.
+            # `marked`: all marks with `F214`, and with `F213`, too
+            function compare_one_matrix(velocities; marked)
+                together(false); today, _ = solutions(; velocities)
+                together(true)
+                for switches in ("F214", "F209,F214", "F209,F213,F214")
+                    new, marks = withenv(() -> solutions(; velocities), "AEOLUS_INFRA_ENABLE" => switches)
+                    @test same_bits(new, today)
+                    @test count(==(1), marks) == marked[occursin("F213", switches) ? 2 : 1]
+                end
+            end
+            foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
+            # fields 3 and 4 have `falls[2]`. Of the other four, one would be alone in a batch, so nobody else gets marks
+            one_pair = Base.setindex(velocities, velocities[3], 4)
+            fall_fast_at!((2, 5, 1, 7), (4, 6, 4, 2), (1, 1, 1, 3))
+            compare_one_matrix(one_pair; marked = (2, 2))
+            # 2 and 3 have `falls[1]`, 4 and 5 `falls[3]`. The first and the last are alone, and take part with `F213`
+            two_pairs = Base.setindex(Base.setindex(velocities, velocities[2], 3), velocities[4], 5)
+            fall_fast_at!((1, 2, 2, 5), (3, 2, 2, 5), (3, 4, 4, 1))
+            compare_one_matrix(two_pairs; marked = (6, 6))
+            fall_fast_at!()
+            closure_fields.Kᶜ[3, 1, 4] = 0                        # a zero beside the diagonal for the first five
+            compare_one_matrix(one_pair; marked = (2, 2))
+            compare_one_matrix(two_pairs; marked = (4, 5))
             # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
             @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
         finally

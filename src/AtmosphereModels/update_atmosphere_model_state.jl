@@ -720,12 +720,19 @@ end
 
 # The microphysics asks for the temperature of cells that hold cloud, for the droplets' fall speed, and the diagnosis asks for it again right behind.
 # Both solve for it by iterations, so a compiler can't join them. With `SolvesOnce` the diagnosis solves first, and the state knows its temperature.
-# It runs only if `F233` is listed in the environment variable `AEOLUS_INFRA_ENABLE`, and is held off by this value until it has been timed
+# It runs only if `F233` is listed in the environment variable `AEOLUS_INFRA_ENABLE`, and `HOLD_OFF_F233=1` turns it off again.
+# (Until it has been timed, the value below holds it off as well)
 struct SolvesOnce end
 const TEMPERATURE_IS_SOLVED_ONCE = Ref(false)
-solves_temperature_once() = TEMPERATURE_IS_SOLVED_ONCE[] && switched_on("F233")
+solves_temperature_once() = TEMPERATURE_IS_SOLVED_ONCE[] && switched_on("F233") && !held_off("F233")
 @inline solved_state(::Nothing, 𝒰, constants) = 𝒰
 @inline solved_state(::SolvesOnce, 𝒰, constants) = Thermodynamics.with_known_temperature(𝒰, constants)
+
+function held_off(name)
+    value = get(ENV, "HOLD_OFF_" * name, "0")
+    value in ("0", "1") || throw(ArgumentError("HOLD_OFF_$name is \"$value\". Only 1 (held off) and 0 mean something"))
+    return value == "1"
+end
 
 # Everything that this launch diagnoses in a cell. Returns the total density
 @inline function diagnose_auxiliary_thermodynamic_variables!(i, j, k, temperature, specific_prognostic_moisture, formulation, dynamics, grid,

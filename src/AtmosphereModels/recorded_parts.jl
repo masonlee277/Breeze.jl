@@ -1,6 +1,7 @@
 using Oceananigans.Architectures: AbstractArchitecture
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: AbstractGrid
+using Oceananigans.Utils: DeviceRuntimeObject
 
 #####
 ##### What recorded work depends on
@@ -12,67 +13,76 @@ using Oceananigans.Grids: AbstractGrid
 mutable struct NeverTheSame end      # (`===` tells two of them apart)
 
 # What a kernel can read of a field. (When it was computed last is no business of a kernel, and its grid is a part of the model)
-const PARTS_OF_A_FIELD = (:data, :boundary_conditions, :operand)
+parts_that_count(T) = T <: Field ? (:data, :boundary_conditions, :operand) : fieldnames(T)
 
-# Types of which `===` compares all that matters. A field is an array, too, but one with parameters
+# Two of these are the same if they are the same object
+const ByIdentity = Union{AbstractGrid, AbstractArchitecture, DeviceRuntimeObject, Symbol, String, Module, Type}
+
+# Arrays that are memory: a recorded step reads what is in it. The others, as fields, operations and views, can have parameters
+is_memory(T) = T <: AbstractArray && isconcretetype(T) && ismutabletype(T)
+
+# Types of which `===` compares all that matters
 compares_contents(T) = T isa Union ? compares_contents(T.a) && compares_contents(T.b) :
-    T <: Field && isconcretetype(T) ? all(name -> compares_contents(fieldtype(T, name)), PARTS_OF_A_FIELD) :
-    T <: Union{AbstractArray, AbstractGrid, AbstractArchitecture, Symbol, String, Module, Type} || isbitstype(T) ||
-    isconcretetype(T) && !ismutabletype(T) && all(compares_contents, fieldtypes(T))
+    T <: ByIdentity || isbitstype(T) || is_memory(T) ||
+    isconcretetype(T) && !ismutabletype(T) && all(name -> compares_contents(fieldtype(T, name)), parts_that_count(T))
+
+# Types that can change without that anybody sees it. (`within` are those that hold it: an object can hold one of its own kind)
+changes_unseen(T, within) = !isconcretetype(T) || T <: AbstractDict || T in within
 
 # (written out for a whole type, so that a replay allocates nothing)
-function contents_expression(x, T)
+function contents_expression(x, T, within = ())
     compares_contents(T) && return x
-    isconcretetype(T) || return :(contents($x))
+    T isa Union && return :(contents($x))
+    changes_unseen(T, within) && return :(NeverTheSame())
     T <: Base.RefValue && isbitstype(eltype(T)) && return :($x[])
-    T <: Base.RefValue && return :(isassigned($x) ? contents($x[]) : nothing)
-    T <: Field && return Expr(:tuple, (contents_expression(:($x.$name), fieldtype(T, name)) for name in PARTS_OF_A_FIELD)...)
-    ismutabletype(T) && return :(NeverTheSame())
-    return Expr(:tuple, (contents_expression(:(getfield($x, $n)), fieldtype(T, n)) for n in 1:fieldcount(T))...)
+    parts = map(parts_that_count(T)) do name
+        part = contents_expression(:(getfield($x, $(QuoteNode(name)))), fieldtype(T, name), (within..., T))
+        return ismutabletype(T) ? :(isdefined($x, $(QuoteNode(name))) ? $part : nothing) : part
+    end
+    return Expr(:tuple, parts...)
 end
+
+# The way to the first of these in something of type `T`, and what it is. `nothing` without one
+function find_unseen(T, way, within = ())
+    compares_contents(T) && return nothing
+    T isa Union && return something(find_unseen(T.a, way, within), find_unseen(T.b, way, within), Some(nothing))
+    changes_unseen(T, within) && return "`$way`, a `$(isconcretetype(T) ? nameof(T) : T)`"
+    ways = (find_unseen(fieldtype(T, name), "$way.$name", (within..., T)) for name in parts_that_count(T))
+    return something(ways..., Some(nothing))
+end
+
+# Without the clock, which changes in every step: the key has what a step reads of it. And without the time stepper: another one has no
+# records yet
+recorded_names(model, without) = filter(name -> !(name in (:clock, :timestepper, without...)), fieldnames(model))
 
 """
     contents(x)
 
 What `===` has to compare to see any change of `x` that a launch would see: numbers by their values and arrays by which array it is, also
-inside of a `Ref`. An object that can change in another way is `NeverTheSame`, so that work with it isn't replayed.
+inside of an object that can change. What can change unseen is `NeverTheSame`, so that work with it isn't replayed.
 """
 @generated contents(x) = contents_expression(:x, x)
 
 """
-    parts(model)
+    parts(model, ::Val{without} = Val(()))
 
-The [`contents`](@ref) of all parts of a model, for the key of work that is recorded from it. Without its clock, which changes in every
-step: the key has what a step reads of it. And without its time stepper: another one has no records yet.
+The [`contents`](@ref) of all parts of a model but its clock and its time stepper, for the key of work that is recorded from it. The names
+in `without` are of other parts that this work doesn't read.
 """
-@generated parts(model) = Expr(:tuple, (contents_expression(:(getfield(model, $n)), fieldtype(model, n))
-                                        for (n, name) in enumerate(fieldnames(model)) if !(name in (:clock, :timestepper)))...)
+@generated parts(model, ::Val{without} = Val(())) where without =
+    Expr(:tuple, (contents_expression(:(getfield(model, $(QuoteNode(name)))), fieldtype(model, name)) for name in recorded_names(model, without))...)
 
-# The way to the first object in something of type `T` that can change without that `contents` sees it, and its type. `nothing` without one
-function find_unseen(T, way)
-    (compares_contents(T) || !isconcretetype(T)) && return nothing
-    T <: Base.RefValue && return find_unseen(eltype(T), "$way[]")
-    ismutabletype(T) && return "`$way`, a `$(nameof(T))`"
-    for name in (T <: Field ? PARTS_OF_A_FIELD : fieldnames(T))
-        found = find_unseen(fieldtype(T, name), "$way.$name")
-        isnothing(found) || return found
-    end
-    return nothing
-end
-
-@generated function unseen_part(model)
-    ways = (find_unseen(fieldtype(model, name), "model.$name") for name in fieldnames(model) if !(name in (:clock, :timestepper)))
-    return something(ways..., Some(nothing))
-end
+@generated unseen_part(model, ::Val{without} = Val(())) where without =
+    something((find_unseen(fieldtype(model, name), "model.$name") for name in recorded_names(model, without))..., Some(nothing))
 
 """
-    sees_every_change(model)
+    sees_every_change(model, ::Val{without} = Val(()))
 
 Whether [`parts`](@ref) shows every change of `model` that a launch would see. Says once what stands in the way if it doesn't: steps of
 such a model aren't recorded.
 """
-function sees_every_change(model)
-    unseen = unseen_part(model)
+function sees_every_change(model, without = Val(()))
+    unseen = unseen_part(model, without)
     isnothing(unseen) || @warn "Steps of this model aren't recorded, which makes them slower on a GPU: $unseen, can change without notice" maxlog = 1
     return isnothing(unseen)
 end

@@ -39,7 +39,8 @@ using Breeze.CompressibleEquations: _build_predictors!,
                                     RK3RHS,
                                     solve_tridiagonal_columns_in_place!,
                                     filter_implicit_requests, split_tuple,
-                                    implicit_operator_key, implicit_steps_in_place!
+                                    implicit_operator_key, implicit_steps_in_place!,
+                                    implicit_step_arguments, implicit_step_column, _solve_density_weighted_columns_in_place_z!
 using Breeze.RoundingTreatments: RoundToNearest, StochasticRounding
 using Breeze.TimeSteppers: scalar_substep!
 using Breeze.AtmosphereModels: SlowDynamics, StageEndDensity, FastestFalls, OutflowEnabledVelocity, implicit_step_scheme,
@@ -974,20 +975,29 @@ for arch in arches
         scratch = ntuple(_ -> similar(solver.t), 4)
         closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(), other_FT; ν = 1, κ = 1)
         clock, Δt, scheme = Clock{FT}(time = zero(FT)), FT(8), implicit_step_scheme(nothing)
-        for kinds in ((CenterField, CenterField, CenterField), (XFaceField, YFaceField, ZFaceField))
+        # (a flux through the bottom that depends on the field, because without it a column with one level has nothing to solve)
+        drag = FieldBoundaryConditions(grid, (Center(), Center(), Center()); bottom = IMEXFluxBoundaryCondition(zero(FT), FT(-2)))
+        centers = ntuple(_ -> grid -> CenterField(grid; boundary_conditions = drag), 3)
+        for kinds in (centers, (XFaceField, YFaceField, ZFaceField))
             waves() = ntuple(3) do n
                 field = kinds[n](grid)
                 set!(field, (x, y, z) -> (1 + sin(n * x / 20 + y / 15 + z / 30) / 10) / 2)
             end
-            together, alone = waves(), waves()
+            together, by_hand, alone = waves(), waves(), waves()
             foreach(alone) do field
                 implicit_step!(field, solver, closure, nothing, Val(1), clock, NamedTuple(), Δt, scheme, nothing, nothing)
             end
             implicit_steps_in_place!(map(field -> (field, Val(1), scheme, nothing), together), solver, scratch, closure, nothing,
                                      clock, NamedTuple(), Δt, nothing)
+            # The kernel itself, because columns with one level don't reach it through `implicit_steps_in_place!`
+            shared = (; closure, closure_fields = nothing, Δt, clock, model_fields = NamedTuple(), density = nothing)
+            columns = map(field -> implicit_step_column(field, Val(1), scheme, nothing), by_hand)
+            launch!(CPU(), grid, :xy, _solve_density_weighted_columns_in_place_z!, by_hand, nothing, scratch[1:3], grid,
+                    solver.parameters, implicit_step_arguments, shared, columns)
             for n in 1:3
                 @test interior(together[n]) == interior(alone[n])
-                @test all(isfinite, interior(alone[n])) && (Nz == 1 || interior(alone[n]) != interior(waves()[n]))
+                @test interior(by_hand[n]) == interior(alone[n])
+                @test all(isfinite, interior(alone[n])) && (interior(alone[n]) != interior(waves()[n]) || Nz == 1 && kinds !== centers)
             end
         end
     end

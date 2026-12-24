@@ -1092,7 +1092,8 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     if closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength &&
        buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
         launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,
-                closure_fields, grid, closure, model.velocities, tracers, buoyancy; maxregs = REGISTERS_OF_TWO_SWEEPS)
+                closure_fields, grid, closure, model.velocities, tracers, buoyancy;
+                workgroup = Val((32, 8)), maxregs = REGISTERS_OF_TWO_SWEEPS)      # (eight rows share what they read of their neighbors in y)
         return nothing
     end
 

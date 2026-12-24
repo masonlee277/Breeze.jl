@@ -968,8 +968,8 @@ for arch in arches
     # reads `(ρw)′` at faces k−1, k, k+1, so the fused sweep must keep prior `(ρw)′` values in
     # registers to match an explicit operator assembly + `solve!` and satisfy `A * (ρw)′ = rhs`.
     # A processor has no local memory for the sweeps. Here it gets some, in groups of one column
-    @testset "One sweep for tracers that differ in their fall [$(arch), $(FT)]" for FT in (arch isa CPU ? as_test_float_types(arch) : ())
-        Nx, Ny, Nz = 6, 4, 9
+    @testset "One sweep for tracers that differ in their fall [$(arch), $(FT), $Nz levels]" for FT in (arch isa CPU ? as_test_float_types(arch) : ()), Nz in (9, 4)
+        Nx, Ny = 6, 4
         grid = RectilinearGrid(arch, FT; size=(Nx, Ny, Nz), halo=(3, 3, 3), x=(0, 120), y=(0, 80), z=(0, 180), topology=(Periodic, Periodic, Bounded))
         Δt = FT(8)
         clock = Clock{FT}(time = zero(FT))
@@ -1004,54 +1004,65 @@ for arch in arches
                 request = (fields[n], Val(n), scheme, velocities[n])
                 return in_place ? request : (request..., RK3RHS(aliased ? fields[n] : starts[n], tendencies[n], Δt))
             end
-            scratch = ntuple(_ -> fill!(similar(solver.t), 7), 4)
-            Base.invokelatest(implicit_steps_in_place!, requests, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, density)
-            return map(f -> Array(interior(f)), fields), first(scratch)
+            # (the marks go to the first scratch array, and nothing may change behind its end)
+            guarded = fill(FT(7), length(solver.t) + 6Nx * Ny)
+            GC.@preserve guarded begin
+                scratch = (unsafe_wrap(Array, pointer(guarded), size(solver.t)), ntuple(_ -> fill!(similar(solver.t), 7), 3)...)
+                Base.invokelatest(implicit_steps_in_place!, requests, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, density)
+                marks = copy(first(scratch))
+            end
+            @test all(==(7), guarded[length(solver.t)+1:end])
+            return map(f -> Array(interior(f)), fields), marks
         end
         same_bits(a, b) = all(map((x, y) -> all(isequal.(x, y)), a, b))      # NaN equals NaN, and 0 isn't -0
 
         equations = Breeze.CompressibleEquations
         @eval Oceananigans.Solvers column_scratch_width(::CPU, grid, slots, Nz = size(grid, 3)) = 1
         together(on) = @eval equations shares_sweep_without_advection() = $on
-        function compare(; marked, options...)
-            together(false); today, _ = solutions(; options...)
+        function compare(; marked, sharing = 5, options...)
+            together(false); today, scratch_of_today = solutions(; options...)
             together(true); new, marks = solutions(; options...)
             @test same_bits(new, today)
             # `nothing`: no marks were made
-            @test isnothing(marked) ? all(==(7), marks) : (count(==(1), marks[:, :, 1:5]), count(==(0), marks[:, :, 1:5])) == (marked, 5Nx * Ny - marked)
+            @test isnothing(marked) ? isequal(marks, scratch_of_today) : (count(==(1), marks[:, :, 1:sharing]), count(==(0), marks[:, :, 1:sharing])) == (marked, sharing * Nx * Ny - marked)
         end
         try
-            fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
-            compare(marked = 3)                                   # the second one twice in a column
-            together(true)
-            @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
-            fall_fast_at!((1, 1, 1, 1))                           # only through the ground
-            compare(marked = 1)
-            fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
-            compare(marked = 1)
-            fall_fast_at!()
-            compare(marked = 0)
-            falls[3][3, 3, 3] = NaN
-            compare(marked = 1)
-            # new speeds between two solves, as from `set!` between two steps
-            fall_fast_at!((1, 2, 2, 5))
-            compare(marked = 1)
-            compare(marked = 1, windowed = true)
-            wind[1, 2, 5] = 2
-            compare(marked = 6)                                   # the column (1, 2) in all five
-            # Without diffusion at a face, the velocity decides the sign of an entry, and that the sign of a zero in the solution
-            fall_fast_at!()
-            parent(wind) .= FT(-0.1)
-            foreach(I -> closure_fields.Kᶜ[I...] = 0, ((3, 1, 4), (5, 3, Nz)))
-            foreach((starts..., tendencies...)) do f
-                parent(f)[:, :, 1:2:end] .= -zero(FT)
+            if Nz < 5      # each field needs a level for its marks, so only four of the five share a sweep
+                fall_fast_at!((1, 2, 3, 4))
+                compare(marked = 1, sharing = 4)
+            else
+                fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
+                compare(marked = 3)                                   # the second one twice in a column
+                together(true)
+                @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
+                fall_fast_at!((1, 1, 1, 1))                           # only through the ground
+                compare(marked = 1)
+                fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
+                compare(marked = 1)
+                fall_fast_at!()
+                compare(marked = 0)
+                falls[3][3, 3, 3] = NaN
+                compare(marked = 1)
+                # new speeds between two solves, as from `set!` between two steps
+                fall_fast_at!((1, 2, 2, 5))
+                compare(marked = 1)
+                compare(marked = 1, windowed = true)
+                wind[1, 2, 5] = 2
+                compare(marked = 6)                                   # the column (1, 2) in all five
+                # Without diffusion at a face, the velocity decides the sign of an entry, and that the sign of a zero in the solution
+                fall_fast_at!()
+                parent(wind) .= FT(-0.1)
+                foreach(I -> closure_fields.Kᶜ[I...] = 0, ((3, 1, 4), (5, 3, Nz)))
+                foreach((starts..., tendencies...)) do f
+                    parent(f)[:, :, 1:2:end] .= -zero(FT)
+                end
+                compare(marked = 10)
+                # the second solve would read what the first one has written, so nothing changes for these
+                compare(marked = nothing, aliased = true)
+                compare(marked = nothing, in_place = true)
+                # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
+                @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
             end
-            compare(marked = 10)
-            # the second solve would read what the first one has written, so nothing changes for these
-            compare(marked = nothing, aliased = true)
-            compare(marked = nothing, in_place = true)
-            # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
-            @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
         finally
             together(false)
             Base.delete_method(which(Oceananigans.Solvers.column_scratch_width, Tuple{CPU, Any, Any, Any}))

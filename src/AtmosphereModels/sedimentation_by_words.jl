@@ -16,12 +16,12 @@ using Oceananigans.Utils: BOUND_BITS, LARGEST_CODE, KernelParameters, highest_le
 loads_whole_face(advection) = false
 function loaded_sedimentation_face_fluxes end
 
-# Held off: with `false`, listing `F232` in the environment variable `AEOLUS_INFRA_ENABLE` changes nothing. With `true` it turns the visits on,
-# and whoever makes a `FastestFalls` gives it words for six levels above the uppermost cell
-goes_up_by_words() = false
+# Listing `F232` in the environment variable `AEOLUS_INFRA_ENABLE` turns the visits on. Whoever makes a `FastestFalls` then gives it words for
+# six levels above the uppermost cell
+goes_up_by_words() = switched_on("F232")
 visits_falling_levels(grid, falls, condensates, speeds, FT) = false
 visits_falling_levels(grid::AbstractUnderlyingGrid, falls::FastestFalls{M}, condensates, speeds, FT) where M =
-    goes_up_by_words() && switched_on("F232") && allow_sparse_branches(FT) && size(falls.words.array, 2) >= size(grid, 3) + BOUND_BITS &&
+    goes_up_by_words() && allow_sparse_branches(FT) && size(falls.words.array, 2) >= size(grid, 3) + BOUND_BITS &&
     all(c -> loads_whole_face(c.advection) && any(w -> w === c.velocity, speeds[1:M]), condensates)
 
 function launch_falling_levels!(G, model, falls::FastestFalls{M}, condensates, speeds, wᵗ, args...) where M

@@ -807,8 +807,8 @@ function stage_replaces_tracers(model)
     return !any(conditions_read_tracers, values(prognostic_fields(model))) && !OceananigansUtils.switched_off("F129a")
 end
 
-# Whether the halos in x and y that no cell reads from its neighbors can wait for the end of the step. In between they hold NaN: a new kernel that reads
-# them shows. Not with callbacks, forcings or boundary conditions that we don't know, and not beside walls, other ranks and other regions. Listing `F155`
+# Whether the halos in x and y that no cell reads from its neighbors can wait for the end of the step. In between they hold old numbers, and NaN in
+# the tests (`SPOIL_UNREAD`): there a new kernel that reads them shows. Not with callbacks, forcings or boundary conditions that we don't know, and not beside walls, other ranks and other regions. Listing `F155`
 # in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
 leaves_halos_unread(model, callbacks) =
     !OceananigansUtils.switched_off("F155") && wraps_around_itself(model.grid) && runs_only_known_code(model, callbacks) &&

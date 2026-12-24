@@ -1,17 +1,18 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 #####
-##### Halos in x and y that no cell reads from its neighbors wait for the end of a step, and hold NaN until then
+##### Halos in x and y that no cell reads from its neighbors wait for the end of a step. With `SPOIL_UNREAD` they hold NaN until then
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: densities_of_other_fields, update_atmosphere_state!, update_radiation!
-using Breeze.TimeSteppers: leaves_halos_unread
+using Breeze.AtmosphereModels: AtmosphereModels, densities_of_other_fields, update_atmosphere_state!, update_radiation!
+using Breeze.TimeSteppers: RoundToNearest, acoustic_rk3_substep!, leaves_halos_unread, store_initial_state!
 using Oceananigans
 using Oceananigans: UpdateStateCallsite, TimeStepCallsite, prognostic_fields
 using Oceananigans.Fields: forget_halo_regions!
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.Units
+using Oceananigans.Utils: Utils
 using Test
 
 const FT = Float32
@@ -39,6 +40,15 @@ end
 # The names of the fields that differ
 different(a, b) = filter(name -> !all(isequal.(a[name], b[name])), keys(a))
 without(f) = withenv(f, "AEOLUS_INFRA_DISABLE" => "F155")
+
+function with_NaN(f)
+    Utils.SPOIL_UNREAD[] = true
+    try
+        return f()
+    finally
+        Utils.SPOIL_UNREAD[] = false
+    end
+end
 steps(model, n = 3; callbacks = ()) = (foreach(_ -> time_step!(model, 3; callbacks), 1:n); left_behind(model))
 
 # The halos in x and y of an array with `n` cells
@@ -47,14 +57,28 @@ function sides(a, n, halo = 5)
     return [a[i, j, k] for i in x, j in y, k in halo+1:halo+n[3] if !(halo < i <= halo + n[1] && 1 <= j <= size(a, 2)) || !(halo < j <= halo + n[2])]
 end
 
-@testset "Halos that no cell reads hold NaN between the stages" begin
-    model = turbulent_bubble()
+# With `swaps`, a field and its copy from the start of the step share their memory until the first write
+@testset "Halos that no cell reads hold NaN between the stages [swaps = $swaps]" for swaps in (false, true)
+    AtmosphereModels.cow_scalar_swap!(swaps)
+    model = try
+        turbulent_bubble()
+    finally
+        AtmosphereModels.cow_scalar_swap!(false)
+    end
     @test leaves_halos_unread(model, ()) && !without(() -> leaves_halos_unread(model, ()))
-    update_atmosphere_state!(update_radiation!, model, (); compute_tendencies = true, left_to_stage = (:unread_halos,))
+    update_between_stages() = update_atmosphere_state!(update_radiation!, model, (); compute_tendencies = true, left_to_stage = (:unread_halos,))
+    store_initial_state!(model)
+    acoustic_rk3_substep!(model, 3, 1//3, RoundToNearest(), (); no_rewind = Val(true))
+    with_NaN(update_between_stages)
 
     scalars = Base.structdiff(prognostic_fields(model), model.momentum)
     unread = densities_of_other_fields(model, scalars)
     n = size(model.grid)
+    buffers() = map(field -> Utils.active_data(parent(field)), values(scalars))
+    before = buffers()
+    acoustic_rk3_substep!(model, 3, 1//2, RoundToNearest(), ())
+    update_between_stages()
+    @test all(map(===, buffers(), before))      # nobody has filled them since: NaN is still there
     @test :ρθ in unread && !(:ρᵈ in unread) && !(:ρc in unread) && !(:ρe in unread)
     for name in keys(scalars)
         values = sides(whole(scalars[name]), n)
@@ -73,9 +97,11 @@ end
         expected = without(() -> steps(turbulent_bubble(; size = n)))
         @test all(x -> all(isfinite, x), expected)
         @test different(steps(turbulent_bubble(; size = n)), expected) == ()
+        @test different(with_NaN(() -> steps(turbulent_bubble(; size = n))), expected) == ()
     end
     expected = without(() -> steps(turbulent_bubble(), 1))
     @test different(steps(turbulent_bubble(), 1), expected) == ()
+    @test different(with_NaN(() -> steps(turbulent_bubble(), 1)), expected) == ()
 
     # Tendencies behind the acoustic loop read tracers across the seam that were converted without a halo fill behind it
     at_the_seam(post_loop) = turbulent_bubble(; center = (5500, -5500), timestepper_kwargs = (; post_loop_scalar_tendencies = post_loop))
@@ -83,6 +109,7 @@ end
         expected = without(() -> steps(at_the_seam(post_loop)))
         @test all(x -> all(isfinite, x), expected)
         @test different(steps(at_the_seam(post_loop)), expected) == ()
+        @test different(with_NaN(() -> steps(at_the_seam(post_loop))), expected) == ()
     end
 end
 

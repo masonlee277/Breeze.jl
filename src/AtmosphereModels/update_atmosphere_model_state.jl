@@ -22,7 +22,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization, switched_off
+using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization, SPOIL_UNREAD, switched_off
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -58,7 +58,7 @@ function compute_closure_fields_and_halos!(model, left_to_stage = ())
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
         if :unread_halos in left_to_stage
             compute_closure_fields!(model.closure_fields, model.closure, model; parameters = :xyz)
-            foreach(field -> forget_halo_regions!((field,); only_rim = true), fields_without_halos(model.closure_fields, model.closure))
+            SPOIL_UNREAD[] && foreach(field -> forget_halo_regions!((field,); only_rim = true), fields_without_halos(model.closure_fields, model.closure))
         else
             @apply_regionally compute_horizontally_extended_closure_fields!(model)
         end
@@ -68,8 +68,8 @@ function compute_closure_fields_and_halos!(model, left_to_stage = ())
 end
 
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
-# tracers keep the specific values that `update_state!` works with, `:dry_mass_fraction`, and `:unread_halos`, which hold NaN until the
-# end of the step.
+# tracers keep the specific values that `update_state!` works with, `:dry_mass_fraction`, and `:unread_halos`, which keep old
+# numbers until the end of the step (or NaN, in tests that set `SPOIL_UNREAD`).
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
                                   compute_tendencies, left_to_stage = ())
     fix_negative_moisture!(model)  # fix negative moisture from advection

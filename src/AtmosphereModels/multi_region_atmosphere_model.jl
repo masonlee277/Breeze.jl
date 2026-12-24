@@ -126,7 +126,8 @@ end
 # Dynamics without prognostic momentum carry an empty momentum tuple
 fill_horizontal_velocity_halos!(::NamedTuple{()}, args...; kwargs...) = nothing
 
-# With `:unread_halos` in `left_to_stage`, the densities that no cell reads from its neighbors get NaN there, and only their bottom and top are filled.
+# With `:unread_halos` in `left_to_stage`, only bottom and top are filled of the densities that no cell reads from its neighbors. Their other halos keep
+# old numbers, or get NaN if a test sets `SPOIL_UNREAD`, so that a kernel that reads them shows.
 function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any, N}; left_to_stage = (), kwargs...) where N
     momentum = model.momentum
     fill_horizontal_velocity_halos!(momentum, args...; kwargs...)
@@ -135,7 +136,7 @@ function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any,
     if :unread_halos in left_to_stage
         unread = values(scalars[densities_of_other_fields(model, scalars)])
         scalars = Base.structdiff(scalars, scalars[densities_of_other_fields(model, scalars)])
-        forget_halo_regions!(unread)
+        SPOIL_UNREAD[] && forget_halo_regions!(unread)
         fill_bottom_and_top_halo!(unread, args...; kwargs...)
     end
 

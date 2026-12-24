@@ -5,6 +5,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using KernelAbstractions: @kernel, @index
+using Oceananigans.Architectures: device, on_architecture
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              PlanarLiquidSurface, saturation_specific_humidity, density, with_temperature
 using Test
@@ -64,6 +66,28 @@ function random_cell(rng, p3, constants, FT)
     return ρ, ℳ, 𝒰, T, FT(1e-3 * signed!(rng)), FT(signed!(rng)), stage
 end
 
+# Cloud a little above freezing with small ice, whose coat of water gains vapor and sheds. The limits of the vapor and of the coat
+# cut both, so a product goes into a sum. On a GPU it is rounded once there, and twice if a branch hands it out
+function shedding_cell(rng, p3, constants, FT)
+    T = FT(273.15 + 10^(-4 + 4.5 * uniform!(rng)))
+    amount(low, high) = FT(10^(low + (high - low) * uniform!(rng)))
+    qᶜˡ, qʳ, qⁱ = amount(-5, -3), amount(-8, -5), amount(-12, -8)
+    qʷⁱ = qⁱ * FT(0.3 + uniform!(rng))
+    qᶠ = qⁱ * FT(uniform!(rng))
+    p = FT(5e4 + 3e4 * uniform!(rng))
+    state(qᵛ) = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ),
+                                                                    FT(1e5), p), T, constants)
+    qᵛ⁺ = saturation_specific_humidity(T, density(state(zero(FT)), constants), constants, PlanarLiquidSurface())
+    qᵛ = qᵛ⁺ * FT(1 + 10^(-2 + 1.5 * uniform!(rng)))
+    𝒰 = state(qᵛ)
+    ℳ = PPP.P3MicrophysicalState(qᶜˡ, FT(p3.cloud.number_concentration), qʳ, qʳ * FT(1e10), qⁱ, qⁱ / amount(-14, -9), qᶠ,
+                                 qᶠ / FT(600), qʷⁱ, zero(FT), FT(1e9), zero(FT))
+    remainder(q) = q * FT(1 + 0.4 * uniform!(rng))
+    stage = PPP.LiquidRelaxationStage(FT(pick!(rng, (4, 8))), remainder(qᶜˡ), FT(1e8), true, FT(1e-3 * signed!(rng)) * qᵛ,
+                                      remainder(qʳ), remainder(qʷⁱ), FT(1e-4 * signed!(rng)) * qᵛ)
+    return density(𝒰, constants), ℳ, 𝒰, T, FT(1e-3 * signed!(rng)), FT(signed!(rng)), stage
+end
+
 function rates_of(p3, constants, (ρ, ℳ, 𝒰, T, ∂ₜT, ∂ₜp, stage), ask_first)
     properties = PPP.p3_process_properties(p3, ρ, ℳ, ask_first)
     return PPP.compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, properties, T, ∂ₜT, ∂ₜp, nothing, stage, T, ask_first)
@@ -84,6 +108,21 @@ function other_rates(p3, constants, cells, expected)
         end
     end
     return others
+end
+
+# All rates of all cells on `default_arch`: a processor can't show how a GPU rounds
+@kernel function compute_rates!(rates, cells, p3, constants, ask_first, ::Val{N}) where N
+    n = @index(Global, Linear)
+    @inbounds cell_rates = rates_of(p3, constants, cells[n], ask_first)
+    ntuple(m -> (@inbounds rates[m, n] = getfield(cell_rates, m); nothing), Val(N))
+end
+
+function rates_on_architecture(p3, constants, cells, ask_first, FT)
+    names = fieldnames(PPP.P3ProcessRates)
+    rates = on_architecture(default_arch, zeros(FT, length(names), length(cells)))
+    compute_rates!(device(default_arch), 64)(rates, on_architecture(default_arch, cells), on_architecture(default_arch, p3), constants,
+                                             ask_first, Val(length(names)); ndrange = length(cells))
+    return on_architecture(CPU(), rates)[findall(in(compared_rates(p3)), names), :]
 end
 
 # A warm rain scheme in which rain forms from any amount of cloud
@@ -123,6 +162,11 @@ PPP.rain_seed_drop_mass(::RainFromAnyCloud, args...) = PPP.rain_seed_drop_mass(K
     @test any(rates -> rates.autoconversion > 0, expected)
 
     name == "prescribed droplets" || continue
+
+    append!(cells, [shedding_cell(rng, p3, constants, FT) for _ in 1:20000])
+    expected = [rates_of(p3, constants, cell, Val(false)) for cell in cells]
+    @test isempty(other_rates(p3, constants, cells, expected))
+    @test all(rates_on_architecture(p3, constants, cells, Val(false), FT) .=== rates_on_architecture(p3, constants, cells, Val(true), FT))
 
     # A question with a wrong answer is found
     @testset "$question answers $answer" for (question, answer) in ((:droplet_sizes_are_read, false),

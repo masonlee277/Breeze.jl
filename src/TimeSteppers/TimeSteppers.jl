@@ -24,7 +24,7 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
 using Oceananigans.BoundaryConditions: needs_implicit_solver
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers,
                                  update_state!, maybe_prepare_first_time_step!, reconcile_state!
-using Oceananigans.Utils: @apply_regionally
+using Oceananigans.Utils: Utils, @apply_regionally
 using Breeze.Utils: @regional
 using Breeze.AtmosphereModels: AtmosphereModels, kernel_time_step, copy_parent!
 using Breeze.RoundingTreatments: RoundToNearest, materialize_rounding, rounded_add, rounding_key

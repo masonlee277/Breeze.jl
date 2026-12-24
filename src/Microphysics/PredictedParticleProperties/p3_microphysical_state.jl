@@ -1163,9 +1163,6 @@ struct P3MoistureReference end
     return MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ)
 end
 
-# (the diagnosis changes these densities only before it asks for the fractions, and nobody does between it and the next stage)
-AM.keeps_diagnosed_moisture_fractions(::P3) = true
-
 #####
 ##### Sedimentation velocities
 #####

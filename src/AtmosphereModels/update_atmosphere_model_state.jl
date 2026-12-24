@@ -54,8 +54,8 @@ function TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; comput
 end
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=(), behind_z=(), spare_tracers=nothing, linearization=nothing) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage, behind_z, spare_tracers, linearization)
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=(), behind_z=(), spare_tracers=nothing) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage, behind_z, spare_tracers)
 
 function compute_closure_fields_and_halos!(model, left_to_stage = ())
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
@@ -101,9 +101,8 @@ end
 # go behind the tendency of the vertical momentum, in one launch with it if the compiler can prove that this changes nothing.
 # `spare_tracers` are fields like the tracers whose memory nobody needs any more. If there are some, the launch that converts the tracers to
 # specific values also computes the densities there that they are converted back to, and in the end both exchange their memory.
-# `linearization`: fields of the time stepper that the diagnosis fills, too, because it has just solved for the temperature (`linearize_diagnosed_state!`).
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                  compute_tendencies, left_to_stage = (), behind_z = (), spare_tracers = nothing, linearization = nothing)
+                                  compute_tendencies, left_to_stage = (), behind_z = (), spare_tracers = nothing)
     fix_negative_moisture!(model)  # fix negative moisture from advection
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -113,7 +112,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     converted = converts_tracers_with_diagnosis(model)
     computes_densities = isempty(callbacks) && computes_tracer_densities(model, spare_tracers)
     compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true, convert_tracers = converted,
-                                               spare_tracers = computes_densities ? spare_tracers : nothing, linearization)
+                                               spare_tracers = computes_densities ? spare_tracers : nothing)
     converted || tracer_density_to_specific!(model; fill_follows = true)
 
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...; left_to_stage)
@@ -626,20 +625,20 @@ end
 @inline total_density_halo_fields(dynamics, ::Val{true}) = (total_density(dynamics),)
 
 function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel; compute_total_density = false, convert_tracers = false,
-                                                    spare_tracers = nothing, linearization = nothing)
+                                                    spare_tracers = nothing)
     diagnose_ρ = (compute_total_density && needs_total_density_diagnosis(model.dynamics)) ? Val(true) : Val(false)
     flush = should_flush_p3_subfloor(model.microphysics) ? Val(true) : Val(false)
     tracers = convert_tracers ? values(model.tracers) : ()
-    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ, flush, tracers, spare_tracers, linearization)
+    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ, flush, tracers, spare_tracers)
 end
 
 function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, specific_moisture,
                                                    formulation, dynamics, constants, microphysics,
                                                    μ_fields, moisture_density, diagnose_ρ, flush,
                                                    sedimentation_mask, empty_lines, workgroup, tracers = (), densities = nothing,
-                                                   solve = nothing, linearization = nothing)
+                                                   solve = nothing)
     diagnosis = (temperature, specific_moisture, formulation, dynamics, grid, constants,
-                 microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines, solve, linearization)
+                 microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines, solve)
     joined = isempty(tracers) ? nothing : backends_of_diagnosis_and_tracers(arch, grid)
     if !isnothing(joined)
         launch!(arch, grid, :xyz, _diagnose_and_convert_tracers!, diagnosis..., tracers, densities; workgroup)
@@ -655,8 +654,7 @@ end
 backends_of_diagnosis_and_tracers(arch, grid) = join_backends(kernel_backend(arch, grid, _compute_auxiliary_thermodynamic_variables!),
                                                               kernel_backend(arch, grid, _tracer_density_to_specific!))
 
-function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val, flush::Val = Val(false), tracers = (), densities = nothing,
-                                                linearization = nothing)
+function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val, flush::Val = Val(false), tracers = (), densities = nothing)
     grid = model.grid
     arch = grid.architecture
 
@@ -682,8 +680,7 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
                                                               workgroup,
                                                               tracers,
                                                               densities,
-                                                              solves_temperature_once() ? SolvesOnce() : nothing,
-                                                              linearization)
+                                                              solves_temperature_once() ? SolvesOnce() : nothing)
 
     fill_halo_regions!(auxiliary_halo_fields(model, diagnose_ρ), boundary_condition_args(model)...)
 
@@ -731,13 +728,8 @@ end
 struct SolvesOnce end
 const TEMPERATURE_IS_SOLVED_ONCE = Ref(false)
 solves_temperature_once() = TEMPERATURE_IS_SOLVED_ONCE[] && switched_on("F233") && !held_off("F233")
-@inline solved_state(::Nothing, 𝒰, constants, sensitivity) = 𝒰, nothing
-@inline solved_state(::SolvesOnce, 𝒰, constants, sensitivity) = Thermodynamics.with_known_temperature(𝒰, constants, sensitivity)
-
-# Fill the fields of a `linearization` about the state that the diagnosis has solved for. `sensitivity`: θ ∂T/∂θ of its solve. `nothing`: there is none to fill
-@inline linearize_diagnosed_state!(::Nothing, i, j, k, grid, formulation, 𝒰, sensitivity, ρ, constants) = nothing
-@inline wants_sensitivity(::Nothing) = nothing
-@inline wants_sensitivity(linearization) = Val(true)
+@inline solved_state(::Nothing, 𝒰, constants) = 𝒰
+@inline solved_state(::SolvesOnce, 𝒰, constants) = Thermodynamics.with_known_temperature(𝒰, constants)
 
 function held_off(name)
     value = get(ENV, "HOLD_OFF_" * name, "0")
@@ -748,7 +740,7 @@ end
 # Everything that this launch diagnoses in a cell. Returns the total density
 @inline function diagnose_auxiliary_thermodynamic_variables!(i, j, k, temperature, specific_prognostic_moisture, formulation, dynamics, grid,
                                                              constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ,
-                                                             flush, sedimentation_mask, empty_lines, solve, linearization)
+                                                             flush, sedimentation_mask, empty_lines, solve)
     diagnosed_fields = leave_out_empty_lines(microphysical_fields, empty_lines, i, j, k)
 
     ρ = diagnose_total_density!(i, j, k, diagnose_ρ, dynamics, microphysics, moisture_density, microphysical_fields)
@@ -770,7 +762,7 @@ end
     # Adjust the thermodynamic state if using a microphysics scheme
     # that invokes saturation adjustment
     μ = extract_microphysical_prognostics(i, j, k, microphysics, microphysical_fields)
-    𝒰₁, sensitivity = solved_state(solve, maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ), constants, wants_sensitivity(linearization))
+    𝒰₁ = solved_state(solve, maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ), constants)
 
     update_microphysical_fields!(diagnosed_fields, i, j, k, grid,
                                  microphysics, ρ, 𝒰₁, constants, sedimentation_mask)
@@ -779,7 +771,6 @@ end
     @inbounds temperature[i, j, k] = T
     computes_pressure_with_thermodynamics(microphysics) &&
         update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰₁, T, constants)
-    linearize_diagnosed_state!(linearization, i, j, k, grid, formulation, 𝒰₁, sensitivity, ρ, constants)
     return ρ
 end
 
@@ -796,21 +787,21 @@ end
                                                              flush,
                                                              sedimentation_mask,
                                                              empty_lines,
-                                                             solve, linearization)
+                                                             solve)
     i, j, k = @index(Global, NTuple)
     diagnose_auxiliary_thermodynamic_variables!(i, j, k, temperature, specific_prognostic_moisture, formulation, dynamics, grid,
                                                 constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ,
-                                                flush, sedimentation_mask, empty_lines, solve, linearization)
+                                                flush, sedimentation_mask, empty_lines, solve)
 end
 
 # With the total density in a register, the tracers are divided by it, and multiplied with it again for `densities` if there are some
 @kernel function _diagnose_and_convert_tracers!(temperature, specific_prognostic_moisture, formulation, dynamics, grid, constants, microphysics,
-                                                microphysical_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines, solve, linearization,
+                                                microphysical_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines, solve,
                                                 tracers, densities)
     i, j, k = @index(Global, NTuple)
     ρ = with_accuracy(diagnose_auxiliary_thermodynamic_variables!, Accuracy{:approximate}(), i, j, k, temperature, specific_prognostic_moisture,
                       formulation, dynamics, grid, constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ, flush,
-                      sedimentation_mask, empty_lines, solve, linearization)
+                      sedimentation_mask, empty_lines, solve)
     convert_tracers_to_specific!(i, j, k, ρ, tracers)
     isnothing(densities) || compute_tracer_densities!(i, j, k, ρ, densities, tracers)
 end

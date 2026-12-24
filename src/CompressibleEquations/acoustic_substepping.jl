@@ -1810,6 +1810,13 @@ function launch_stage_start!(substepper, model, before, starts...)
     return nothing
 end
 
+lid_of(grid) = (Nx = size(grid, 1); Ny = size(grid, 2); Nz = size(grid, 3); KernelParameters(1:Nx, 1:Ny, Nz+1:Nz+1))
+
+@kernel function _copy_cells!(to, from)
+    i, j, k = @index(Global, NTuple)
+    @inbounds to[i, j, k] = from[i, j, k]
+end
+
 @kernel function _set_to_zero!(field)
     i, j, k = @index(Global, NTuple)
     @inbounds field[i, j, k] = 0
@@ -4019,6 +4026,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     ρᵡᴸ = AtmosphereModels.holder_of_values(ρᵡ, Uᴸ[AtmosphereModels.thermodynamic_density_name(model.formulation)])
     momentumᴸ = map(AtmosphereModels.holder_of_values, model.momentum, NamedTuple{keys(model.momentum)}(Uᴸ))
     foreach(prepare_cow_write!, (model.dynamics.dry_density, ρᵡ, model.momentum...))
+    # The recovery stores the cells, and `ρw` has one more level, the lid: the implicit solve reads it before anybody fills halos
+    momentumᴸ.ρw === model.momentum.ρw || launch!(arch, grid, lid_of(grid), _copy_cells!, model.momentum.ρw, momentumᴸ.ρw)
     recovery = (:xyz, _recover_full_state!,
                 model.dynamics.dry_density, ρᵡ,
                 model.momentum,

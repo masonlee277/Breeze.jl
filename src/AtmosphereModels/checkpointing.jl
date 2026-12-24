@@ -14,6 +14,7 @@ end
 timestepper_prognostic_state(timestepper, model) = prognostic_state(timestepper)
 
 function Oceananigans.restore_prognostic_state!(restored::AtmosphereModel, from)
+    fields_were_written!(restored)      # (also with the same time and iteration)
     restore_prognostic_state!(restored.clock, from.clock)
     restore_prognostic_state!(restored.particles, from.particles)
     restore_prognostic_state!(prognostic_fields(restored), from.fields)

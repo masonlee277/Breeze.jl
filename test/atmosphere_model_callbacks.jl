@@ -1,5 +1,6 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
+using Adapt: Adapt
 using Breeze
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Oceananigans
@@ -9,6 +10,24 @@ using Oceananigans.Models: update_model_field_time_series!
 using Oceananigans.OutputReaders: extract_field_time_series, InMemory
 using Oceananigans.TimeSteppers: Clock
 using Test
+
+# Stands among the microphysical fields for something that a scheme remembers about them, and counts how often it had to forget
+struct Notebook
+    forgotten :: Base.RefValue{Int}
+end
+
+Oceananigans.TimeSteppers.fields_were_written!(notebook::Notebook) = (notebook.forgotten[] += 1; nothing)
+Oceananigans.TimeSteppers.remembers_fields(::Notebook) = true
+Adapt.adapt_structure(to, ::Notebook) = nothing
+Oceananigans.BoundaryConditions.fill_halo_regions!(::Notebook, args...; kwargs...) = nothing      # (a real scheme takes it out before)
+
+function with_notebook(model, notebook)
+    microphysical_fields = merge(model.microphysical_fields, (; notebook))
+    return AtmosphereModel(map(name -> name == :microphysical_fields ? microphysical_fields : getfield(model, name), fieldnames(AtmosphereModel))...)
+end
+
+only_reads(model) = nothing
+Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
 
 @testset "AtmosphereModel callbacks [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
@@ -37,6 +56,70 @@ using Test
         # UpdateStateCallsite and TendencyCallsite fire from the same per-stage
         # update_state!/compute_tendencies! call, so their counts must match.
         @test fired_update[] == fired_tend[]
+    end
+
+    @testset "What a scheme remembers about its fields is forgotten when somebody else may have written them" begin
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+        acoustic_grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1000), y=(0, 1000), z=(0, 1000), topology=(Periodic, Periodic, Bounded))
+        forgotten = Ref(0)
+        @test !Oceananigans.TimeSteppers.remembers_fields(AtmosphereModel(grid))
+        model = with_notebook(AtmosphereModel(acoustic_grid; dynamics, timestepper=:AcousticRungeKutta3), Notebook(forgotten))
+        set!(model; ρ=model.dynamics.reference_state.density, θ=300)
+        @test Oceananigans.TimeSteppers.remembers_fields(model)
+        count_during(f) = (before = forgotten[]; f(); forgotten[] - before)
+        step(; callbacks = []) = time_step!(model, FT(1); callbacks)
+
+        # Before the first step, and not in those that go on from the last one
+        @test count_during(step) == 1
+        @test count_during(() -> foreach(_ -> step(), 1:3)) == 0
+
+        # After somebody changed the clock, as a restart does
+        model.clock.iteration += 1
+        @test count_during(step) == 1
+        model.clock.time += 1
+        @test count_during(step) == 1
+        @test count_during(step) == 0
+
+        # After `set!` and after a restart of the model alone, though the clock stays the same, and after a step that ended with an error
+        @test count_during(() -> set!(model; θ=300)) == 1
+        @test count_during(step) == 0
+        state = deepcopy(Oceananigans.prognostic_state(model))
+        @test count_during(() -> Oceananigans.restore_prognostic_state!(model, state)) == 1
+        @test count_during(step) == 0
+        fails(m) = error("a step that ends in the middle")
+        @test_throws ErrorException step(callbacks = [Callback(fails, IterationInterval(1); callsite=UpdateStateCallsite())])
+        @test count_during(step) == 1
+
+        # After each callback inside of a step, once a stage, unless it only reads
+        for callsite in (UpdateStateCallsite(), TendencyCallsite())
+            fired = Ref(0)
+            may_write(m) = (fired[] += 1; nothing)
+            times = count_during(() -> step(callbacks = [Callback(may_write, IterationInterval(1); callsite)]))
+            @test times == fired[] == 3
+            @test count_during(() -> step(callbacks = [Callback(only_reads, IterationInterval(1); callsite)])) == 0
+        end
+
+        # In a run: when it begins, when it ends, and after each callback that may write. Not after the three that every simulation has (stop time,
+        # stop iteration, wall time), and not after one that only reads
+        run_steps(steps; callbacks...) = begin
+            # (not until a time: the step that ended in the middle left a third of a second on the clock, and rounding makes one step more of it)
+            simulation = Simulation(model; Δt=FT(1), stop_iteration=model.clock.iteration + steps, verbose=false)
+            foreach(((name, (func, interval)),) -> add_callback!(simulation, func, IterationInterval(interval); name), pairs(callbacks))
+            run!(simulation)
+        end
+        writes(simulation) = (interior(simulation.model.temperature, 1, 1, 1) .= 300; nothing)
+        first_iteration = model.clock.iteration
+        @test count_during(() -> run_steps(4)) == 2
+        @test model.clock.iteration == first_iteration + 4
+        @test count_during(() -> run_steps(4; reads=(only_reads, 1))) == 2
+        multiples_of_2 = count(iseven, model.clock.iteration+1:model.clock.iteration+4)
+        @test count_during(() -> run_steps(4; writes=(writes, 2))) == 2 + multiples_of_2
+
+        # In each step with a time stepper that doesn't know
+        forgotten[] = 0
+        model = with_notebook(AtmosphereModel(grid), Notebook(forgotten))
+        foreach(_ -> time_step!(model, FT(0.01)), 1:3)
+        @test forgotten[] == 3
     end
 
     @testset "TendencyCallsite modifies the tendencies AcousticRungeKutta3 applies" begin

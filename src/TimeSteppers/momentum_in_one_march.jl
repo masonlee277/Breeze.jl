@@ -7,6 +7,7 @@
 ##### stage stores the momenta in fields that the next stage fills before it reads them.
 #####
 
+using Adapt: Adapt
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, Centered, exceeds_explicit_limit
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: Bounded, Periodic, XYRegularRG, topology
@@ -35,9 +36,16 @@ averages_two_velocities(::Centered{1}) = true
     return exceeds_explicit_limit(wᵐᵃˣ, Δz⁻¹ * (1 + 8eps(Δz⁻¹)), discretization)
 end
 
+# The same systems without implicit advection. All of them get the density from here, so that a kernel sees that it is the same one
 # (the tenth argument is the advection, see `implicit_step_arguments`)
-@inline without_implicit_advection(columns::DensityWeightedColumns) =
-    DensityWeightedColumns(columns.f, columns.p, Base.setindex(columns.args, DensityWeightedImplicitOperator(nothing, columns.args[10].density), 10))
+struct WithoutImplicitAdvection{D} <: Function
+    density :: D
+end
+
+Adapt.@adapt_structure WithoutImplicitAdvection
+
+@inline (without::WithoutImplicitAdvection)(columns::DensityWeightedColumns) =
+    DensityWeightedColumns(columns.f, columns.p, Base.setindex(columns.args, DensityWeightedImplicitOperator(nothing, without.density), 10))
 
 # The solutions, the systems, and the arrays for the ratios and the velocities
 function march_of_momentum(model, Δt)
@@ -83,7 +91,7 @@ function march_momentum!(model, Δt)
 
     momentum, systems, arrays = march_of_momentum(model, Δt)
     (; advection, w) = first(systems.specific)
-    march_columns!(momentum, systems, model.grid; arrays..., divisors = face_densities, arguments = (density,), simpler = without_implicit_advection,
+    march_columns!(momentum, systems, model.grid; arrays..., divisors = face_densities, arguments = (density,), simpler = WithoutImplicitAdvection(first(systems.specific).advection.density),
                    differs = advection_of_momentum_may_be_implicit, question = (w, time_discretization(vertical_scheme(advection.scheme))))
     return nothing
 end

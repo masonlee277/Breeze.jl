@@ -31,11 +31,11 @@ using Oceananigans: Field, CenterField, XFaceField, YFaceField, ZFaceField, arch
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.MultiRegion: MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans: fields
-using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme, implicit_vertical_velocityᶜᶜᶠ
+using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme, implicit_vertical_velocityᶜᶜᶠ, exceeds_explicit_limit, previous_Δz⁻¹ᶜᶜᶠ
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
-using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, is_identity, solve!, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, column_scratch_width, compute_factorization!, is_identity, mark_columns!, solve!, masked_multiply
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
 using Oceananigans.Operators: Operators
@@ -60,7 +60,7 @@ using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
 
 using Adapt: Adapt, adapt
-using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, cow_parent_parity, prepare_cow_write!
+using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, same_memory, cow_parent_parity, prepare_cow_write!
 
 #####
 ##### Section 1 — Substepper struct
@@ -3642,6 +3642,118 @@ end
     return Expr(:block, stmts...)
 end
 
+#####
+##### Fields whose systems differ only in their implicit vertical advection
+#####
+##### Adaptive implicit advection leaves most columns explicit, and there tracers with the same diffusivity have the same
+##### matrix, although each falls at its own speed. So one sweep solves for all of them without advection, and then a second
+##### launch solves again, each field with its own system, where a face of a column may be implicit in that field. The right-hand
+##### sides must not be the solutions, because the second launch needs them again.
+#####
+##### Where there is no diffusion, an entry beside the diagonal is a zero whose sign comes from the velocity, and it can decide the
+##### sign of a zero in the solution. The sweep doesn't know the velocities, so it marks such columns for the second launch, too.
+#####
+##### LIMIT: this isn't done where today one field would be alone in the last batch, so with 1, 4, 7, ... fields that no shared
+##### operator takes. Such a field divides with a common reciprocal, and its last digits could change in a sweep that divides
+##### exactly. `warn_that_one_field_is_alone` says so once.
+#####
+
+# (`F140` switches it on)
+shares_sweep_without_advection() = false
+
+# Fields with the same key, which isn't `nothing`, have the same system but for its advection
+common_sweep_key(implicit_closure, implicit_closure_fields, field, tracer_index, advection, velocities, rhs = nothing) = nothing
+
+function common_sweep_key(implicit_closure, implicit_closure_fields, field, tracer_index,
+                          advection::DensityWeightedImplicitOperator{<:AdaptiveImplicitVerticalAdvection}, velocities::NamedTuple, rhs::RK3RHS)
+    isnothing(implicit_closure) && return nothing      # (all entries would be such zeros)
+    location(field) === (Center, Center, Center) && !needs_implicit_solver(field.boundary_conditions) || return nothing
+    same_memory(field, rhs.u⁰) && return nothing
+    # (the fields and right-hand sides may have different types: the sweep takes each array with its own layout)
+    return (implicit_closure_operator_key(implicit_closure, implicit_closure_fields, tracer_index), advection.density)
+end
+
+without_advection((field, tracer_index, advection, velocities, rhs)) =
+    (field, tracer_index, DensityWeightedImplicitOperator(nothing, advection.density), velocities, rhs)
+
+@inline function advection_may_be_implicit(i, j, k, grid, ws, time_discretizations)
+    Δz⁻¹ = previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid)      # the spacing that the implicit velocity is computed with
+    return map((w, td) -> exceeds_explicit_limit(@inbounds(w[i, j, k]), Δz⁻¹, td), ws, time_discretizations)
+end
+
+# The solver's own scratch in global memory has room for the marks, a level for each field: it is free while the sweeps have theirs
+# in local memory
+@noinline function solve_common_sweep_mask!(needed::Tuple, ::Val{MASK}, implicit_solver, marks, shared) where MASK
+    group = select_by_mask(needed, Val(MASK))
+    grid = implicit_solver.grid
+    ϕ = map(request_field_data, group)
+    rhs = map(request_rhs, group)
+    columns = map(request -> implicit_step_column(request...), group)
+    ws = map(column -> column.w, columns)
+    time_discretizations = map(column -> time_discretization(vertical_scheme(column.advection.scheme)), columns)
+    mark_columns!(marks, grid, Val(length(group)), advection_may_be_implicit, ws, time_discretizations)
+
+    p = implicit_solver.parameters
+    args = implicit_step_arguments(shared, implicit_step_column(without_advection(first(group))...), nothing)
+    solve_columns_locally!((ϕ,), (DensityWeightedColumns(rhs, p, args),), grid; marks_of_zeros = marks) || error("The columns of $(summary(grid)) have no room in local memory")
+    solve_columns_locally!(ϕ, ColumnBatch(ϕ, rhs, p, implicit_step_arguments, shared, columns), grid; marks)
+    return nothing
+end
+
+@noinline function warn_that_one_field_is_alone(keys, fields)
+    count(!isnothing, keys) > 1 || return nothing
+    @warn "Tracers that differ only in their fall are NOT solved with one sweep: of $fields fields, one is alone in its batch, " *
+          "and it would get other last digits. Add or remove a field, or solve it with others." maxlog = 1
+    return nothing
+end
+
+sweeps_in_local_memory(implicit_solver, fields) = false
+sweeps_in_local_memory(solver::DensityWeightedImplicitSolver, fields) =
+    !(solver.grid isa ZFlatGrid) && size(solver.grid, 3) >= max(2, fields) && !isnothing(column_scratch_width(architecture(solver.grid), solver.grid, 1 + fields))
+
+# The fields that no common sweep took, also one alone, divide like a batch and not like `solve_implicit_request_group!`
+@noinline function solve_mask_in_batches!(needed::Tuple, ::Val{MASK}, ::Val{B}, implicit_solver, scratch, shared) where {MASK, B}
+    return solve_in_batches!(select_by_mask(needed, Val(MASK)), Val(B), implicit_solver, scratch, shared)
+end
+
+@inline solve_in_batches!(::Tuple{}, ::Val, implicit_solver, scratch, shared) = nothing
+
+@inline function solve_in_batches!(requests::Tuple, ::Val{B}, implicit_solver, scratch, shared) where B
+    batch, rest = split_tuple(requests, Val(B))
+    columns = map(request -> implicit_step_column(request...), batch)
+    solve_tridiagonal_columns_in_place!(map(request_field_data, batch), implicit_solver, scratch, implicit_step_arguments, shared, columns,
+                                        map(request_rhs, batch))
+    return solve_in_batches!(rest, Val(B), implicit_solver, scratch, shared)
+end
+
+# Solve groups of the fields in `singles` with one sweep each, and return the mask of those that are left
+@generated function dispatch_common_sweeps!(needed::Tuple, keys::Tuple, singles::UInt64, ::Val{B}, implicit_solver, scratch, shared) where B
+    M = fieldcount(keys)
+    stmts = Any[:(left = singles)]
+    for i in 1:(M - 1)
+        keys.parameters[i] === Nothing && continue
+        bit = UInt64(1) << (i - 1)
+        matches = [:(getfield(keys, $j) === key && (group |= left & $(UInt64(1) << (j - 1))))
+                   for j in (i + 1):M if keys.parameters[j] === keys.parameters[i]]
+        isempty(matches) && continue
+        push!(stmts, quote
+            if (left & $bit) != 0
+                key = getfield(keys, $i)
+                group = $bit
+                $(matches...)
+                while count_ones(group) > $B
+                    group &= ~(UInt64(1) << (63 - leading_zeros(group)))
+                end
+                if count_ones(group) > 1 && sweeps_in_local_memory(implicit_solver, count_ones(group))
+                    solve_common_sweep_mask!(needed, Val(group), implicit_solver, first(scratch), shared)
+                    left &= ~group
+                end
+            end
+        end)
+    end
+    return Expr(:block, stmts..., :(return left))
+end
+
 function dispatch_singles_one_by_one!(needed::Tuple, mask::UInt64, implicit_solver, shared)
     rem = mask
     while rem != 0
@@ -3706,6 +3818,21 @@ function dispatch_implicit_requests!(needed::Tuple, implicit_solver::BatchedTrid
     singles_mask == 0 && return nothing
 
     batch_size = min(column_solve_batch_size, length(scratch))
+    if shares_sweep_without_advection() && batch_size == 3
+        keys = map(request -> common_sweep_key(implicit_closure, implicit_closure_fields, request...), needed)
+        if count_ones(singles_mask) % 3 == 1
+            warn_that_one_field_is_alone(keys, count_ones(singles_mask))
+        else
+            left = dispatch_common_sweeps!(needed, keys, singles_mask, Val(shared_column_solve_batch_size), implicit_solver, scratch, shared)
+            # A rule that is too careful costs time and no bits, so nothing else would show that it left a field out
+            @debug "One sweep without implicit advection" together = count_ones(singles_mask & ~left) own_solves = count_ones(left) without_a_key = count(isnothing, keys)
+            if left != singles_mask
+                left == 0 || solve_mask_in_batches!(needed, Val(left), Val(3), implicit_solver, scratch, shared)
+                return nothing
+            end
+        end
+    end
+
     if batch_size <= 1 || size(implicit_solver.grid, 3) < 2
         dispatch_singles_one_by_one!(needed, singles_mask, implicit_solver, shared)
     elseif batch_size == 2

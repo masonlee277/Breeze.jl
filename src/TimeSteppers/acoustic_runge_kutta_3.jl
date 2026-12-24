@@ -974,6 +974,9 @@ AtmosphereModels.thermodynamic_transport_velocities(model::CompressibleAcousticM
 # its flux back off (`remove_moisture_content!`), so the mean flux carries θᴸ alone, like the entry one.
 function AtmosphereModels.acoustic_divergences(model::CompressibleAcousticModel)
     substepper = model.timestepper.substepper
+    advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
+    CompressibleEquations.marches(model, substepper, advection, CompressibleEquations.known_start(model, nothing, Val(false))) &&
+        throw(ArgumentError("The substeps of this model don't store ρ′. List F166 in the environment variable AEOLUS_INFRA_DISABLE to get these divergences."))
     ρᵈ = continuity_density(model.dynamics)
     ρθ = thermodynamic_density(model.formulation)
     ρᴸ = ρᵈ - substepper.density_perturbation

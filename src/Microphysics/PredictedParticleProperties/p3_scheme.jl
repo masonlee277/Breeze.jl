@@ -36,6 +36,9 @@ struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NM
     condensation :: SG
 end
 
+# The kernels of the scheme read about 120 parameters, and nothing changes them while a model runs
+Utils.keeps_its_numbers(::Type{<:PredictedParticlePropertiesMicrophysics}) = true
+
 # With grid-mean condensation
 PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
                                         process_rates, precipitation_boundary_condition,

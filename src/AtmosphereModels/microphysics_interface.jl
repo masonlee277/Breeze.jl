@@ -1344,7 +1344,7 @@ SedimentingCondensate(velocity, specific_humidity, density, liquid_fraction, adv
 
 Adapt.adapt_structure(to, c::SedimentingCondensate) =
     SedimentingCondensate(adapt(to, c.velocity), adapt(to, c.specific_humidity), adapt(to, c.density),
-                          adapt(to, c.liquid_fraction), adapt(to, c.advection), c.rides)
+                          Utils.KeptNumbers(adapt(to, c.liquid_fraction)), adapt(to, c.advection), c.rides)
 
 Base.summary(c::SedimentingCondensate) = string("SedimentingCondensate(", liquid_fraction_summary(c.liquid_fraction), ", ", summary(c.advection), ")")
 Base.show(io::IO, c::SedimentingCondensate) = print(io, summary(c))
@@ -1571,7 +1571,7 @@ end
         active = (wˢ⁻ != 0) | (wˢ⁺ != 0)
     end
     if active && is_present(i, j, k, grid, condensate, condensate.rides, mass_fluxes)
-        f = condensate.liquid_fraction
+        f = condensate.liquid_fraction[]      # (in a kernel these are `KeptNumbers`, and elsewhere a number)
         F⁻, F⁺ = mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
         χ = liquid_fraction_content(f, c⁰.χ)
         below_enthalpy = liquid_fraction_content(f, h⁻)

@@ -1,5 +1,5 @@
 using Adapt: Adapt, adapt
-using Oceananigans.Utils: prettysummary
+using Oceananigans.Utils: Utils, prettysummary
 
 """
 $(TYPEDEF)
@@ -135,6 +135,8 @@ struct ThermodynamicConstants{FT, C, I, SVP}
     ice :: I
     saturation_vapor_pressure :: SVP
 end
+
+Utils.keeps_its_numbers(::Type{<:ThermodynamicConstants}) = true
 
 Base.summary(::ThermodynamicConstants{FT}) where FT = "ThermodynamicConstants{$FT}"
 

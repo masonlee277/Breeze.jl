@@ -221,7 +221,7 @@ end
         (; substepper) = model.timestepper
         start = Base.invokelatest(known_start, model, nothing, no_rewind)
         advection = AtmosphereModels.field_advection_scheme(model.advection, :ρθ)
-        return sums_beside(start, substepper.damping, ends_in_one_launch(substepper, model)) && CompressibleEquations.marches(start, substepper, advection)
+        return CompressibleEquations.marches(model, substepper, advection, start)
     end
     # Nobody may read ρ′ before the start of a stage stores it, nor factors that a march hasn't made
     function after_marches(model, steps)
@@ -268,5 +268,8 @@ end
     # Whoever asks for ρ′ from outside hears that nobody stores it
     model = moist_bubble(topology)
     @test_throws ArgumentError AtmosphereModels.acoustic_divergences(model)
-    @test !isnothing(without(() -> AtmosphereModels.acoustic_divergences(model), "F166"))
+    for part in ("F166", "F133", "F16t")      # (each of them alone turns the marches off, so ρ′ is stored)
+        @test !isnothing(without(() -> AtmosphereModels.acoustic_divergences(model), part))
+    end
+    @test !isnothing(AtmosphereModels.acoustic_divergences(moist_bubble((Bounded, Periodic, Bounded))))
 end

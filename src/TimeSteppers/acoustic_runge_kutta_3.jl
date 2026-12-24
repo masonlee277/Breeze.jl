@@ -54,7 +54,6 @@ using Breeze.CompressibleEquations:
     stage_fractions,
     acoustic_rk3_substep_loop!,
     starts_in_one_launch,
-    ends_in_one_launch,
     prepare_acoustic_cache!,
     freeze_linearization_state!,
     seed_time_averaged_velocities!,
@@ -975,9 +974,9 @@ AtmosphereModels.thermodynamic_transport_velocities(model::CompressibleAcousticM
 # its flux back off (`remove_moisture_content!`), so the mean flux carries θᴸ alone, like the entry one.
 function AtmosphereModels.acoustic_divergences(model::CompressibleAcousticModel)
     substepper = model.timestepper.substepper
-    # (where a stage ends in one launch, there are no seams, and its substeps don't store ρ′)
-    ends_in_one_launch(substepper, model) && !OceananigansUtils.switched_off("F166") &&
-        throw(ArgumentError("Without seams nobody stores ρ′. List F166 in the environment variable AEOLUS_INFRA_DISABLE to get these divergences."))
+    advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
+    CompressibleEquations.marches(model, substepper, advection, CompressibleEquations.known_start(model, nothing, Val(false))) &&
+        throw(ArgumentError("The substeps of this model don't store ρ′. List F166 in the environment variable AEOLUS_INFRA_DISABLE to get these divergences."))
     ρᵈ = continuity_density(model.dynamics)
     ρθ = thermodynamic_density(model.formulation)
     ρᴸ = ρᵈ - substepper.density_perturbation

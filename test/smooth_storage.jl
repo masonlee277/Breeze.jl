@@ -80,6 +80,9 @@ end
     withenv("AEOLUS_INFRA_DISABLE" => "F187") do
         @test isempty(smooth_ratios(model)) && !has(smooth_storage(model), μ.qᵛ)
     end
+    withenv("AEOLUS_INFRA_DISABLE" => "F187v") do
+        @test length(smooth_ratios(model)) == 5 && !has(smooth_storage(model), μ.qᵛ) && has(smooth_storage(model), μ.qᶜˡ)
+    end
     # Without ice only its ratios are missing, and a scheme that says nothing has none
     @test AtmosphereModels.smooth_ratios(model.microphysics, (; μ.qᵛ, μ.qᶜˡ, μ.nʳ, μ.qʳ)) === (μ.qᵛ, μ.qᶜˡ, μ.nʳ)
     @test AtmosphereModels.smooth_ratios(nothing, μ) === ()

@@ -37,7 +37,7 @@ using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
 using Oceananigans.Solvers: AsksOnceAColumn, BatchedTridiagonalSolver, column_scratch_width, compute_factorization!, factors_of_level!, factors_of_system!, first_pivot!, factors_for_solve,
                             is_identity, mark_columns!, solve!, masked_multiply
-using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
+using Oceananigans.TurbulenceClosures: vertically_implicit_closures, may_read_solution, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
 using Oceananigans.Operators: Operators
 using Oceananigans.Operators:
@@ -3822,6 +3822,9 @@ function common_sweep_key(implicit_closure, implicit_closure_fields, field, trac
     isnothing(implicit_closure) && return nothing      # (all entries would be such zeros)
     location(field) === (Center, Center, Center) && !needs_implicit_solver(field.boundary_conditions) || return nothing
     same_memory(field, rhs.u⁰) && return nothing
+    # (`solve_columns_locally!` can't solve these. Each is solved in its own way then, and that is known here, before anything is marked)
+    may_read_solution(implicit_closure) && return nothing
+    eltype(field) === eltype(field.grid) || return nothing
     # (the fields and right-hand sides may have different types: the sweep takes each array with its own layout)
     return (implicit_closure_operator_key(implicit_closure, implicit_closure_fields, tracer_index), advection.density)
 end
@@ -3909,7 +3912,7 @@ end
     foreach(eachindex(groups), groups) do n, group
         new_marks = isnothing(asks) ? (; marks_of_zeros = marks_of(n)) : (; marks_of_doubts = marks_of(n))
         solve_columns_locally!(solutions(group), systems(group, without_advection(first(group), asks)), grid; hints = division(n), new_marks...) ||
-            error("The columns of $(summary(grid)) have no room in local memory")
+            error("One sweep for $(length(group)) fields isn't possible in local memory, and `common_sweep_key` should have said so")
     end
 
     # Where advection may be implicit, or the sweep was in doubt, everything once more with its own matrix
@@ -3917,10 +3920,12 @@ end
     if !isempty(alone)
         ϕ = map(request_field_data, alone)
         batch = ColumnBatch(ϕ, map(request_rhs, alone), parameters, implicit_step_arguments, shared, columns[1:length(alone)])
-        solve_columns_locally!(ϕ, batch, grid; marks)
+        solve_columns_locally!(ϕ, batch, grid; marks) ||
+            error("The marked columns of $(length(alone)) fields aren't solved: their own systems can't be solved in local memory")
     end
     for n in (length(MASKS) + 1):length(groups)
-        solve_columns_locally!(solutions(groups[n]), systems(groups[n], first(groups[n])), grid; hints = tridiagonal_division, marks = marks_of(n))
+        solve_columns_locally!(solutions(groups[n]), systems(groups[n], first(groups[n])), grid; hints = tridiagonal_division, marks = marks_of(n)) ||
+            error("The marked columns of $(length(groups[n])) fields aren't solved: their common system can't be solved in local memory")
     end
     return nothing
 end

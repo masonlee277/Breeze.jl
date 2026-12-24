@@ -969,8 +969,9 @@ for arch in arches
     # reads `(ρw)′` at faces k−1, k, k+1, so the fused sweep must keep prior `(ρw)′` values in
     # registers to match an explicit operator assembly + `solve!` and satisfy `A * (ρw)′ = rhs`.
     # A processor has no local memory for the sweeps. Here it gets some, in groups of one column
-    @testset "One sweep for tracers that differ in their fall [$(arch), $(FT)]" for FT in (arch isa CPU ? as_test_float_types(arch) : ())
-        Nx, Ny, Nz = 6, 4, 9
+    @inline diffusivity_of_level(i, j, k, grid, args...) = 5 + k
+    @testset "One sweep for tracers that differ in their fall [$(arch), $(FT), $Nz levels]" for FT in (arch isa CPU ? as_test_float_types(arch) : ()), Nz in (9, 4)
+        Nx, Ny = 6, 4
         grid = RectilinearGrid(arch, FT; size=(Nx, Ny, Nz), halo=(3, 3, 3), x=(0, 120), y=(0, 80), z=(0, 180), topology=(Periodic, Periodic, Bounded))
         Δt = FT(8)
         clock = Clock{FT}(time = zero(FT))
@@ -1006,17 +1007,23 @@ for arch in arches
         end
 
         starts, tendencies = ntuple(_ -> some_field(FT(-1), FT(2)), 6), ntuple(_ -> some_field(FT(-0.1), FT(0.1)), 6)
-        function solutions(bounds = nothing; in_place = false, aliased = false, windowed = false, velocities = velocities)
-            fields = map(start -> (f = CenterField(grid); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
+        function solutions(bounds = nothing; in_place = false, aliased = false, windowed = false, velocities = velocities, closure = closure, closure_fields = closure_fields, number_type = FT)
+            fields = map(start -> (f = CenterField(grid, number_type); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
             # a field whose array has another type than the others
             windowed && (fields = Base.setindex(fields, CenterField(grid; indices = (1:Nx, 1:Ny, :)), 1))
             requests = ntuple(6) do n
                 request = (fields[n], Val(n), scheme, velocities[n])
                 return in_place ? request : (request..., RK3RHS(aliased ? fields[n] : starts[n], tendencies[n], Δt))
             end
-            scratch = ntuple(_ -> fill!(similar(solver.t), 7), 4)
-            Base.invokelatest(implicit_steps_in_place!, requests, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, density, bounds)
-            return map(f -> Array(interior(f)), fields), first(scratch)
+            # (the marks go to the first scratch array, and nothing may change behind its end)
+            guarded = fill(FT(7), length(solver.t) + 6Nx * Ny)
+            GC.@preserve guarded begin
+                scratch = (unsafe_wrap(Array, pointer(guarded), size(solver.t)), ntuple(_ -> fill!(similar(solver.t), 7), 3)...)
+                Base.invokelatest(implicit_steps_in_place!, requests, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, density, bounds)
+                marks = copy(first(scratch))
+            end
+            @test all(==(7), guarded[length(solver.t)+1:end])
+            return map(f -> Array(interior(f)), fields), marks
         end
         same_bits(a, b) = all(map((x, y) -> all(isequal.(x, y)), a, b))      # NaN equals NaN, and 0 isn't -0
 
@@ -1024,7 +1031,8 @@ for arch in arches
         @eval Oceananigans.Solvers column_scratch_width(::CPU, grid, slots, Nz = size(grid, 3)) = 1
         together(on) = equations.SHARES_SWEEP_WITHOUT_ADVECTION[] = on
         # `marked`: columns with a mark in the first five fields, which have a diffusivity in common, and `marked_alone` in the sixth
-        function compare(; marked, marked_alone = 0, options...)
+        # `sharing = 6`: it has the same one here
+        function compare(; marked, marked_alone = 0, sharing = 5, options...)
             together(false); today, _ = solutions(; options...)
             together(true)
             for switches in ("", "F209", "F213", "F209,F213"), bounds in (nothing, bounds_of_falls())
@@ -1033,81 +1041,96 @@ for arch in arches
                 count_marks(levels) = (count(==(1), marks[:, :, levels]), count(==(0), marks[:, :, levels]))
                 # `nothing`: no marks were made
                 @test isnothing(marked) ? all(==(7), marks) : count_marks(1:5) == (marked, 5Nx * Ny - marked)
-                isnothing(marked) || @test occursin("F213", switches) ? count_marks(6:6) == (marked_alone, Nx * Ny - marked_alone) : all(==(7), marks[:, :, 6])
+                isnothing(marked) || @test sharing == 6 || occursin("F213", switches) ? count_marks(6:6) == (marked_alone, Nx * Ny - marked_alone) : all(==(7), marks[:, :, 6])
             end
         end
         try
-            fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
-            compare(marked = 3)                                   # the second one twice in a column
-            together(true)
-            @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
-            # one question for all fields: each of the four falls has its bound, and a bound that is too small is noticed
-            for switches in ("", "F209,F213,F214")
-                logs, _ = withenv(() -> collect_test_logs(() -> solutions(bounds_of_falls()); min_level=Base.CoreLogging.Debug), "AEOLUS_INFRA_ENABLE" => switches)
-                question = only(filter(log -> log.message == "Marks from the fastest falls", logs)).kwargs
-                @test question[:one_wind] && question[:same_limit] && question[:falling] == question[:bounded] == 4
-                @test !same_bits(first(withenv(() -> solutions(bounds_of_falls(0.1)), "AEOLUS_INFRA_ENABLE" => switches)), first(solutions()))
-            end
-            fall_fast_at!((1, 1, 1, 1))                           # only through the ground
-            compare(marked = 1)
-            fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
-            compare(marked = 1)
-            fall_fast_at!()
-            compare(marked = 0)
-            falls[3][3, 3, 3] = NaN
-            compare(marked = 1)
-            # new speeds between two solves, as from `set!` between two steps
-            fall_fast_at!((1, 2, 2, 5))
-            compare(marked = 1)
-            compare(marked = 1, windowed = true)
-            wind[1, 2, 5] = 2
-            compare(marked = 6, marked_alone = 1)                 # the column (1, 2) in all five
-            # Without diffusion at a face, the velocity decides the sign of an entry, and that the sign of a zero in the solution
-            fall_fast_at!()
-            parent(wind) .= FT(-0.1)
-            foreach(I -> closure_fields.Kᶜ[I...] = 0, ((3, 1, 4), (5, 3, Nz)))
-            foreach((starts..., tendencies...)) do f
-                parent(f)[:, :, 1:2:end] .= -zero(FT)
-            end
-            compare(marked = 10)
-            closure_fields.Kᵉ[2, 2, 5] = 0
-            compare(marked = 10, marked_alone = 1)
-            closure_fields.Kᵉ[2, 2, 5] = NaN      # a doubt for the sweep that asks once, and no zero for the other one
-            together(false); today, _ = solutions()
-            together(true)
-            for (switches, marked_alone) in (("F213", 0), ("F209,F213", 1))
-                new, marks = withenv(solutions, "AEOLUS_INFRA_ENABLE" => switches)
-                @test same_bits(new, today) && count(==(1), marks[:, :, 6]) == marked_alone
-            end
-            # the second solve would read what the first one has written, so nothing changes for these
-            compare(marked = nothing, aliased = true)
-            compare(marked = nothing, in_place = true)
-            # Two with one fall have one matrix. With `F214` they get marks and a sweep without the fall, which divides like the solve that it replaces.
-            # `marked`: all marks with `F214`, and with `F213`, too
-            function compare_one_matrix(velocities; marked)
-                together(false); today, _ = solutions(; velocities)
+            if Nz < 6      # each of the six fields needs a level for its marks
+                fall_fast_at!((1, 2, 3, 4))
+                compare(marked = nothing)
+            else
+                fall_fast_at!((1, 2, 3, 4), (2, 5, 1, 7), (2, 5, 1, 6), (4, 6, 4, 2))
+                compare(marked = 3)                                   # the second one twice in a column
                 together(true)
-                for switches in ("F214", "F209,F214", "F209,F213,F214"), bounds in (nothing, bounds_of_falls())
-                    new, marks = withenv(() -> solutions(bounds; velocities), "AEOLUS_INFRA_ENABLE" => switches)
-                    @test same_bits(new, today)
-                    @test count(==(1), marks) == marked[occursin("F213", switches) ? 2 : 1]
+                @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
+                # one question for all fields: each of the four falls has its bound, and a bound that is too small is noticed
+                for switches in ("", "F209,F213,F214")
+                    logs, _ = withenv(() -> collect_test_logs(() -> solutions(bounds_of_falls()); min_level=Base.CoreLogging.Debug), "AEOLUS_INFRA_ENABLE" => switches)
+                    question = only(filter(log -> log.message == "Marks from the fastest falls", logs)).kwargs
+                    @test question[:one_wind] && question[:same_limit] && question[:falling] == question[:bounded] == 4
+                    @test !same_bits(first(withenv(() -> solutions(bounds_of_falls(0.1)), "AEOLUS_INFRA_ENABLE" => switches)), first(solutions()))
                 end
+                fall_fast_at!((1, 1, 1, 1))                           # only through the ground
+                compare(marked = 1)
+                fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
+                compare(marked = 1)
+                fall_fast_at!()
+                compare(marked = 0)
+                falls[3][3, 3, 3] = NaN
+                compare(marked = 1)
+                # new speeds between two solves, as from `set!` between two steps
+                fall_fast_at!((1, 2, 2, 5))
+                compare(marked = 1)
+                compare(marked = 1, windowed = true)
+                wind[1, 2, 5] = 2
+                compare(marked = 6, marked_alone = 1)                 # the column (1, 2) in all five
+                # Without diffusion at a face, the velocity decides the sign of an entry, and that the sign of a zero in the solution
+                fall_fast_at!()
+                parent(wind) .= FT(-0.1)
+                foreach(I -> closure_fields.Kᶜ[I...] = 0, ((3, 1, 4), (5, 3, Nz)))
+                foreach((starts..., tendencies...)) do f
+                    parent(f)[:, :, 1:2:end] .= -zero(FT)
+                end
+                compare(marked = 10)
+                closure_fields.Kᵉ[2, 2, 5] = 0
+                compare(marked = 10, marked_alone = 1)
+                closure_fields.Kᵉ[2, 2, 5] = NaN      # a doubt for the sweep that asks once, and no zero for the other one
+                together(false); today, _ = solutions()
+                together(true)
+                for (switches, marked_alone) in (("F213", 0), ("F209,F213", 1))
+                    new, marks = withenv(solutions, "AEOLUS_INFRA_ENABLE" => switches)
+                    @test same_bits(new, today) && count(==(1), marks[:, :, 6]) == marked_alone
+                end
+                # the second solve would read what the first one has written, so nothing changes for these
+                compare(marked = nothing, aliased = true)
+                compare(marked = nothing, in_place = true)
+                # What a sweep in local memory can't solve is solved as before: with a diffusivity that Oceananigans doesn't know to be independent of
+                # the solution, and with another type of number than the grid's. (Six falls, so that no two fields have the same system)
+                fall_fast_at!()
+                foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
+                six_falls = Base.setindex(velocities, falling(ZFaceField(grid)), 6)
+                for (κ, options) in ((some_field(FT(5), FT(6)), (;)), (diffusivity_of_level, (; discrete_form = true, loc = (Center, Center, Face))), (FT(5), (;)))
+                    diffusion = with_tracers(names, VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(), FT; κ, ν = 5, options...))
+                    compare(marked = κ isa Number ? 0 : nothing, sharing = 6, velocities = six_falls, closure = diffusion, closure_fields = build_closure_fields(grid, clock, names, NamedTuple(), diffusion))
+                end
+                compare(marked = nothing, number_type = FT === Float64 ? Float32 : Float64)
+                # Two with one fall have one matrix. With `F214` they get marks and a sweep without the fall, which divides like the solve that it replaces.
+                # `marked`: all marks with `F214`, and with `F213`, too
+                function compare_one_matrix(velocities; marked)
+                    together(false); today, _ = solutions(; velocities)
+                    together(true)
+                    for switches in ("F214", "F209,F214", "F209,F213,F214"), bounds in (nothing, bounds_of_falls())
+                        new, marks = withenv(() -> solutions(bounds; velocities), "AEOLUS_INFRA_ENABLE" => switches)
+                        @test same_bits(new, today)
+                        @test count(==(1), marks) == marked[occursin("F213", switches) ? 2 : 1]
+                    end
+                end
+                foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
+                # fields 3 and 4 have `falls[2]`. Of the other four, one would be alone in a batch, so nobody else gets marks
+                one_pair = Base.setindex(velocities, velocities[3], 4)
+                fall_fast_at!((2, 5, 1, 7), (4, 6, 4, 2), (1, 1, 1, 3))
+                compare_one_matrix(one_pair; marked = (2, 2))
+                # 2 and 3 have `falls[1]`, 4 and 5 `falls[3]`. The first and the last are alone, and take part with `F213`
+                two_pairs = Base.setindex(Base.setindex(velocities, velocities[2], 3), velocities[4], 5)
+                fall_fast_at!((1, 2, 2, 5), (3, 2, 2, 5), (3, 4, 4, 1))
+                compare_one_matrix(two_pairs; marked = (6, 6))
+                fall_fast_at!()
+                closure_fields.Kᶜ[3, 1, 4] = 0                        # a zero beside the diagonal for the first five
+                compare_one_matrix(one_pair; marked = (2, 2))
+                compare_one_matrix(two_pairs; marked = (4, 5))
+                # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
+                @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
             end
-            foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
-            # fields 3 and 4 have `falls[2]`. Of the other four, one would be alone in a batch, so nobody else gets marks
-            one_pair = Base.setindex(velocities, velocities[3], 4)
-            fall_fast_at!((2, 5, 1, 7), (4, 6, 4, 2), (1, 1, 1, 3))
-            compare_one_matrix(one_pair; marked = (2, 2))
-            # 2 and 3 have `falls[1]`, 4 and 5 `falls[3]`. The first and the last are alone, and take part with `F213`
-            two_pairs = Base.setindex(Base.setindex(velocities, velocities[2], 3), velocities[4], 5)
-            fall_fast_at!((1, 2, 2, 5), (3, 2, 2, 5), (3, 4, 4, 1))
-            compare_one_matrix(two_pairs; marked = (6, 6))
-            fall_fast_at!()
-            closure_fields.Kᶜ[3, 1, 4] = 0                        # a zero beside the diagonal for the first five
-            compare_one_matrix(one_pair; marked = (2, 2))
-            compare_one_matrix(two_pairs; marked = (4, 5))
-            # two with the same fall are solved together before, and of the four that are left one would be alone in a batch
-            @test_logs (:warn, r"NOT solved with one sweep") match_mode=:any compare(marked = nothing, velocities = Base.setindex(velocities, velocities[4], 5))
         finally
             together(false)
             Base.delete_method(which(Oceananigans.Solvers.column_scratch_width, Tuple{CPU, Any, Any, Any}))

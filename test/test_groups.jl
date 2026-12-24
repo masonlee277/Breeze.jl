@@ -67,6 +67,7 @@ const TEST_GROUPS = Dict(
         "overlying_atmosphere_column",
         "p3_ask_at_once",
         "p3_ask_first",
+        "p3_ice_list",
         "p3_reference_process_routing",
         "piecewise_linear_stretching",
         "post_loop_scalar_tendencies",

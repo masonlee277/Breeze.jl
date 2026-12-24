@@ -543,11 +543,17 @@ Solvers.computes_rows_ahead(columns::DensityWeightedColumns) =
     return (b¹, read_all_rhs(i, j, 1, grid, columns.f, nothing, columns.p, args)), state
 end
 
-@inline function Solvers.next_rows(i, j, k, grid, columns::DensityWeightedColumns, state, ::Val{N}, at_top) where N
+@inline function Solvers.load_rows(i, j, k, grid, columns::DensityWeightedColumns, ::Val{N}) where N
     f = adapt(LoadLevels{N + 1}(i, j, k), columns.f)
     args = load_arguments(i, j, k - 1, lower_diagonal, columns.args, Val(N + 2))
-    return density_weighted_rows(i, j, k, load_spacings(i, j, k - 1, grid, Val(N + 2)), f, columns.p, args, state, Val(N), at_top)
+    return load_spacings(i, j, k - 1, grid, Val(N + 2)), DensityWeightedColumns(f, columns.p, args)
 end
+
+@inline Solvers.compute_rows(i, j, k, grid, columns::DensityWeightedColumns, state, N, at_top) =
+    density_weighted_rows(i, j, k, grid, columns.f, columns.p, columns.args, state, N, at_top)
+
+@inline Solvers.next_rows(i, j, k, grid, columns::DensityWeightedColumns, state, N, at_top) =
+    Solvers.compute_rows(i, j, k, Solvers.load_rows(i, j, k, grid, columns, N)..., state, N, at_top)
 
 # `x` as a value of its own. The compiler fuses a sum with the product that it sees next to it. In the loops of the other kernels it doesn't see that a flux
 # of the level below is one, in the rows of several levels it would. The choice is gone in the machine code.

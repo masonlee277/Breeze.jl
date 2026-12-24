@@ -5,7 +5,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, BoundsPreservingWENO
 using Oceananigans.Operators: Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, Δz⁻¹ᶜᶜᶠ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: fields_were_written!, update_state!
-using Oceananigans.Utils: KernelParameters, LineWords, SumOfArrays, launch!, pack_bounds, store_line_word!
+using Oceananigans.Utils: KernelParameters, LineWords, NormalDivision, SumOfArrays, launch!, pack_bounds, store_line_word!
 
 const AM = Breeze.AtmosphereModels
 const TH = Breeze.Thermodynamics
@@ -495,7 +495,8 @@ end
         grid = RectilinearGrid(CPU(), FT; size = (64, 4, Nz), halo = (4, 4, 4), x = (0, 64e3), y = (0, 4e3),
                                z = [100 * k * (1 + FT(0.05) * k) for k in 0:Nz], topology = (Periodic, Periodic, Bounded))
         td = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(0.5))
-        advection = WENO(FT; order = 5, bounds = (zero(FT), one(FT)), time_discretization = td)
+        # (the fast division gives a processor other last digits in another kernel)
+        advection = WENO(FT; order = 5, bounds = (zero(FT), one(FT)), time_discretization = td, weight_computation = NormalDivision)
         dynamics = compressible ? CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature = 290) :
                                   AnelasticDynamics(ReferenceState(grid, constants; base_pressure = 1e5, potential_temperature = 290))
         model = AtmosphereModel(grid; dynamics, formulation = compressible ? :LiquidIcePotentialTemperature : :StaticEnergy,

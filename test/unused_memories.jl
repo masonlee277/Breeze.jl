@@ -21,7 +21,7 @@ constants = ThermodynamicConstants(FT)
 
 # Sides that keep a state outside of the cells, in the field itself. A radiating scheme does so, and a function that reads its own old value
 own_old_face(j, k, grid, clock, fields) = @inbounds fields.ρu[grid.Nx + 1, j, k] / 2 + 3
-own_old_halo(j, k, grid, clock, fields) = @inbounds fields.ρc[grid.Nx + 1, j, k] / 2 + FT(0.2)
+own_old_halo(j, k, grid, clock, fields) = @inbounds fields.ρc[grid.Nx + 1, j, k] / 2 + 0.2f0
 
 function sides_with_a_state()
     radiating(c) = (bc = ValueBoundaryCondition(FT(c); scheme = PerturbationAdvection(FT)); FieldBoundaryConditions(west = bc, east = bc))
@@ -87,18 +87,23 @@ end
 struct SchemeOfAUser end
 
 @testset "Only fields whose halos are filled anew take turns" begin
-    grid = RectilinearGrid(default_arch, FT; size = (4, 4), extent = (1, 1), topology = (TwoSided{Open, Open}, Flat, Bounded))
-    keeps_state(east) = AtmosphereModels.keeps_state_outside(CenterField(grid; boundary_conditions = FieldBoundaryConditions(grid, (Center(), Center(), Center()); east)))
+    (; is_filled_anew, keeps_state_outside) = AtmosphereModels
     reads_itself(z, t, ρc) = ρc
-    for east in (FluxBoundaryCondition(1), FluxBoundaryCondition(own_old_halo; discrete_form = true), GradientBoundaryCondition(1), ValueBoundaryCondition(1),
-                 ValueBoundaryCondition((z, t) -> z))
-        @test !keeps_state(east)
+    for bc in (FluxBoundaryCondition(1), FluxBoundaryCondition(own_old_halo; discrete_form = true), GradientBoundaryCondition(1), ValueBoundaryCondition(1),
+               ValueBoundaryCondition((z, t) -> z), NormalFlowBoundaryCondition(1), NormalFlowBoundaryCondition(nothing))
+        @test is_filled_anew(bc)
     end
-    for east in (nothing, ValueBoundaryCondition(1; scheme = PerturbationAdvection(FT)), ValueBoundaryCondition(1; scheme = SchemeOfAUser()),
-                 ValueBoundaryCondition(own_old_halo; discrete_form = true), GradientBoundaryCondition(own_old_halo; discrete_form = true),
-                 ValueBoundaryCondition(reads_itself; field_dependencies = :ρc))
-        @test keeps_state(east)
+    for bc in (ValueBoundaryCondition(1; scheme = PerturbationAdvection(FT)), NormalFlowBoundaryCondition(1; scheme = PerturbationAdvection(FT)),
+               ValueBoundaryCondition(1; scheme = SchemeOfAUser()), ValueBoundaryCondition(own_old_halo; discrete_form = true),
+               GradientBoundaryCondition(own_old_halo; discrete_form = true), NormalFlowBoundaryCondition(own_old_face; discrete_form = true),
+               ValueBoundaryCondition(reads_itself; field_dependencies = :ρc))
+        @test !is_filled_anew(bc)
     end
+    # a side without a condition, and a lid that somebody computes
+    grid = RectilinearGrid(default_arch, FT; size = (4, 4), extent = (1, 1), topology = (Bounded, Flat, Bounded))
+    @test !keeps_state_outside(CenterField(grid))
+    @test keeps_state_outside(CenterField(grid; boundary_conditions = FieldBoundaryConditions(grid, (Center(), Center(), Center()); east = nothing)))
+    @test keeps_state_outside(ZFaceField(grid)) && !keeps_state_outside(ZFaceField(grid); lid_is_computed = true)
     @testset "Sharing memory: $share" for share in (true, false)
         # none of them gets lost because of a harmless condition: that would only cost time, and nobody would see it
         model = sheared_bubble(share, (;))

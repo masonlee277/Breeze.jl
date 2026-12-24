@@ -16,13 +16,13 @@ using Test
 
 const FT = Float32
 
-function turbulent_bubble(topology = (Periodic, Periodic, Bounded); size = (12, 10, 8))
+function turbulent_bubble(topology = (Periodic, Periodic, Bounded); size = (12, 10, 8), center = (0, 0), timestepper_kwargs = (;))
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch, FT; size, halo = (5, 5, 5), x = (-6kilometers, 6kilometers), y = (-6kilometers, 6kilometers), z = (0, 4kilometers), topology)
     model = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300),
                             microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()), tracers = :ρc, closure = TKEBasedTurbulenceClosure(FT),
-                            momentum_advection = WENO(FT), scalar_advection = WENO(FT))
-    bubble(x, y, z) = exp(-(x^2 + y^2 + (z - 1500)^2) / 1500^2)
+                            momentum_advection = WENO(FT), scalar_advection = WENO(FT), timestepper_kwargs)
+    bubble(x, y, z) = exp(-((x - center[1])^2 + (y - center[2])^2 + (z - 1500)^2) / 1500^2)
     constants = model.thermodynamic_constants
     set!(model; ρ = (x, y, z) -> adiabatic_hydrostatic_density(z, 101325.0, 300.0, 100000.0, constants), θ = (x, y, z) -> 300 + 2bubble(x, y, z),
          qᵗ = (x, y, z) -> 0.018bubble(x, y, z), ρc = bubble, u = (x, y, z) -> 5 + z / 1000, w = (x, y, z) -> 5bubble(x, y, z) * sinpi(z / 4kilometers))
@@ -76,6 +76,14 @@ end
     end
     expected = without(() -> steps(turbulent_bubble(), 1))
     @test different(steps(turbulent_bubble(), 1), expected) == ()
+
+    # Tendencies behind the acoustic loop read tracers across the seam that were converted without a halo fill behind it
+    at_the_seam(post_loop) = turbulent_bubble(; center = (5500, -5500), timestepper_kwargs = (; post_loop_scalar_tendencies = post_loop))
+    for post_loop in (false, true)
+        expected = without(() -> steps(at_the_seam(post_loop)))
+        @test all(x -> all(isfinite, x), expected)
+        @test different(steps(at_the_seam(post_loop)), expected) == ()
+    end
 end
 
 @testset "Where somebody else could read them, all halos are filled" begin

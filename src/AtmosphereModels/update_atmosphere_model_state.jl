@@ -79,7 +79,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # and (when enabled) pressure before halo fills, batching `total_density` into the
     # auxiliary halo fill; then convert all tracers symmetrically over parent arrays.
     compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true)
-    tracer_density_to_specific!(model)
+    tracer_density_to_specific!(model; fill_follows = true)
 
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...; left_to_stage)
     # Momentum is a prognostic field, filled just above, and so is the continuity density
@@ -140,9 +140,10 @@ needs_post_loop_velocities(closure) = true
 # thermodynamics in mass fractions. For anelastic, `total_density === continuity_density`.
 # Both conversions run symmetrically over full parent arrays in one fused kernel across all tracers,
 # preserving density units in tracer halos (`c[0] == c[Nx]`) without rescaling unfilled corners.
-function tracer_density_to_specific!(model::AtmosphereModel)
+# With `fill_follows`, the caller fills the halos of the tracers next, so they needn't be converted.
+function tracer_density_to_specific!(model::AtmosphereModel; fill_follows = false)
     isempty(model.tracers) && return nothing
-    @apply_regionally launch_tracer_density_to_specific!(model.grid, values(model.tracers), total_density(model.dynamics))
+    @apply_regionally launch_tracer_density_to_specific!(model.grid, values(model.tracers), total_density(model.dynamics), fill_follows)
     return nothing
 end
 
@@ -267,10 +268,10 @@ end
     return merge(θ, q, micro, model.tracers)
 end
 
-function launch_tracer_density_to_specific!(grid, tracers::Tuple, density)
+function launch_tracer_density_to_specific!(grid, tracers::Tuple, density, fill_follows)
     x, y, z = axes(first(tracers).data)      # with halos
-    # In a domain that wraps around itself, the halo fill behind this launch copies whole columns into the halos in x and y
-    in_columns = wraps_around_itself(grid) && !switched_off("F155")
+    # In a domain that wraps around itself, a halo fill behind this launch copies whole columns into the halos in x and y
+    in_columns = fill_follows && wraps_around_itself(grid) && !switched_off("F155")
     params = in_columns ? KernelParameters(1:size(grid, 1), 1:size(grid, 2), z) : KernelParameters(x, y, z)
     launch!(grid.architecture, grid, params, _tracer_density_to_specific!, tracers, density)
     return nothing

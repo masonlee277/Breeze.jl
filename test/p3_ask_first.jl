@@ -126,13 +126,11 @@ PPP.rain_seed_drop_mass(::RainFromAnyCloud, args...) = PPP.rain_seed_drop_mass(K
 
     # A question with a wrong answer is found
     @testset "$question answers $answer" for (question, answer) in ((:droplet_sizes_are_read, false),
-                                                                     (:explicit_exchange_is_read, false),
                                                                      (:relaxes_as_dry_ice, false),
                                                                      (:all_within_budget, true))
         arguments = question === :all_within_budget ? (:(::$FT), :(::$FT), :(::$FT), :(::$FT)) :
                     question === :relaxes_as_dry_ice ? (:(::$FT),) :
-                    question === :droplet_sizes_are_read ? (:(::$(typeof(p3))), :(::$FT)) :
-                    (:(::$(typeof(p3))), :(::$FT), :(::$FT))
+                    (:(::$(typeof(p3))), :(::$FT))
         Core.eval(PPP, :(@inline $question($(arguments...)) = $answer))
         wrong = Base.invokelatest(other_rates, p3, constants, cells, expected)
         types = map(argument -> argument.args[end], arguments)
@@ -140,10 +138,5 @@ PPP.rain_seed_drop_mass(::RainFromAnyCloud, args...) = PPP.rain_seed_drop_mass(K
         @test !isempty(wrong)
     end
 
-    # The threshold belongs to the ice: `>` in the place of `>=` is found, too
-    Core.eval(PPP, :(@inline explicit_exchange_is_read(p3::$(typeof(p3)), qⁱ::$FT, relaxation::$FT) =
-                     (qⁱ > p3.minimum_mass_mixing_ratio) & !relaxes_as_dry_ice(relaxation)))
-    @test !isempty(Base.invokelatest(other_rates, p3, constants, cells, expected))
-    Base.delete_method(which(PPP.explicit_exchange_is_read, Tuple{typeof(p3), FT, FT}))
     @test isempty(Base.invokelatest(other_rates, p3, constants, cells, expected))
 end

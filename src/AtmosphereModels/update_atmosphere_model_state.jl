@@ -1,11 +1,11 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
 using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
-using Oceananigans.Advection: AbstractUpwindBiasedAdvectionScheme, BoundsPreservingWENO, FluxFormAdvection,
+using Oceananigans.Advection: is_periodic_horizontally, AbstractUpwindBiasedAdvectionScheme, BoundsPreservingWENO, FluxFormAdvection,
                               WENO, batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!,
                               momentum_weno_flux_divergence!, update_adaptive_timestep!, update_advection!,
                               use_async_horizontal_weno, use_streaming_vertical_weno
-using Oceananigans.Architectures: ReactantState, child_architecture
+using Oceananigans.Architectures: ReactantState, architecture, child_architecture
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!, fill_halo_regions!,
                                        compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: getregion, launch!, launch_together!, joins_launches, switched_off, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: getregion, launch!, launch_together!, joins_launches, switched_off, switched_on, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -72,8 +72,9 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # Fuse total-density diagnosis with auxiliary thermodynamics, diagnostic microphysics,
     # and (when enabled) pressure before halo fills, batching `total_density` into the
     # auxiliary halo fill; then convert all tracers symmetrically over parent arrays.
-    compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true)
-    tracer_density_to_specific!(model)
+    converted = converts_tracers_with_diagnosis(model)
+    compute_auxiliary_thermodynamic_variables!(model; compute_total_density = true, convert_tracers = converted)
+    converted || tracer_density_to_specific!(model)
 
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
     # Momentum is a prognostic field, filled just above, and so is the continuity density
@@ -139,6 +140,20 @@ function tracer_density_to_specific!(model::AtmosphereModel)
     @apply_regionally launch_tracer_density_to_specific!(model.grid, values(model.tracers), total_density(model.dynamics))
     return nothing
 end
+
+# Whether the cells of the interior are converted in the launch that has just computed the total density there. All halos of the
+# tracers are filled behind it, corners included, if the grid is periodic in both horizontal directions. In between, the halos of
+# the diagnosed fields are filled, and a condition on their boundaries that is a function may read the tracers.
+# Listing `F188` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on.
+function converts_tracers_with_diagnosis(model)
+    (isempty(model.tracers) || !switched_on("F188")) && return false
+    grid = model.grid
+    architecture(grid) === child_architecture(architecture(grid)) && is_periodic_horizontally(grid) || return false
+    return all(has_plain_boundaries, auxiliary_halo_fields(model, Val(true)))
+end
+
+has_plain_boundaries(field) = all(isnothing(bc) || bc.condition isa Union{Nothing, Number} for bc in sides(field.boundary_conditions))
+sides(bcs) = (bcs.west, bcs.east, bcs.south, bcs.north, bcs.bottom, bcs.top)
 
 function tracer_specific_to_density!(model::AtmosphereModel)
     isempty(model.tracers) && return nothing
@@ -514,24 +529,31 @@ end
 @inline total_density_halo_fields(dynamics, ::Val{false}) = ()
 @inline total_density_halo_fields(dynamics, ::Val{true}) = (total_density(dynamics),)
 
-function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel; compute_total_density = false)
+function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel; compute_total_density = false, convert_tracers = false)
     diagnose_ρ = (compute_total_density && needs_total_density_diagnosis(model.dynamics)) ? Val(true) : Val(false)
     flush = should_flush_p3_subfloor(model.microphysics) ? Val(true) : Val(false)
-    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ, flush)
+    conversion = convert_tracers ? ((:xyz, _tracer_density_to_specific!, values(model.tracers), total_density(model.dynamics)),) : ()
+    return run_auxiliary_thermodynamic_variables!(model, diagnose_ρ, flush, conversion)
 end
 
+# `behind`: launches that read what this one computes in the same cell. They go into it if the compiler can prove that this changes nothing
 function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, specific_moisture,
                                                    formulation, dynamics, constants, microphysics,
                                                    μ_fields, moisture_density, diagnose_ρ, flush,
-                                                   sedimentation_mask, workgroup)
-    launch!(arch, grid, :xyz, _compute_auxiliary_thermodynamic_variables!,
-            temperature, specific_moisture, formulation, dynamics, grid, constants,
-            microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask;
-            workgroup)
+                                                   sedimentation_mask, workgroup, behind = ())
+    diagnosis = (:xyz, _compute_auxiliary_thermodynamic_variables!,
+                 temperature, specific_moisture, formulation, dynamics, grid, constants,
+                 microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask)
+    if isempty(behind) || !isnothing(workgroup)
+        launch!(arch, grid, diagnosis...; workgroup)
+        foreach(launch -> launch!(arch, grid, launch...), behind)
+    else
+        launch_together!(arch, grid, diagnosis, behind...)
+    end
     return nothing
 end
 
-function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val, flush::Val = Val(false))
+function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose_ρ::Val, flush::Val = Val(false), behind = ())
     grid = model.grid
     arch = grid.architecture
 
@@ -552,21 +574,26 @@ function run_auxiliary_thermodynamic_variables!(model::AtmosphereModel, diagnose
                                                               diagnose_ρ,
                                                               flush,
                                                               sedimentation_mask,
-                                                              workgroup)
+                                                              workgroup,
+                                                              behind)
 
-    # Batch newly-written diagnostic and auxiliary fields (including total_density when diagnosed here).
+    fill_halo_regions!(auxiliary_halo_fields(model, diagnose_ρ), boundary_condition_args(model)...)
+
+    return nothing
+end
+
+# The diagnostic and auxiliary fields that this launch has written (including the total density when it is diagnosed here), in one batch
+function auxiliary_halo_fields(model, diagnose_ρ)
+    μ_fields = microphysical_model_fields(model.microphysics, model.microphysical_fields)
     diagnostic_microphysical_fields = Base.structdiff(μ_fields,
                                                       NamedTuple{prognostic_field_names(model.microphysics)})
     dynamics_fields = computes_pressure_with_thermodynamics(model.microphysics) ?
                       auxiliary_dynamics_halo_fields(model.dynamics) : ()
-    auxiliary_fields = (total_density_halo_fields(model.dynamics, diagnose_ρ)...,
-                        model.temperature,
-                        specific_thermodynamic_field(model.formulation),
-                        dynamics_fields...,
-                        values(diagnostic_microphysical_fields)...)
-    fill_halo_regions!(auxiliary_fields, boundary_condition_args(model)...)
-
-    return nothing
+    return (total_density_halo_fields(model.dynamics, diagnose_ρ)...,
+            model.temperature,
+            specific_thermodynamic_field(model.formulation),
+            dynamics_fields...,
+            values(diagnostic_microphysical_fields)...)
 end
 
 @inline function diagnose_total_density!(i, j, k, ::Val{false}, dynamics, microphysics, moisture_density, microphysical_fields)

@@ -366,6 +366,17 @@ end
     topology = (Periodic, Periodic, Bounded)
     expected = after_steps(moist_bubble(topology), 3)
 
+    @testset "The tracers' ratios with the diagnosis (F188)" begin
+        withenv("AEOLUS_INFRA_ENABLE" => "F188") do
+            model = moist_bubble(topology)
+            @test AtmosphereModels.converts_tracers_with_diagnosis(model)
+            @test same_bits(after_steps(model, 3), expected)
+            # where not all halos of the tracers are filled again, they are converted as before
+            @test !AtmosphereModels.converts_tracers_with_diagnosis(moist_bubble((Bounded, Periodic, Bounded)))
+        end
+        @test !AtmosphereModels.converts_tracers_with_diagnosis(moist_bubble(topology))
+    end
+
     @testset "No first-order flux without an implicit wind (F203)" begin
         with(definition, back) = (Core.eval(CompressibleEquations, definition); try Base.invokelatest(after_steps, moist_bubble(topology), 3) finally Core.eval(CompressibleEquations, back) end)
         @test same_bits(with(:(leaves_out_absent_base_fluxes() = true), :(leaves_out_absent_base_fluxes() = false)), expected)

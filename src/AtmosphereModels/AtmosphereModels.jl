@@ -209,6 +209,7 @@ include("formulation_interface.jl")
 ##### AtmosphereModel core
 #####
 
+include("recorded_parts.jl")
 include("atmosphere_model.jl")
 
 #####

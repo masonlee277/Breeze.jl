@@ -29,6 +29,7 @@ export ThermodynamicConstants, ReferenceState, ExnerReferenceState, compute_refe
 
 using DocStringExtensions: TYPEDEF
 using Oceananigans: Oceananigans
+using Oceananigans.Utils: approximate_log2, approximate_exp2, approximate_inverse
 
 using Breeze.Solvers: NewtonSolver, SecantSolver, FixedIterations, newton_solve, secant_solve
 using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS

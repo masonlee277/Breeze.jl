@@ -15,6 +15,16 @@ const P3 = PredictedParticlePropertiesMicrophysics
 @inline AM.precipitating_mass_fraction(i, j, k, ::P3, μ) =
     @inbounds μ.qʳ[i, j, k] + μ.qⁱ[i, j, k] + μ.qʷⁱ[i, j, k]
 
+@inline function AM.approximate_precipitating_mass_fraction(i, j, k, grid, p3::P3, μ, ρ)
+    if AM.behind_wall(i, j, k, grid)
+        qᵖ = AM.precipitating_mass_fraction(i, j, k, p3, μ)
+        return qᵖ, abs(qᵖ)
+    end
+    ρqʳ, ρqⁱ, ρqʷⁱ = @inbounds μ.ρqʳ[i, j, k], μ.ρqⁱ[i, j, k], μ.ρqʷⁱ[i, j, k]
+    ρ⁻¹ = approximate_inverse(ρ)
+    return (ρqʳ + ρqⁱ + ρqʷⁱ) * ρ⁻¹, (abs(ρqʳ) + abs(ρqⁱ) + abs(ρqʷⁱ)) * ρ⁻¹
+end
+
 # Liquid (cloud + rain + liquid on ice) and ice, partitioned as in `moisture_fractions`
 function AM.liquid_mass_fraction(::P3, model)
     μ = model.microphysical_fields
@@ -379,9 +389,11 @@ end
     Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps, :empty_lines)})
 
 # The closure reads vapor, rain, ice and the water on it. Of these only vapor is here, and `F187v` in the environment variable
-# `AEOLUS_INFRA_DISABLE` takes it out
+# `AEOLUS_INFRA_DISABLE` takes it out. With `F200` it reads the other three on a hundredth of its levels only, and `F217` beside that
+# in `AEOLUS_INFRA_ENABLE` brings them here, too
 function AM.smooth_ratios(::P3, μ)
     names = Utils.switched_off("F187v") ? (:qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ) : (:qᵛ, :qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ)
+    names = Utils.switched_on("F200") && Utils.switched_on("F217") ? (names..., :qʳ, :qⁱ, :qʷⁱ) : names
     return values(μ[filter(in(keys(μ)), names)])
 end
 

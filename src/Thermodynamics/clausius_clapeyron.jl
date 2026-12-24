@@ -66,3 +66,13 @@ pᵛ⁺(T) = pᵗʳ (T / Tᵗʳ)^{Δcᵝ / Rᵛ} \\exp \\left [ (1/Tᵗʳ - 1/T)
 
     return pᵗʳ * (T / Tᵗʳ)^(Δcᵝ / Rᵛ) * exp((1/Tᵗʳ - 1/T) * ℒ₀ / Rᵛ)
 end
+
+# The same curve from approximate functions, within `APPROXIMATE_SATURATION_ERROR` of it
+@inline function approximate_saturation_vapor_pressure(T, constants::ClausiusClapeyronThermodynamicConstants, surface)
+    ℒ₀ = absolute_zero_latent_heat(constants, surface)
+    Δcᵝ = specific_heat_difference(constants, surface)
+    Tᵗʳ⁻¹, Rᵛ⁻¹ = 1 / constants.triple_point_temperature, 1 / vapor_gas_constant(constants)
+    log₂e = convert(typeof(T), 1.4426950408889634)
+    exponent = muladd(Δcᵝ * Rᵛ⁻¹, approximate_log2(T * Tᵗʳ⁻¹), (Tᵗʳ⁻¹ - approximate_inverse(T)) * (ℒ₀ * Rᵛ⁻¹ * log₂e))
+    return constants.triple_point_pressure * approximate_exp2(exponent)
+end

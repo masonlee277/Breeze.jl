@@ -17,6 +17,7 @@ struct Notebook
 end
 
 Oceananigans.TimeSteppers.fields_were_written!(notebook::Notebook) = (notebook.forgotten[] += 1; nothing)
+Oceananigans.TimeSteppers.remembers_fields(::Notebook) = true
 Adapt.adapt_structure(to, ::Notebook) = nothing
 
 function with_notebook(model, notebook)
@@ -60,8 +61,10 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
         acoustic_grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1000), y=(0, 1000), z=(0, 1000), topology=(Periodic, Periodic, Bounded))
         forgotten = Ref(0)
+        @test !Oceananigans.TimeSteppers.remembers_fields(AtmosphereModel(grid))
         model = with_notebook(AtmosphereModel(acoustic_grid; dynamics, timestepper=:AcousticRungeKutta3), Notebook(forgotten))
         set!(model; ρ=model.dynamics.reference_state.density, θ=300)
+        @test Oceananigans.TimeSteppers.remembers_fields(model)
         count_during(f) = (before = forgotten[]; f(); forgotten[] - before)
         step(; callbacks = []) = time_step!(model, FT(1); callbacks)
 

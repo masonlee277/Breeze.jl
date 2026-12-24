@@ -2103,16 +2103,36 @@ end
 # Step A of a substep, with the damping of the substep before fused in
 # (`fused_divergence_damping`). The momentum is advanced over Δτᵐ, the damping is that of a substep Δτ.
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
-    grid = model.grid
-    Gⁿ = model.timestepper.Gⁿ
-    launch!(architecture(grid), grid, :xyz, _explicit_horizontal_step!,
-            substepper.momentum_perturbation.u,
-            substepper.momentum_perturbation.v,
-            grid, model.dynamics, Δτᵐ,
-            substepper.density_potential_temperature_perturbation,
-            substepper.linearization_pressure_coefficient,
-            Gⁿ.ρu, Gⁿ.ρv)
+    launch!(architecture(model.grid), model.grid, explicit_horizontal_step_launch(substepper, model, Δτᵐ)...)
     return nothing
+end
+
+explicit_horizontal_step_launch(substepper, model, Δτᵐ, Cᴸ=substepper.linearization_pressure_coefficient) =
+    (:xyz, _explicit_horizontal_step!,
+     substepper.momentum_perturbation.u,
+     substepper.momentum_perturbation.v,
+     model.grid, model.dynamics, Δτᵐ,
+     substepper.density_potential_temperature_perturbation,
+     Cᴸ, model.timestepper.Gⁿ.ρu, model.timestepper.Gⁿ.ρv)
+
+# The first horizontal step of a stage whose perturbations are all zero until it writes them, as one more launch at the stage's start,
+# which has loaded the pressure and made or loaded the dry mass fraction anyway. It goes in front of the last launch there, the slow
+# tendency of ρw: behind the start itself, the compiler can't tell any more that every thread stores what only a register holds.
+# Listing `F225` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on, unless it is held off here, until it is timed and reviewed.
+may_step_with_start() = false
+
+steps_with_start(start, before) = false
+steps_with_start(stage::NamedTuple) = get(stage, :steps_with_start, Val(false)) === Val(true)
+
+function steps_with_start(::KnownStart{true}, before)
+    (isempty(before) || !switched_on("F225")) && return false
+    may_step_with_start() || @warn "F225 is listed and changes nothing: Breeze.CompressibleEquations.may_step_with_start() holds it off" maxlog=1
+    return may_step_with_start()
+end
+
+function with_first_horizontal_step(before, substepper, model, stage, Δτᵐ)
+    substepper = zero_perturbations(before_horizontal_step(1, substepper, stage), stage.start, :u, :v)
+    return (Base.front(before)..., explicit_horizontal_step_launch(substepper, model, Δτᵐ, nothing), last(before))
 end
 
 function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
@@ -2159,6 +2179,7 @@ horizontal_substep_form(timestepper) = ForwardBackwardSubsteps()
 @inline momentum_substep(::SymmetricSubsteps, Δτ, n) = ifelse(n == 1, Δτ / 2, Δτ)
 
 @inline δpᴸ(i, j, k, grid, ρθ′, Cᴸ) = @inbounds Cᴸ[i, j, k] * ρθ′[i, j, k]
+@inline δpᴸ(i, j, k, grid, ::ZeroUntilWritten, ::Nothing) = zero(grid)      # without the coefficient, which is finite and positive
 
 @inline ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ) = δxTᶠᵃᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
 @inline ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ) = δyTᵃᶠᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
@@ -2448,7 +2469,7 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
         # iteration-varying `StageStartState` rounding keys do not thrash the cache.
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
         start_momentum = starts_from_difference(stage) ? (stage.U⁰.ρu, stage.U⁰.ρv) : nothing
-        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing), marches(stage),
+        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing), marches(stage), steps_with_start(stage),
                cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, start_momentum, model, model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
@@ -4187,7 +4208,8 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     start = first_substep === true ? get(stage, :start, nothing) : nothing
     damping = isnothing(start) ? fused_divergence_damping(substepper.damping) : NoDivergenceDamping()
     before_step = starting_momentum(before_horizontal_step(n, substepper, stage), model, stage, start)
-    @apply_regionally explicit_horizontal_step!(damping, zero_perturbations(before_step, start, :u, :v), model, stage.Δτ, Δτᵐ)
+    !isnothing(start) && steps_with_start(stage) ||
+        @apply_regionally explicit_horizontal_step!(damping, zero_perturbations(before_step, start, :u, :v), model, stage.Δτ, Δτᵐ)
     substepper = after_horizontal_step(n, substepper, stage)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
@@ -4390,19 +4412,25 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
              no_rewind === Val(true) && takes_over !== Val(true) ? (slow_vertical_momentum_tendency_launch(substepper, model, Δτ),) :
              (transport_density_tendency_launch(substepper, model, averages), slow_vertical_forcing_launches(substepper, model, Δτ)...)
     isempty(before) && @apply_regionally assemble_slow_vertical_momentum_tendency!(substepper, model, β_stage, Δτ)
+    start_residual = start_state_residual(model.timestepper, model)
+    start = known_start(model, start_residual, no_rewind)
+    beside = Val(sums_beside(start, substepper.damping, at_once))
+    stepped = steps_with_start(start, before)
+    if stepped
+        Δτᵐ = momentum_substep(horizontal_substep_form(model.timestepper), Δτ, 1)
+        before = with_first_horizontal_step(before, substepper, model, (; start, sums_beside = beside), Δτᵐ)
+    end
 
     # Initialize perturbations with the SK08 rewind term so the substep
     # effectively starts from U(t) = Uᴸ (the outer-step-start state). The slow thermodynamic
     # tendency ramps over `forcing_interval` in the stage.
     forcing_interval = Nτ * Δτ * substepper.thermodynamic_tendency_factor
-    start_residual = start_state_residual(model.timestepper, model)
-    start = known_start(model, start_residual, no_rewind)
     initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval, start_residual;
                                     no_rewind, implicit_advection_base, linearize, start, before, begun)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Nτ, Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)),
-             sums_beside = Val(sums_beside(start, substepper.damping, at_once)), marches = Val(marches(model, substepper, advection, start)),
+             sums_beside = beside, steps_with_start = Val(stepped), marches = Val(marches(model, substepper, advection, start)),
              starts_from_difference = Val(starts_from_difference(start, start_residual, Uᴸ, substepper.momentum_perturbation)))
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)

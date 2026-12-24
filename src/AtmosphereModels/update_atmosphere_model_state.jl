@@ -50,8 +50,8 @@ TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendenc
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=()) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage)
+update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true, left_to_stage=(), behind_z=()) =
+    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies, left_to_stage, behind_z)
 
 function compute_closure_fields_and_halos!(model)
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
@@ -62,9 +62,10 @@ function compute_closure_fields_and_halos!(model)
 end
 
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
-# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`.
+# tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`. `behind_z` are launches of that stage which
+# go behind the tendency of the vertical momentum, in one launch with it if the compiler can prove that this changes nothing.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                  compute_tendencies, left_to_stage = ())
+                                  compute_tendencies, left_to_stage = (), behind_z = ())
     fix_negative_moisture!(model)  # fix negative moisture from advection
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
@@ -91,7 +92,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     # bounds-preserving limiter — before the tendencies that consume it.
     @apply_regionally update_advection!(model.advection, model)
 
-    compute_tendencies && compute_tendencies!(model, callbacks)
+    compute_tendencies && compute_tendencies!(model, callbacks; behind_z)
 
     :tracer_density in left_to_stage || tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
@@ -357,7 +358,7 @@ function launch_compute_velocities!(model)
     return nothing
 end
 
-function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
+function compute_momentum_tendencies!(model::AtmosphereModel, model_fields; behind_z = ())
     Gρu = model.timestepper.Gⁿ.ρu
     Gρv = model.timestepper.Gⁿ.ρv
     Gρw = model.timestepper.Gⁿ.ρw
@@ -390,16 +391,22 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
     # The three kernels load the same momenta. In one launch, a thread loads them once
-    launches = (momentum_tendency_launch(model, Gρu, Val(1), model.velocities.u, u_parameters,
-                                         compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args),
-                momentum_tendency_launch(model, Gρv, Val(2), model.velocities.v, v_parameters,
-                                         compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args),
-                vertical_momentum_tendency_launches(model, Gρw, w_args)...)
+    horizontal = (momentum_tendency_launch(model, Gρu, Val(1), model.velocities.u, u_parameters,
+                                           compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args),
+                  momentum_tendency_launch(model, Gρv, Val(2), model.velocities.v, v_parameters,
+                                           compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args))
+    vertical = (vertical_momentum_tendency_launches(model, Gρw, w_args)..., behind_z...)
     grid = model.grid
+    arch = grid.architecture
     if switched_off("F169")
-        foreach(launch -> launch!(grid.architecture, grid, launch...), launches)
+        foreach(launch -> launch!(arch, grid, launch...), horizontal)
+        isempty(behind_z) ? foreach(launch -> launch!(arch, grid, launch...), vertical) : launch_together!(arch, grid, vertical...)
+    elseif isempty(behind_z)
+        launch_together!(arch, grid, horizontal..., vertical...)
     else
-        launch_together!(grid.architecture, grid, launches...)
+        # (the horizontal components by themselves, so that the threads of the vertical one have room for what goes behind it)
+        launch_together!(arch, grid, horizontal...)
+        launch_together!(arch, grid, vertical...)
     end
 
     return nothing
@@ -626,8 +633,8 @@ end
         update_auxiliary_dynamics_variable!(dynamics, i, j, k, ρ, 𝒰₁, T, constants)
 end
 
-function compute_tendencies!(model::AtmosphereModel, callbacks=[])
-    @apply_regionally launch_compute_tendencies!(model)
+function compute_tendencies!(model::AtmosphereModel, callbacks=[]; behind_z=())
+    @apply_regionally launch_compute_tendencies!(model, behind_z)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)
@@ -637,7 +644,7 @@ function compute_tendencies!(model::AtmosphereModel, callbacks=[])
 end
 
 # The tendency kernels, launched region by region; the callbacks run once on the whole model.
-function launch_compute_tendencies!(model)
+function launch_compute_tendencies!(model, behind_z = ())
     grid = model.grid
     arch = grid.architecture
 
@@ -652,7 +659,7 @@ function launch_compute_tendencies!(model)
     ##### Momentum tendencies (skip for kinematic dynamics)
     #####
 
-    compute_momentum_tendencies!(model, model_fields)
+    compute_momentum_tendencies!(model, model_fields; behind_z)
 
     advecting_velocities = transport_velocities(model)
 

@@ -1742,12 +1742,12 @@ written_beside(ρu′::StoredBeside) = (ρu′.new,)
 # Perturbations that the first substep knows without reading them are not stored (`known_start`).
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing;
                                          no_rewind = Val(false), implicit_advection_base = nothing,
-                                         linearize = Val(false), start = nothing, before = ())
+                                         linearize = Val(false), start = nothing, before = (), begun = Val(false))
     # From here to the end of the loop, the sums are built anew in every cell. The implicit solves still read the copy that their
     # field may share its memory with, so it takes other memory before the first substep.
     prepare_cow_write!(substepper.time_averaged_velocities.w)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
-                                                  no_rewind, implicit_advection_base, linearize, start, before)
+                                                  no_rewind, implicit_advection_base, linearize, start, before, begun)
     linearize === Val(true) && fill_linearization_halos!(substepper)
     fill_initial_perturbation_halos!(model.dynamics, substepper, model)
     return nothing
@@ -1775,7 +1775,7 @@ end
 
 function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual,
                                      no_rewind = Val(false), implicit_advection_base = nothing,
-                                     linearize = Val(false), start = nothing, before = ())
+                                     linearize = Val(false), start = nothing, before = (), begun = Val(false))
     coefficients = linearize === Val(true) ? linearization_coefficients(substepper) : nothing
     if no_rewind isa Val{true} && isnothing(residual)
         state = moisture_content_state(substepper, model)
@@ -1791,7 +1791,7 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
         # `forcing_interval` (`remove_moisture_content!`).
         state, densities = moisture_content_arguments(substepper, model, Uᴸ_outer)
         launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                               forcing_interval, residual, implicit_advection_base, coefficients, start, before)
+                                               forcing_interval, residual, implicit_advection_base, coefficients, start, before, begun)
     end
 
     return nothing
@@ -1872,7 +1872,7 @@ end
 # multirate step (`moisture_forcing`), so their type is not known in the caller. Behind the barrier
 # it is, and the launch is compiled for it rather than dispatched argument by argument.
 function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities,
-                                                forcing_interval, residual, implicit_advection_base, coefficients, start, before)
+                                                forcing_interval, residual, implicit_advection_base, coefficients, start, before, begun)
     grid = model.grid
     # The per-stage Uᴸ for ρ and ρθ is held in `model.dynamics.dry_density` and the formulation's ρθ
     # field — untouched by the substep loop, so they equal the per-stage linearization base.
@@ -1882,6 +1882,9 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
     ρᵡ = thermodynamic_density(model.formulation)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
     differs = starts_from_difference(start, residual, Uᴸ_outer, substepper.momentum_perturbation)
+    # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
+    vertical = begun === Val(true) ? () :
+               (sum_at_lid -> vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, sum_at_lid),)
     launch_stage_start!(substepper, model, before, _ ->
            (:xyz, _initialize_stage_perturbations!,
             substepper.density_perturbation,
@@ -1895,9 +1898,7 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
             Uᴸ_outer.ρᵈ, Uᴸ_outer[ρᵡ_name], Uᴸ_outer.ρu, Uᴸ_outer.ρv,
             model.dynamics.dry_density, ρᵡ, model.momentum.ρu, model.momentum.ρv,
             grid, state, densities, forcing_interval, residual_fields(residual), implicit_advection_base,
-            coefficients),
-           # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
-           sum_at_lid -> vertical_momentum_perturbation_launch(substepper, model, Uᴸ_outer, residual, sum_at_lid))
+            coefficients), vertical...)
     return nothing
 end
 
@@ -3964,7 +3965,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                                     refresh_velocities_and_halos = true,
                                     no_rewind = Val(false),
                                     implicit_advection_base = nothing,
-                                    linearize = Val(false))
+                                    linearize = Val(false),
+                                    begun = Val(false))
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -3998,9 +4000,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # Where the stage starts in one launch, this is a part of it, and so is what `update_state!` has left to a stage after the first.
     before = !starts_in_one_launch(substepper, model) ? () :
              no_rewind === Val(true) ? (slow_vertical_momentum_tendency_launch(substepper, model, Δτ),) :
-             (transport_density_tendency_launch(substepper, model, averages),
-              dry_mass_fraction_launch(:xyz, grid, model.dynamics.dry_mass_fraction..., model.dynamics.dry_density, model.dynamics.total_density),
-              slow_vertical_momentum_tendency_launch(substepper, model, Δτ))
+             begun === Val(true) ? (transport_density_tendency_launch(substepper, model, averages),) :
+             (transport_density_tendency_launch(substepper, model, averages), slow_vertical_forcing_launches(substepper, model, Δτ)...)
     isempty(before) && @apply_regionally assemble_slow_vertical_momentum_tendency!(substepper, model, β_stage, Δτ)
 
     # Initialize perturbations with the SK08 rewind term so the substep
@@ -4010,7 +4011,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     start_residual = start_state_residual(model.timestepper, model)
     start = known_start(model, start_residual, no_rewind)
     initialize_stage_perturbations!(substepper, model, Uᴸ, forcing_interval, start_residual;
-                                    no_rewind, implicit_advection_base, linearize, start, before)
+                                    no_rewind, implicit_advection_base, linearize, start, before, begun)
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Nτ, Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)),
@@ -4108,6 +4109,23 @@ starts_in_one_launch(substepper, model) =
     ends_in_one_launch(substepper, model) && builds_scalar_tendencies_before_loop(model.timestepper) && !switched_off("F129b")
 
 builds_scalar_tendencies_before_loop(timestepper) = false
+
+# The dry mass fraction, and the slow tendency of ρw, which reads it
+slow_vertical_forcing_launches(substepper, model, Δτ) =
+    (dry_mass_fraction_launch(:xyz, model.grid, model.dynamics.dry_mass_fraction..., model.dynamics.dry_density, model.dynamics.total_density),
+     slow_vertical_momentum_tendency_launch(substepper, model, Δτ))
+
+"""
+$(TYPEDSIGNATURES)
+
+What the start of a stage does for the vertical momentum alone, as launches in their order: the dry mass fraction, the slow tendency
+of ρw, and the initial (ρw)′. A thread that computes the tendency of ρw holds most of what they read, and computes the rest. So a
+time stepper that knows the start state `U⁰` of the next stage launches them behind that tendency (`begins_next_stage`), and the
+stage is told that it has `begun`. `Δt` gives them the direction of time. The tendency of ρw is gone afterwards: `Gⁿ.ρw` holds the rewind.
+"""
+vertical_start_launches(substepper, model, U⁰, Δt) =
+    (slow_vertical_forcing_launches(substepper, model, kernel_time_step(architecture(model.grid), model.grid, Δt))...,
+     vertical_momentum_perturbation_launch(substepper, model, U⁰, nothing, nothing))
 
 # Whether nothing reads the tendencies of a stage once its acoustic loop has begun
 spends_tendencies(timestepper) = false

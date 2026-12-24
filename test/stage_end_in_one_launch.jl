@@ -10,7 +10,7 @@ using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics,
                                     NoDivergenceDamping, DirectDivergenceDamping, ends_in_one_launch, starts_in_one_launch,
                                     known_start, sums_beside
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, materialize_terrain!
-using Breeze.TimeSteppers: AcousticRungeKutta3
+using Breeze.TimeSteppers: TimeSteppers, AcousticRungeKutta3
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Units: kilometers
@@ -188,6 +188,74 @@ end
         @test !sums_so(moist_bubble(topology; advection = () -> WENO(FT)))
         @test !withenv(() -> sums_so(moist_bubble(topology)), "AEOLUS_INFRA_DISABLE" => "F29")
         @test !with_four_launches(() -> sums_so(moist_bubble(topology)))
+    end
+end
+
+@testset "A stage begins behind the tendency of the vertical momentum" begin
+    without(f) = withenv(f, "AEOLUS_INFRA_DISABLE" => "F179")
+    begins(model, callbacks = ()) = Base.invokelatest(TimeSteppers.begins_next_stage, model, callbacks)
+    topology = (Periodic, Periodic, Bounded)
+
+    @testset "Same bits $topology $(nameof(typeof(damping)))" for (topology, damping) in
+            (((Periodic, Periodic, Bounded), nothing), ((Periodic, Flat, Bounded), nothing), ((Flat, Periodic, Bounded), nothing),
+             ((Periodic, Periodic, Bounded), NoDivergenceDamping()))
+        model = moist_bubble(topology; damping)
+        @test begins(model) && !without(() -> begins(model))
+        expected = without(() -> after_steps(moist_bubble(topology; damping), 3))
+        @test same_bits(after_steps(model, 3), expected)
+
+        Utils.SPOIL_UNREAD[] = true
+        try
+            @test same_bits(after_steps(moist_bubble(topology; damping), 3), expected)
+        finally
+            Utils.SPOIL_UNREAD[] = false
+        end
+    end
+
+    # What the stage finds is what it would have computed, and none of it is left from the stage before
+    @testset "The launches behind the tendency" begin
+        model = moist_bubble(topology)
+        after_steps(model, 2)
+        (; substepper, U⁰, Gⁿ) = model.timestepper
+        made = (model.dynamics.dry_mass_fraction..., substepper.slow_vertical_momentum_tendency, substepper.momentum_perturbation.w)
+        values_of(fields) = map(f -> Array(interior(f)), fields)
+        behind_z = CompressibleEquations.vertical_start_launches(substepper, model, U⁰, 3)
+
+        foreach(f -> fill!(parent(f), NaN), made)
+        AtmosphereModels.compute_tendencies!(model)
+        foreach(launch -> Utils.launch!(default_arch, model.grid, launch...), behind_z)
+        expected = values_of((made..., Gⁿ.ρw))
+
+        foreach(f -> fill!(parent(f), NaN), made)
+        AtmosphereModels.compute_tendencies!(model; behind_z)
+        @test same_bits(values_of((made..., Gⁿ.ρw)), expected)
+        @test last(expected) == Array(interior(U⁰.ρw)) .- Array(interior(model.momentum.ρw))
+    end
+
+    # A callback may read or change the tendency of ρw, so it has to find it
+    @testset "A callback behind the tendencies" begin
+        pushes(model) = (parent(model.timestepper.Gⁿ.ρw) .+= FT(1//100); nothing)
+        callbacks = [Callback(pushes, IterationInterval(1); callsite = Oceananigans.TendencyCallsite())]
+        steps(model; kw...) = (foreach(_ -> time_step!(model, 3; kw...), 1:2); after_steps(model, 0))
+        model = moist_bubble(topology)
+        @test !begins(model, callbacks)
+        pushed = steps(model; callbacks)
+        @test same_bits(pushed, without(() -> steps(moist_bubble(topology); callbacks)))
+        @test !same_bits(pushed, steps(moist_bubble(topology)))
+    end
+
+    @testset "Where it isn't so" begin
+        @test !begins(moist_bubble((Bounded, Periodic, Bounded)))
+        @test !begins(moist_bubble(topology; advection = () -> WENO(FT)))
+        terrain = TerrainFollowingVerticalDiscretization(collect(range(0, 4000, length = 9)); formulation = LinearDecay())
+        @test !begins(moist_bubble((Periodic, Flat, Bounded); z = terrain))
+        # a source of the closure that is added to the tendency of ρw when the stage starts
+        model = moist_bubble(topology)
+        before = collect(methods(AtmosphereModels.closure_tendency_names))
+        @eval AtmosphereModels closure_tendency_names(::$(typeof(model.closure))) = (:ρw,)
+        @test !begins(model)
+        foreach(Base.delete_method, setdiff(methods(AtmosphereModels.closure_tendency_names), before))
+        @test begins(model)
     end
 end
 

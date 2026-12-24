@@ -210,5 +210,7 @@ end
 @inline should_flush_p3_subfloor(microphysics) = false
 @inline flush_p3_subfloor!(i, j, k, microphysics, microphysical_fields, moisture_density, ρ, flush) = nothing
 @inline sedimentation_active_warps(microphysics, microphysical_fields) = nothing
+# An `EmptyLines` of the diagnosed fields, for a scheme whose `update_microphysical_fields!` alone writes them
+@inline lines_without_condensate(microphysics, microphysical_fields) = nothing
 @inline supports_green_context_microphysics(microphysics) = false
 @inline green_context_handle(timestepper) = nothing

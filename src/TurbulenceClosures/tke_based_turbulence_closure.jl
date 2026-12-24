@@ -1157,15 +1157,17 @@ end
 function launch_compute_tke_tendencies!(Gⁿ, closure_fields, closure, model, ::Val{overwrite}) where overwrite
     grid = model.grid
     arch = grid.architecture
-    ρ = AtmosphereModels.total_density(model.dynamics)
     accumulate = Val(!(overwrite && AtmosphereModels.preloop_scalar_sources(model, Val(TKE_NAME)).closure_overwrites))
 
-    launch!(arch, grid, :xyz, _compute_tke_tendencies!,
-            Gⁿ[TKE_NAME], grid, closure, closure_fields,
-            model.velocities, model.tracers[TKE_NAME], ρ, accumulate)
+    foreach(launch -> launch!(arch, grid, launch...),
+            AtmosphereModels.closure_source_launches(Gⁿ, closure_fields, closure, model, accumulate))
 
     return nothing
 end
+
+AtmosphereModels.closure_source_launches(Gⁿ, closure_fields, closure::FlavorOfTKEClosure, model, accumulate) =
+    tuple((:xyz, _compute_tke_tendencies!, Gⁿ[TKE_NAME], model.grid, closure, closure_fields, model.velocities,
+           model.tracers[TKE_NAME], AtmosphereModels.total_density(model.dynamics), accumulate))
 
 #####
 ##### Show

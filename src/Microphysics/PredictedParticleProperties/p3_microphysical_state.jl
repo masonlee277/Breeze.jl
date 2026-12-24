@@ -365,6 +365,9 @@ end
 @inline AM.microphysical_model_fields(::P3, μ) =
     Base.structdiff(μ, NamedTuple{(:ice_active_warps, :ice_active_count, :ice_warp_mask, :sedimentation_active_warps)})
 
+# The closure reads vapor, rain, ice and the water on it. Of these only vapor is here
+AM.smooth_ratios(::P3, μ) = values(μ[filter(in(keys(μ)), (:qᵛ, :qᶜˡ, :nʳ, :nⁱ, :qᶠ, :bᶠ))])
+
 @inline AM.sedimentation_active_warps(::P3, μ) = get(μ, :sedimentation_active_warps, nothing)
 @inline AM.should_flush_p3_subfloor(::P3) = p3_floor_flush()
 

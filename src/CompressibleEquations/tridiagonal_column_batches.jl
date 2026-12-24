@@ -20,6 +20,7 @@ using Breeze.AtmosphereModels:
     DensityWeightedImplicitOperator,
     DensityWeightedImplicitSolver,
     supports_face_sliding,
+    tridiagonal_division,
     init_density_weighted_column,
     advance_density_weighted_column,
     finish_density_weighted_column,

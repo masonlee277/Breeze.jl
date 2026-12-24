@@ -228,7 +228,9 @@ end
 
         foreach(f -> fill!(parent(f), NaN), made)
         AtmosphereModels.compute_tendencies!(model; behind_z)
-        @test same_bits(values_of((made..., Gⁿ.ρw)), expected)
+        found = values_of((made..., Gⁿ.ρw))
+        # (neither way writes the faces of the lid, which keep their NaN)
+        @test all(map((x, y) -> all(isequal.(x, y)), found, expected)) && all(x -> all(isfinite, x[:, :, 1:size(model.grid, 3)]), found)
         @test last(expected) == Array(interior(U⁰.ρw)) .- Array(interior(model.momentum.ρw))
     end
 

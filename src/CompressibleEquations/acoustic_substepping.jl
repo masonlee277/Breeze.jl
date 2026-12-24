@@ -63,7 +63,7 @@ using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_
 
 using Adapt: Adapt, adapt
 using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, same_memory, cow_parent_parity, prepare_cow_write!,
-                              FastestFalls, OutflowEnabledVelocity, fastest_falls
+                              FastestFalls, OutflowEnabledVelocity, fastest_fall
 
 #####
 ##### Section 1 — Substepper struct
@@ -3809,14 +3809,14 @@ end
 @inline function advection_may_be_implicit(i, j, k, grid, w, speeds, time_discretizations, falls::FastestFalls, numbers)
     Δz⁻¹ = previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
     wᵢ = @inbounds w[i, j, k]
-    word, _ = fastest_falls(falls, i, j, k)
+    word = fastest_fall(falls, i, j, k)
     return map((wˢ, td, n) -> fall_exceeds_explicit_limit(i, j, k, wᵢ, wˢ, Δz⁻¹, td, word, n), speeds, time_discretizations, numbers)
 end
 
 # Fields with the same limit, all of whose speeds have a bound: one test for the largest of these bounds answers for all of them
 @inline function advection_may_be_implicit(i, j, k, grid, w, speeds, time_discretization::AdaptiveVerticallyImplicitDiscretization, falls::FastestFalls, numbers)
     wᵢ = @inbounds w[i, j, k]
-    word, _ = fastest_falls(falls, i, j, k)
+    word = fastest_fall(falls, i, j, k)
     fastest = line_bound(word, known_numbers(numbers...), typeof(wᵢ))
     exceeds_explicit_limit(abs(wᵢ) + fastest, previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid), time_discretization) || return map(_ -> false, speeds)
     return advection_may_be_implicit(i, j, k, grid, w, speeds, map(_ -> time_discretization, speeds), falls, numbers)

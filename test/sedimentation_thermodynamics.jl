@@ -341,6 +341,13 @@ end
 new_falls(grid) = AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid))
 store_falls!(falls, i, j, k, speeds) = store_line_word!(falls.words, Val(2), i, j, k, pack_bounds(speeds))
 
+# An array that checks its bounds also where a kernel says `@inbounds`
+struct ChecksBounds{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}
+    array :: A
+end
+Base.size(a::ChecksBounds) = size(a.array)
+Base.getindex(a::ChecksBounds{T, N}, I::Vararg{Int, N}) where {T, N} = (checkbounds(Bool, a.array, I...) || throw(BoundsError(a.array, I)); a.array[I...])
+
 # What the kernel of the fall speeds leaves on a GPU, from the finished fields. `scale` below one plants a fault
 function fastest_falls(grid, speeds; scale = 1)
     falls = new_falls(grid)
@@ -404,6 +411,11 @@ end
     # where a bound decides, no speed is loaded: NaN in its place would be a yes
     unknown = map(speed -> fill!(similar(speed), NaN), speeds)
     @test count(!any, marks((falls, unknown), falling(unknown))) > 1000
+    # the marks also ask the uppermost face. There the word says "anything", and nothing behind it may be read, not even by the last line
+    checked = AM.FastestFalls{3, 2}(LineWords{2}(ChecksBounds(falls.words.array)))
+    uppermost(asked) = [CE.advection_may_be_implicit(i, j, 13, grid, question_of_marks(asked, falling(speeds))...) for i in (1, 33, 64), j in (1, 8)]
+    @test uppermost((checked, speeds)) == uppermost(nothing)
+    @test marks((checked, speeds)) == marks(nothing)
     # speeds without a bound, and fields in different winds
     @test marks((falls, ())) == marks(nothing)
     @test marks((falls, speeds), (falling(speeds)..., ice)) == marks(nothing, (falling(speeds)..., ice))

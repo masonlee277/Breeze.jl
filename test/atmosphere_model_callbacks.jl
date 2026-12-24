@@ -102,7 +102,8 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(only_reads)) = false
         # In a run: when it begins, when it ends, and after each callback that may write. Not after the three that every simulation has (stop time,
         # stop iteration, wall time), and not after one that only reads
         run_steps(steps; callbacks...) = begin
-            simulation = Simulation(model; Δt=FT(1), stop_time=model.clock.time + steps, verbose=false)
+            # (not until a time: the step that ended in the middle left a third of a second on the clock, and rounding makes one step more of it)
+            simulation = Simulation(model; Δt=FT(1), stop_iteration=model.clock.iteration + steps, verbose=false)
             foreach(((name, (func, interval)),) -> add_callback!(simulation, func, IterationInterval(interval); name), pairs(callbacks))
             run!(simulation)
         end

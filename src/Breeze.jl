@@ -397,7 +397,6 @@ function __init__()
 
     CompressibleEquations.SHARES_SWEEP_WITHOUT_ADVECTION[] = Oceananigans.Utils.switched_on("F140")
     !precompiling && Oceananigans.Utils.switched_on("F203") && @eval CompressibleEquations leaves_out_absent_base_fluxes() = true
-    !precompiling && Oceananigans.Utils.switched_on("F200") && @eval TurbulenceClosures asks_approximate_saturation_first() = true
     !precompiling && Oceananigans.Utils.switched_on("F136") && @eval Microphysics.PredictedParticleProperties clears_leftovers() = true
 
     # Redefining a function recompiles its callers, which packages can't do while they are precompiled

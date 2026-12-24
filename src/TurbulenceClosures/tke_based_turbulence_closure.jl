@@ -1084,6 +1084,13 @@ end
 # H100 with 768x768x100 cells. A compiler pass only begins loads early if it knows that they have to fit into 64 registers)
 const REGISTERS_OF_TWO_SWEEPS = 64
 
+# The same closure for a kernel whose faces ask an approximate saturation first. Its results are the same
+function with_first_look(closure::TKEBasedTurbulenceClosure{TD}) where TD
+    closure.static_stability isa MoistStaticStability || return closure
+    parts = ntuple(n -> getfield(closure, n), Val(fieldcount(typeof(closure))))
+    return TKEBasedTurbulenceClosure{TD}(parts[1], parts[2], MoistStaticStabilityWithFirstLook(), parts[4:end]...)
+end
+
 function launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
     grid = model.grid
     arch = grid.architecture
@@ -1093,6 +1100,8 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
 
     if closure isa TKEBasedTurbulenceClosure && closure.mixing_length isa GradientLimitedMixingLength &&
        buoyancy isa AtmosphereModelBuoyancy && switched_on("F129c")
+        # Listing `F200` in the environment variable `AEOLUS_INFRA_ENABLE` turns the first look on
+        closure = switched_on("F200") ? with_first_look(closure) : closure
         launch!(arch, grid, column_parameters, _compute_tke_closure_fields_in_two_sweeps!,
                 closure_fields, grid, closure, model.velocities, tracers, buoyancy; maxregs = REGISTERS_OF_TWO_SWEEPS)
         return nothing

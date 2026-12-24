@@ -7,7 +7,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: AtmosphereModelBuoyancy, total_density
 using Breeze.Thermodynamics: saturation_specific_humidity
-using Breeze.TurbulenceClosures: MoistStaticStability, moist_stateᶜᶜᶜ, saturation_specific_humidityᶜᶜᶜ
+using Breeze.TurbulenceClosures: DryStaticStability, MoistStaticStability, TKEBasedTurbulenceClosure, moist_stateᶜᶜᶜ, saturation_specific_humidityᶜᶜᶜ
 using Oceananigans
 using Oceananigans.Grids: Open
 using Oceananigans.TurbulenceClosures: buoyancy_force, buoyancy_tracers
@@ -52,6 +52,17 @@ using Test
             end
         end
         @test 10 < unsaturated < 200
+    end
+
+    # The switch F200 lets a launch take this closure in the place of its own. Only the kind of its stability is another one
+    @testset "the closure that a launch takes" begin
+        moist, dry = TKEBasedTurbulenceClosure(FT), TKEBasedTurbulenceClosure(FT; static_stability=DryStaticStability())
+        looks = TC.with_first_look(moist)
+        @test looks.static_stability isa TC.MoistStaticStabilityWithFirstLook
+        @test all(getfield(looks, name) === getfield(moist, name) for name in fieldnames(typeof(moist)) if name != :static_stability)
+        @test typeof(looks).parameters[1] === typeof(moist).parameters[1]
+        @test TC.with_first_look(dry) === dry
+        @test eltype(looks.minimum_tke) === FT
     end
 
     # P3 takes what falls from the densities. It is subtracted from the total water, so beside much of it rounding could hide a small saturation

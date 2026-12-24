@@ -113,13 +113,18 @@ end
     return log(density_potential_temperature(Tᵢ, p, q, pˢᵗ, buoyancy.thermodynamic_constants))
 end
 
-# Does a face ask an approximate saturation first? Listing `F200` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia
-# starts turns it on.
-asks_approximate_saturation_first() = false
-
 @inline cell_stability_state(i, j, k, grid, ::MoistStaticStability, buoyancy, T, qᵛᵉ) =
-    asks_approximate_saturation_first() && allow_sparse_branches(eltype(grid)) ?
-        first_look_at_stability(i, j, k, grid, buoyancy, T, qᵛᵉ) : moist_stability_state(i, j, k, grid, buoyancy, T, qᵛᵉ)
+    moist_stability_state(i, j, k, grid, buoyancy, T, qᵛᵉ)
+
+# `MoistStaticStability` with the same results, for a kernel whose faces ask an approximate saturation first. A launch chooses it (`with_first_look`)
+struct MoistStaticStabilityWithFirstLook end
+
+@inline cell_stability_state(i, j, k, grid, ::MoistStaticStabilityWithFirstLook, buoyancy, T, qᵛᵉ) =
+    allow_sparse_branches(eltype(grid)) ? first_look_at_stability(i, j, k, grid, buoyancy, T, qᵛᵉ) :
+                                          moist_stability_state(i, j, k, grid, buoyancy, T, qᵛᵉ)
+
+@inline face_static_stability(s⁻, s⁺, Δz⁻¹ᶠ, ::MoistStaticStabilityWithFirstLook, buoyancy) =
+    face_static_stability(s⁻, s⁺, Δz⁻¹ᶠ, MoistStaticStability(), buoyancy)
 
 # What a face needs from a cell if the air there is surely unsaturated, and where to find the rest if it isn't. `excess` is how
 # much nonprecipitating water there is at most, less 99 % of the approximate saturation.

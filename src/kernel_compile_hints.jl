@@ -68,6 +68,7 @@ const VerticalTridiagonalKernels = Union{
     typeof(CompressibleEquations._build_and_solve_implicit_advection_predictors!),
     typeof(CompressibleEquations._solve_vertical_momentum!),
     typeof(CompressibleEquations._solve_vertical_momentum_and_recover!),
+    typeof(CompressibleEquations._predict_and_solve_in_one_march!),
 }
 
 const Float32FastMathKernels = Union{

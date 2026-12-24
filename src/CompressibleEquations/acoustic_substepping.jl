@@ -35,7 +35,8 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
-using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, is_identity, solve!, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_batched_tridiagonal_factorization!, compute_factorization!, factors_of_level!,
+                             first_pivot!, is_identity, solve!, masked_multiply
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
                                       VerticallyImplicitDiffusionDiagonal, VerticallyImplicitDiffusionUpperDiagonal
 using Oceananigans.Operators: Operators
@@ -50,7 +51,7 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
-using Oceananigans.Utils: DifferenceOfArrays, RunningSum, StoredBeside, SumOfArrays, latest, replacing, total
+using Oceananigans.Utils: DifferenceOfArrays, RunningSum, StoredBeside, StoredWhenRead, SumOfArrays, ThisLevel, TwoLevels, latest, replacing, total
 using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
@@ -2426,7 +2427,7 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
         # iteration-varying `StageStartState` rounding keys do not thrash the cache.
         open_boundary_start_state = has_open_sides(model.momentum.ρu, model.momentum.ρv) ? stage.U⁰ : nothing
         start_momentum = starts_from_difference(stage) ? (stage.U⁰.ρu, stage.U⁰.ρv) : nothing
-        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing),
+        key = (Nτ, substepper, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻, stage.Gˢρᵡ, stage.forcing_interval, get(stage, :start, nothing), marches(stage),
                cow_parent_parity(parent(substepper.time_averaged_velocities.w)), open_boundary_start_state, start_momentum, model, model.timestepper.Gⁿ, advection)
         execute_captured!(substepper.graph_cache, architecture(model.grid), key) do
             run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
@@ -2618,6 +2619,13 @@ end
                                                        θᴸ, Cᴸ, g, dˢ⁻,
                                                        fw, Gˢρw, sponge, first_substep)
     i, j = @index(Global, NTuple)
+    solve = (ρ′, ρθ′, ρθ′ⁿ, ρw′, w̄, ρ′★, ρθ′★, a, β, t, grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, θᴸ, Cᴸ, g, dˢ⁻, fw, Gˢρw, sponge, first_substep)
+    ϕ⁻ = eliminate_upward!(i, j, solve)
+    recover_downward!(i, j, solve, ϕ⁻, ρ′)
+end
+
+# Step C up a column. Returns the value at the top level
+@inline function eliminate_upward!(i, j, (ρ′, ρθ′, ρθ′ⁿ, ρw′, w̄, ρ′★, ρθ′★, a, β, t, grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, θᴸ, Cᴸ, g, dˢ⁻, fw, Gˢρw, sponge, first_substep))
     Nz = size(grid, 3)
     FT = eltype(grid)
     Φ = eltype(ρw′)
@@ -2659,7 +2667,19 @@ end
                 ρw⁰ = ρw⁺
             end
         end
+    end
+    return ϕ⁻
+end
 
+# ρ′ after a substep, from its predictor and the new (ρw)′ below and above the cell
+@inline recovered_density(ρ′★, ρw⁻, ρw⁺, δτᵐ⁺, Δz⁻¹) = ρ′★ - δτᵐ⁺ * ((ρw⁺ - ρw⁻) * Δz⁻¹)
+
+# Step C down the column, and Step D
+@inline function recover_downward!(i, j, (_, ρθ′, ρθ′ⁿ, ρw′, w̄, ρ′★, ρθ′★, a, β, t, grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, θᴸ, Cᴸ, g, dˢ⁻, fw, Gˢρw, sponge, first_substep), ϕ⁻, ρ′)
+    Nz = size(grid, 3)
+    Φ = eltype(ρw′)
+
+    @inbounds begin
         ϕ⁺ = ρw′[i, j, Nz + 1]
         θₖ = θᴸ[i, j, Nz]
         θF⁺ = ℑbzᵃᵃᶠ_from_neighbors(i, j, Nz + 1, grid, θᴸ[i, j, Nz + 1], θₖ) * ϕ⁺
@@ -2668,14 +2688,14 @@ end
             accumulate_substep!(w̄, i, j, 1, ϕ⁻, first_substep)
             θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, 1, grid, θₖ, θᴸ[i, j, 0]) * ϕ⁻
             Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, 1, grid)
-            ρ′[i, j, 1]  = ρ′★[i, j, 1]  - δτᵐ⁺ * ((ϕ⁺  - ϕ⁻)  * Δz⁻¹)
+            store!(ρ′, i, j, 1, recovered_density(ρ′★[i, j, 1], ϕ⁻, ϕ⁺, δτᵐ⁺, Δz⁻¹))
             ρθ′ⁿ[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
         else
             accumulate_substep!(w̄, i, j, Nz, ϕ⁻, first_substep)
             θ⁻ = θᴸ[i, j, Nz - 1]
             θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, Nz, grid, θₖ, θ⁻) * ϕ⁻
             Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, Nz, grid)
-            ρ′[i, j, Nz]  = ρ′★[i, j, Nz]  - δτᵐ⁺ * ((ϕ⁺  - ϕ⁻)  * Δz⁻¹)
+            store!(ρ′, i, j, Nz, recovered_density(ρ′★[i, j, Nz], ϕ⁻, ϕ⁺, δτᵐ⁺, Δz⁻¹))
             ρθ′ⁿ[i, j, Nz] = ρθ′★[i, j, Nz] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
 
             ϕ⁺  = ϕ⁻
@@ -2690,7 +2710,7 @@ end
                 θ⁻  = θᴸ[i, j, k - 1]
                 θFₖ = ℑbzᵃᵃᶠ_from_neighbors(i, j, k, grid, θₖ, θ⁻) * ϕₖ
                 Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
-                ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ((ϕ⁺  - ϕₖ)  * Δz⁻¹)
+                store!(ρ′, i, j, k, recovered_density(ρ′★[i, j, k], ϕₖ, ϕ⁺, δτᵐ⁺, Δz⁻¹))
                 ρθ′ⁿ[i, j, k] = ρθ′★[i, j, k] - δτᵐ⁺ * ((θF⁺ - θFₖ) * Δz⁻¹)
 
                 ϕ⁺  = ϕₖ
@@ -2702,7 +2722,7 @@ end
             accumulate_substep!(w̄, i, j, 1, ϕ¹, first_substep)
             θF¹ = ℑbzᵃᵃᶠ_from_neighbors(i, j, 1, grid, θₖ, θᴸ[i, j, 0]) * ϕ¹
             Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, 1, grid)
-            ρ′[i, j, 1]  = ρ′★[i, j, 1]  - δτᵐ⁺ * ((ϕ⁺  - ϕ¹)  * Δz⁻¹)
+            store!(ρ′, i, j, 1, recovered_density(ρ′★[i, j, 1], ϕ¹, ϕ⁺, δτᵐ⁺, Δz⁻¹))
             ρθ′ⁿ[i, j, 1] = ρθ′★[i, j, 1] - δτᵐ⁺ * ((θF⁺ - θF¹) * Δz⁻¹)
         end
     end
@@ -3427,6 +3447,15 @@ end
         # The solve rounds the last `θρ★` before it adds it, and fuses the others with the sum
         Nz > 1 && (ρθ′★[i, j, Nz] = f + θρ★)
     else
+        implicit_predictors!(i, j, (ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, ρ′, ρθ′, ρw′, ρu′, ρv′, a, β, t, identity, grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep))
+    end
+end
+
+# Up for the right-hand sides and the elimination, down for the substitution
+@inline function implicit_predictors!(i, j, (ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, ρ′, ρθ′, ρw′, ρu′, ρv′, a, β, t, identity, grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep))
+    Nz = size(grid, 3)
+    Φ = eltype(ρθ′★)
+    @inbounds begin
         ρθ★, θρ★ = predictor_perturbation_rhs!(i, j, 1, ρ′★, ρθ′ˢ⁻, ū, v̄,
                                                ρ′, ρθ′, ρw′, ρu′, ρv′,
                                                grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep)
@@ -3459,6 +3488,107 @@ end
             end
         end
     end
+    return nothing
+end
+
+#####
+##### The predictors and the column solve of a substep in one march
+#####
+##### The predictors store what the column solve behind them loads again, in the same columns. The march does both on one way up: the
+##### predictors of a level, the right-hand side for (ρw)′ and a step of the elimination. No thread reads what another one stores: of its
+##### neighbors only (ρu)′, (ρv)′ and θᴸ. The first march of a stage makes the factors of the matrix. Nobody stores ρ′: who needs it recovers
+##### it. Columns whose vertical advection has an implicit part need their predictors complete before the elimination, so they go up twice.
+#####
+
+# ρ′ as the last march left it
+struct RecoveredDensity{P, W, T, G}
+    predictor :: P
+    ρw′ :: W
+    δτᵐ⁺ :: T
+    grid :: G
+end
+
+Adapt.adapt_structure(to, a::RecoveredDensity) = RecoveredDensity(adapt(to, a.predictor), adapt(to, a.ρw′), a.δτᵐ⁺, adapt(to, a.grid))
+@inline Base.getindex(a::RecoveredDensity, i, j, k) = @inbounds density_between(a, i, j, k, a.ρw′[i, j, k], a.ρw′[i, j, k + 1])
+
+# The same for a kernel that holds (ρw)′ below and above the cell
+@inline density_between(ρ′, i, j, k, ρw⁻, ρw⁺) = @inbounds ρ′[i, j, k]
+@inline density_between(a::RecoveredDensity, i, j, k, ρw⁻, ρw⁺) = @inbounds recovered_density(a.predictor[i, j, k], ρw⁻, ρw⁺, a.δτᵐ⁺, Δz⁻¹ᶜᶜᶜ(i, j, k, a.grid))
+
+# `predictors` and `solve`: the arguments of the two kernels that this one replaces
+@kernel function _predict_and_solve_in_one_march!(predictors, solve, coefficients, dᵐ⁺, makes_factors)
+    i, j = @index(Global, NTuple)
+    ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, ρ′, ρθ′, ρw′ᵒ, ρu′, ρv′, a★, β★, t★, identity, grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep = predictors
+    density_memory, _, _, ρw′, _, _, _, a, β, t, _, dynamics, _, δτᵐ⁺, _, _, Cᴸ, g, dˢ⁻, fw, Gˢρw, sponge, _ = solve
+    Nz, FT, Φ = size(grid, 3), eltype(grid), eltype(ρw′)
+    factors, matrix = (; a, β), (θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics)
+    ϕ⁻ = zero(Φ)
+
+    @inbounds if is_identity(identity, i, j)
+        β⁻ = first_pivot!(i, j, factors, t, grid, coefficients, nothing, ZDirection(), matrix, makes_factors)
+        ρw⁻, ρw⁰ = zero(Φ), ρw′ᵒ[i, j, 1]
+        C⁻ = ρθ′★⁻ = ρθ′⁻ = ρ′★⁻ = ρ′⁻ = zero(Φ)
+        for k in 1:Nz
+            ρw⁺ = ρw′ᵒ[i, j, k + 1]
+            ρ′⁰, ρθ′⁰ = density_between(ρ′, i, j, k, ρw⁰, ρw⁺), ρθ′[i, j, k]
+            store!(ρθ′ˢ⁻, i, j, k, ρθ′⁰)
+            ρ★, ρθ★ = compute_predictors(i, j, k, ThisLevel(ρ′⁰), ThisLevel(ρθ′⁰), TwoLevels(k, ρw⁰, ρw⁺), ρu′, ρv′,
+                                         grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ)
+            ρ′★[i, j, k] = ρ′★⁰ = convert(eltype(ρ′★), ρ★)
+            # Without an implicit part the solution is the right-hand side. The implicit solve rounds the last θρ★ before it adds it, and
+            # fuses the others with the sum. (What comes through `ifelse` is no product any more for the compiler.)
+            θρ★ = θᴸ[i, j, k] * ρ′★⁰
+            f = convert(Φ, convert(Φ, ρθ★) - θρ★)
+            top = (k == Nz) & (k > 1)
+            ρθ′★[i, j, k] = ρθ′★⁰ = convert(Φ, ifelse(top, f + ifelse(top, θρ★, zero(θρ★)), f + θρ★))
+
+            if k == 1
+                ρw′[i, j, 1] = ϕ⁻
+                C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻ = Cᴸ[i, j, 1], ρθ′★⁰, ρθ′⁰, ρ′★⁰, ρ′⁰
+            else
+                Gρwᵖ, Gρwᵇ, C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻ =
+                    vertical_pressure_and_buoyancy_rhs(i, j, k, grid, dynamics,
+                                                       ThisLevel(ρ′★⁰), ThisLevel(ρθ′★⁰), ThisLevel(ρ′⁰), ThisLevel(ρθ′⁰), Cᴸ, g, δτᵐ⁺, δτˢ⁻,
+                                                       C⁻, ρθ′★⁻, ρθ′⁻, ρ′★⁻, ρ′⁻, FT)
+                Gρwᵈ = vertical_damping_rhs(i, j, k, grid, dˢ⁻, ρw⁻, ρw⁰, ifelse(dˢ⁻ != 0 || k < Nz, ρw⁺, zero(Φ)))
+                Gρwˢ = sponge_rhs(i, j, k, grid, sponge, δτˢ⁻, ρw⁰)
+                rhs = ρw⁰ + Δτ * fw * Gˢρw[i, j, k] - Gρwᵖ - Gρwᵇ - Gρwᵈ - Gρwˢ
+                aᵏ⁻¹, β⁻ = factors_of_level!(i, j, k, factors, t, grid, coefficients, nothing, ZDirection(), matrix, β⁻, makes_factors)
+                ϕ⁻ = Oceananigans.Solvers.eliminate_level!(i, j, k, grid, ρw′, ThisLevel(rhs), ϕ⁻, nothing, ZDirection(), (), aᵏ⁻¹, β⁻)
+            end
+            ρw⁻, ρw⁰ = ρw⁰, ρw⁺
+        end
+    else
+        # The predictors overwrite what ρ′ is recovered from, so it goes to its memory for the elimination behind them
+        implicit_predictors!(i, j, (ρ′★, ρθ′★, ρθ′ˢ⁻, ū, v̄, StoredWhenRead(ρ′, density_memory), ρθ′, ρw′ᵒ, ρu′, ρv′, a★, β★, t★, identity,
+                                    grid, Δτ, δτˢ⁻, Gˢρ, Gˢρᵡ, fθ, θᴸ, first_substep))
+        makes_factors === Val(true) && compute_batched_tridiagonal_factorization!(i, j, Nz, factors, coefficients..., t, grid, nothing, matrix, ZDirection())
+        ϕ⁻ = eliminate_upward!(i, j, solve)
+    end
+
+    recover_downward!(i, j, solve, ϕ⁻, nothing)
+end
+
+# Whether the substeps of a stage are such marches: not between regions or ranks, with walls at the sides or over terrain, nor for a time stepper
+# that reads the perturbations again (`sums_beside`). Listing `F166` in `AEOLUS_INFRA_DISABLE` turns it off.
+marches(stage::NamedTuple) = get(stage, :marches, Val(false)) === Val(true)
+marches(start, substepper, advection) = false
+marches(start, substepper, ::AdaptiveImplicitVerticalAdvection) =
+    takes_turns(start) && !switched_off("F166") && eltype(substepper.density_perturbation) === eltype(substepper.momentum_perturbation.w) === eltype(substepper.density_perturbation.grid)
+
+# ρ′ when `n` substeps have changed it
+density_after(n, substepper, stage) = !marches(stage) || n == 0 ? substepper.density_perturbation :
+    RecoveredDensity(substepper.density_predictor, substepper.momentum_perturbation.w, stage.δτᵐ⁺, substepper.density_perturbation.grid)
+
+function launch_march!(substepper, model, stage, start, n)
+    (; grid, dynamics, thermodynamic_constants) = model
+    dᵐ⁺, _ = implicit_damping_factors(substepper.damping, eltype(grid)(substepper.forward_weight), grid, eltype(grid))
+    solver = substepper.vertical_solver
+    before = zero_perturbations(substepper, start, :w)
+    predictors = implicit_predictor_arguments(before, model, stage, n == 1, density_after(n - 1, before, stage))
+    solve = column_solve_arguments(dynamics, zero_perturbations(substepper, start), model, stage, n == 1)
+    launch!(architecture(grid), grid, :xy, _predict_and_solve_in_one_march!, predictors, solve, (solver.a, solver.b, solver.c), dᵐ⁺, Val(n == 1))
+    return nothing
 end
 
 # The (ρθ)′ implicit-advection system is the same on every substep of a stage — its coefficients depend only on
@@ -3825,6 +3955,8 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # (old (ρθ)′ is stashed into ρθ′ˢ⁻ inside `_build_predictors!`; its halos are filled with
     # those of the new (ρθ)′ after Step D, before the damping that reads them.)
 
+    marches(stage) && return launch_march!(substepper, model, stage, start, n)
+
     # Step B: the predictors ρ′★, ρθ′★ (and pre-damping `avg.{u,v}` accumulation), with the
     # implicit half of the thermodynamic perturbation's vertical advection applied to ρθ′★.
     @apply_regionally launch_acoustic_predictors!(zero_perturbations(substepper, start, :w), model, stage,
@@ -3890,17 +4022,24 @@ function launch_acoustic_predictors!(substepper, model, stage,
                                      advection::AdaptiveImplicitVerticalAdvection, first_substep = false)
     grid = model.grid
     arch = architecture(grid)
+
+    launch!(arch, grid, :xy, _build_and_solve_implicit_advection_predictors!, implicit_predictor_arguments(substepper, model, stage, first_substep)...)
+
+    return nothing
+end
+
+function implicit_predictor_arguments(substepper, model, stage, first_substep, ρ′ = substepper.density_perturbation)
+    grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     (; Δτ, δτˢ⁻, Gˢρᵡ) = stage
     solver = substepper.implicit_advection_solver
 
-    launch!(arch, grid, :xy, _build_and_solve_implicit_advection_predictors!,
-            substepper.density_predictor,
+    return (substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
             stashed_perturbation(substepper, stage),
             substepper.time_averaged_velocities.u,
             substepper.time_averaged_velocities.v,
-            substepper.density_perturbation,
+            ρ′,
             substepper.density_potential_temperature_perturbation,
             substepper.momentum_perturbation.w,
             substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
@@ -3909,8 +4048,6 @@ function launch_acoustic_predictors!(substepper, model, stage,
             Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
             substepper.linearization_potential_temperature,
             first_substep)
-
-    return nothing
 end
 
 # Steps C and D on one region: on height-coordinate grids the forward sweep is strictly
@@ -3921,8 +4058,12 @@ function launch_acoustic_column_solve!(substepper, model, stage, first_substep =
 end
 
 function launch_acoustic_column_solve!(dynamics, substepper, model, stage, first_substep)
+    launch!(architecture(model.grid), model.grid, :xy, _solve_vertical_momentum_and_recover!, column_solve_arguments(dynamics, substepper, model, stage, first_substep)...)
+    return nothing
+end
+
+function column_solve_arguments(dynamics, substepper, model, stage, first_substep)
     grid = model.grid
-    arch = architecture(grid)
     FT = eltype(grid)
     g = convert(FT, model.thermodynamic_constants.gravitational_acceleration)
     ω = FT(substepper.forward_weight)
@@ -3931,8 +4072,7 @@ function launch_acoustic_column_solve!(dynamics, substepper, model, stage, first
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
     solver = substepper.vertical_solver
-    launch!(arch, grid, :xy, _solve_vertical_momentum_and_recover!,
-            substepper.density_perturbation,
+    return (substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
             next_perturbation(substepper, stage),
             substepper.momentum_perturbation.w,
@@ -3947,8 +4087,6 @@ function launch_acoustic_column_solve!(dynamics, substepper, model, stage, first
             substepper.slow_vertical_momentum_tendency,
             substepper.sponge,
             first_substep)
-
-    return nothing
 end
 
 fill_vertical_halos!(field, args...) = fill_bottom_and_top_halo!(field, args...)
@@ -4018,9 +4156,10 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     stage = (; Nτ, Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval, at_once, start, takes_turns = Val(takes_turns(start)),
              sums_beside = Val(sums_beside(start, substepper.damping, at_once)),
              starts_from_difference = Val(starts_from_difference(start, start_residual, Uᴸ, substepper.momentum_perturbation)))
+    stage = merge(stage, (; marches = Val(sums_beside(stage) && marches(start, substepper, advection))))
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
-    @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
+    marches(stage) || @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
     substepper = before_stage_end(after_substeps(Nτ, substepper, stage), stage, model.timestepper.Gⁿ)
 
@@ -4052,7 +4191,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     recovery = (:xyz, _recover_full_state!,
                 model.dynamics.dry_density, ρᵡ,
                 model.momentum,
-                substepper.density_perturbation,
+                density_after(Nτ, substepper, stage),
                 substepper.density_potential_temperature_perturbation,
                 damped(substepper.momentum_perturbation.u),
                 damped(substepper.momentum_perturbation.v),

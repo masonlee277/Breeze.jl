@@ -214,3 +214,58 @@ end
         @test same_values(without(() -> after_steps(moist_bubble(topology; substeps), 3), "F142"), expected)
     end
 end
+
+@testset "The predictors and the column solve of a substep in one march" begin
+    without(f, what) = withenv(f, "AEOLUS_INFRA_DISABLE" => what)
+    function marching(model; no_rewind = Val(false))
+        (; substepper) = model.timestepper
+        start = Base.invokelatest(known_start, model, nothing, no_rewind)
+        advection = AtmosphereModels.field_advection_scheme(model.advection, :ρθ)
+        return sums_beside(start, substepper.damping, ends_in_one_launch(substepper, model)) && CompressibleEquations.marches(start, substepper, advection)
+    end
+    # Nobody may read ρ′ before the start of a stage stores it, nor factors that a march hasn't made
+    function after_marches(model, steps)
+        (; density_perturbation, vertical_solver) = model.timestepper.substepper
+        spoiled = (density_perturbation, vertical_solver.t, vertical_solver.factors.a, vertical_solver.factors.β)
+        for _ in 1:steps-1
+            foreach(a -> fill!(parent(a), NaN), spoiled)
+            time_step!(model, 3)
+        end
+        foreach(a -> fill!(parent(a), NaN), spoiled)
+        return after_steps(model, 1)
+    end
+
+    topology = (Periodic, Periodic, Bounded)
+    for substeps in (1, 2, 3, 6)
+        model = moist_bubble(topology; substeps)
+        @test marching(model) && marching(model; no_rewind = Val(true)) && !without(() -> marching(model), "F166")
+        @test same_bits(after_marches(model, 3), without(() -> after_steps(moist_bubble(topology; substeps), 3), "F166"))
+        # (columns that go up once, and columns that go up twice)
+        identity = Array(model.timestepper.substepper.implicit_advection_solver.factors.identity)
+        @test any(identity) && !all(identity)
+    end
+
+    # With a sponge, with another damping, on one level less, and without any implicit part
+    for options in ((; damping = CompressibleEquations.ThermalDivergenceDamping(coefficient = 0.2)), (; damping = NoDivergenceDamping()), (; size = (12, 10, 7)),
+                    (; advection = () -> WENO(FT; time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//2)))))
+        model = moist_bubble(topology; options...)
+        @test marching(model)
+        @test same_bits(after_marches(model, 2), without(() -> after_steps(moist_bubble(topology; options...), 2), "F166"))
+    end
+
+    @testset "Where it isn't so" begin
+        @test !marching(moist_bubble((Bounded, Periodic, Bounded)))
+        @test !marching(moist_bubble(topology; advection = () -> WENO(FT)))
+        @test !marching(moist_bubble(topology; damping = DirectDivergenceDamping()))
+        @test !marching(moist_bubble(topology; z = TerrainFollowingVerticalDiscretization((0, 4kilometers); formulation = LinearDecay())))
+        model = moist_bubble(topology)
+        for part in ("F29", "F16t", "F133")
+            @test !without(() -> marching(model), part)
+        end
+    end
+
+    # Whoever asks for ρ′ from outside hears that nobody stores it
+    model = moist_bubble(topology)
+    @test_throws ArgumentError AtmosphereModels.acoustic_divergences(model)
+    @test !isnothing(without(() -> AtmosphereModels.acoustic_divergences(model), "F166"))
+end

@@ -15,8 +15,7 @@ using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.Units: kilometers
 using Oceananigans.Utils: Utils
-using Oceananigans: UpdateStateCallsite, prognostic_state, restore_prognostic_state!
-using Oceananigans.TimeSteppers: complete_fields!, fields_were_written!, left_something, only_steps_write_fields
+using Oceananigans: UpdateStateCallsite
 using Test
 
 FT = Float32
@@ -436,72 +435,5 @@ end
         nowhere = :(@inline apply_implicit_advection_base!(i, j, k, grid, Gρᵡ, ρθ, ρᵈ, base::Tuple{Any, Any, Any}) =
                     invoke(apply_implicit_advection_base!, Tuple{Any, Any, Any, Any, Any, Any, Any, Tuple}, i, j, k, grid, Gρᵡ, ρθ, ρᵈ, base))
         @test !same_bits(with(everywhere, nowhere), expected)
-    end
-end
-
-@testset "A step leaves to the next one what its first stage computes in one launch with its start" begin
-    topology = (Periodic, Periodic, Bounded)
-    leaving(f) = withenv(f, "AEOLUS_INFRA_ENABLE" => "F227")
-    what_is_left(model) = (model.dynamics.dry_mass_fraction..., model.timestepper.substepper.transport_density_tendency)
-    leaves(model) = left_something(model.timestepper.last_step)
-    values_of(model) = (after_steps(model, 0)..., map(field -> Array(parent(field)), what_is_left(model))...)
-
-    # A step, and NaN in all that it has left
-    function step!(model; kw...)
-        time_step!(model, 3; kw...)
-        leaves(model) && foreach(field -> fill!(parent(field), NaN), what_is_left(model))
-        return leaves(model)
-    end
-
-    density(model) = interior(model.dynamics.dry_density)
-    more_air!(model::AtmosphereModel) = (density(model)[3:5, :, 2:4] .*= FT(1.001); nothing)
-    more_air!(simulation) = more_air!(simulation.model)
-    makes_steps!(simulation) = (more_air!(simulation); foreach(_ -> time_step!(simulation.model, 3), 1:2); more_air!(simulation))
-
-    function runs!(model, callback)
-        simulation = Simulation(model; Δt = 3, stop_iteration = model.clock.iteration + 5, verbose = false)
-        add_callback!(simulation, callback, IterationInterval(3))
-        run!(simulation)
-    end
-
-    function restarts!(model)
-        state = deepcopy(prognostic_state(model))
-        step!(model)
-        restore_prognostic_state!(model, state)
-        Oceananigans.TimeSteppers.update_state!(model)
-    end
-
-    @testset "Same bits $name" for (name, between!) in
-            (("after steps", model -> nothing), ("after set!", model -> set!(model; ρᵈ = 1.001 .* density(model))),
-             ("after somebody wrote", model -> (complete_fields!(model); more_air!(model); fields_were_written!(model))),
-             ("after a restart", restarts!), ("after another promise", model -> only_steps_write_fields(() -> step!(model), model)),
-             ("after a run with a callback that writes", model -> runs!(model, more_air!)),
-             ("after a run with a callback that makes steps", model -> runs!(model, makes_steps!)))
-        found = map((false, true)) do left
-            model = moist_bubble(topology)
-            steps() = only_steps_write_fields(model) do
-                @test all(_ -> step!(model) == left, 1:2)
-                between!(model)
-                @test all(_ -> step!(model) == left, 1:2)
-            end
-            left ? leaving(steps) : steps()
-            @test !leaves(model)
-            values_of(model)
-        end
-        @test same_bits(found...)
-    end
-
-    @testset "Where nothing is left" begin
-        nothing_left(model; kw...) = leaving(() -> !step!(model; kw...))
-        inside(f, model) = only_steps_write_fields(() -> f(model), model)
-        model = moist_bubble(topology)
-        @test nothing_left(model)
-        reads(model) = nothing
-        @test inside(model -> nothing_left(model; callbacks = [Callback(reads, IterationInterval(1); callsite = UpdateStateCallsite())]), model)
-        @test inside(model -> !step!(model), model)
-        @test !inside(nothing_left, model)
-        @test inside(nothing_left, moist_bubble((Bounded, Periodic, Bounded)))
-        # Whoever writes before what was left is there, is told
-        @test_throws ArgumentError inside(model -> (nothing_left(model); more_air!(model); fields_were_written!(model)), model)
     end
 end

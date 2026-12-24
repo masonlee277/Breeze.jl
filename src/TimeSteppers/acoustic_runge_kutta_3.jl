@@ -31,7 +31,7 @@ using Oceananigans.TimeSteppers:
     finish_step!,
     left_something,
     nothing_is_left!,
-    only_steps_write_fields,
+    only_steps_touch_fields,
     next_time,
     tick_stage!,
     update_state!,
@@ -835,7 +835,7 @@ end
 const LEFT_TO_NEXT_STEP = (:dry_mass_fraction, :transport_density_tendency)
 
 leaves_to_next_step(model, callbacks) =
-    OceananigansUtils.switched_on("F227") && only_steps_write_fields(model) && model.timestepper isa AcousticRungeKutta3 &&
+    OceananigansUtils.switched_on("F227") && only_steps_touch_fields(model) && model.timestepper isa AcousticRungeKutta3 &&
     starts_in_one_launch(model.timestepper.substepper, model) && runs_only_known_code(model, callbacks)
 
 AtmosphereModels.last_step_of(timestepper::AcousticRungeKutta3) = timestepper.last_step

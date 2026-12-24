@@ -5,7 +5,6 @@
 ##### words of six levels at once, and visits only levels with a fall. The fluxes through the upper face are those through the lower face of
 ##### the next level and stay in registers. A level behind one that wasn't visited has nothing falling through its lower face. Each flux and
 ##### each sum is the same function of the same values as in `sedimentation_tendency`, in the same order.
-#####
 
 using Oceananigans.Advection: visit_set_levels
 using Oceananigans.Grids: AbstractUnderlyingGrid
@@ -20,17 +19,13 @@ function loaded_sedimentation_face_fluxes end
 # Held off: with `false`, listing `F232` in the environment variable `AEOLUS_INFRA_ENABLE` changes nothing. With `true` it turns the visits on,
 # and whoever makes a `FastestFalls` gives it words for six levels above the uppermost cell
 goes_up_by_words() = false
+visits_falling_levels(grid, falls, condensates, speeds, FT) = false
+visits_falling_levels(grid::AbstractUnderlyingGrid, falls::FastestFalls{M}, condensates, speeds, FT) where M =
+    goes_up_by_words() && switched_on("F232") && allow_sparse_branches(FT) && size(falls.words.array, 2) >= size(grid, 3) + BOUND_BITS &&
+    all(c -> loads_whole_face(c.advection) && any(w -> w === c.velocity, speeds[1:M]), condensates)
 
-visits_falling_levels(grid, falls, condensates, FT) = false
-visits_falling_levels(grid::AbstractUnderlyingGrid, ::FastestFalls, condensates, FT) =
-    goes_up_by_words() && switched_on("F232") && allow_sparse_branches(FT) && all(condensate -> loads_whole_face(condensate.advection), condensates)
-
-# Into so many parts the columns are cut, so that more groups are there
-const PARTS_OF_SEDIMENTATION_COLUMNS = 2
-
-function launch_falling_levels!(G, model, falls::FastestFalls{M}, condensates, wᵗ, args...) where M
-    grid, parts = model.grid, PARTS_OF_SEDIMENTATION_COLUMNS
-    speeds = fall_speeds(model.microphysics, model.microphysical_fields)
+function launch_falling_levels!(G, model, falls::FastestFalls{M}, condensates, speeds, wᵗ, args...) where M
+    grid, parts = model.grid, 2      # (halves of the columns are twice as many groups)
     launch!(grid.architecture, grid, KernelParameters((size(grid)[1:2]..., parts), (0, 0, 0)), _visit_falling_levels!,
             G, grid, Val(parts), falls, condensates, condensate_speed_numbers(falls, condensates, speeds), speeds[1:M], wᵗ, args...;
             workgroup = Val((32, 4)), maxregs = 64)
@@ -90,7 +85,7 @@ end
     return (F, lowest_fluxes(Base.tail(condensates), Base.tail(numbers), falling, i, j, k, grid, speeds, wᵗ)...)
 end
 
-# The content that the fluxes through the lower face carry, which the level below has left
+# The content that the fluxes from the level below carry. (Without a flux nothing is added, where `sedimentation_tendency` adds 0 x content)
 @inline lower_content_flux(::Tuple{}, args...) = zero(last(args))
 @inline function lower_content_flux(condensates::Tuple, numbers::Tuple{Val{n}, Vararg}, F, wˢ, wᵗ, h⁻, c⁰, grid) where n
     rest = lower_content_flux(Base.tail(condensates), Base.tail(numbers), Base.tail(F), wˢ, wᵗ, h⁻, c⁰, grid)

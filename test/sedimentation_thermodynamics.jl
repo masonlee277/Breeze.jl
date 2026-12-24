@@ -372,9 +372,9 @@ Base.size(a::ChecksBounds) = size(a.array)
 Base.getindex(a::ChecksBounds{T, N}, I::Vararg{Int, N}) where {T, N} = (checkbounds(Bool, a.array, I...) || throw(BoundsError(a.array, I)); a.array[I...])
 
 # What the kernel of the fall speeds leaves on a GPU, from the finished fields. `scale` below one plants a fault
-function fastest_falls(grid, speeds; scale = 1)
+function fastest_falls(grid, speeds; scale = 1, faces = grid.Nz + 1)
     falls = new_falls(grid)
-    for k in 1:(grid.Nz + 1), j in 1:grid.Ny, i₁ in 1:32:grid.Nx
+    for k in 1:faces, j in 1:grid.Ny, i₁ in 1:32:grid.Nx
         largest = map(w -> maximum(abs(w[i, j, k]) for i in i₁:(i₁ + 31)), speeds)
         store_falls!(falls, i₁, j, k, map(w -> scale * w, largest))
     end
@@ -551,6 +551,7 @@ end
                 wᵗ[i, j, k] = random() < 0.1 ? -rain[i, j, k] : wind(i, j, k)
             end
             @test agree()
+            @test agree(fastest_falls(grid, speeds; faces = Nz))      # nobody writes the word of the uppermost face: it says "anything"
             @test agree(; speeds = unknown_where_nothing_falls())
             @test share_of_levels > 0 || same(everywhere(), parent(start))
             @test share_of_levels == 0 || share < 1 || !same(everywhere(), parent(start))
@@ -569,13 +570,17 @@ end
 
     # Only where the words are there, and only for transport that the loaded form knows
     grid = RectilinearGrid(CPU(), FT; size = (64, 8, 12), extent = (1, 1, 1))
-    condensate(advection) = AM.SedimentingCondensate(nothing, nothing, nothing, 1, advection)
-    known, other = condensate(WENO(FT; order = 5, bounds = (zero(FT), one(FT)))), condensate(WENO(FT; order = 5))
-    visits(falls, condensates...) = AM.visits_falling_levels(grid, falls, condensates, FT)
+    speeds = ntuple(_ -> Field{Center, Center, Face}(grid), 5)
+    condensate(speed, advection) = AM.SedimentingCondensate(speed, nothing, nothing, 1, advection)
+    bounded = WENO(FT; order = 5, bounds = (zero(FT), one(FT)))
+    known, other, speed_of_a_number = condensate(speeds[2], bounded), condensate(speeds[2], WENO(FT; order = 5)), condensate(speeds[4], bounded)
+    visits(falls, condensates...) = AM.visits_falling_levels(grid, falls, condensates, speeds, FT)
     @test !visits(new_falls(grid), known)      # switched off
     withenv("AEOLUS_INFRA_ENABLE" => "F232") do
         @test visits(new_falls(grid), known, known) == AM.goes_up_by_words()
         @test !visits(new_falls(grid), known, other)
+        @test !visits(new_falls(grid), known, speed_of_a_number)
+        @test !visits(AM.FastestFalls{3, 2}(LineWords{2}(CPU(), grid)), known)      # without room for the words of six levels
         @test !visits(nothing, known)
         @test !visits(AM.allocate_warp_mask(CPU(), grid), known)
     end

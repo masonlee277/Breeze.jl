@@ -398,10 +398,9 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields; behi
                                         compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args)
     w_launches = (vertical_momentum_tendency_launches(model, Gρw, w_args)..., behind_z...)
 
-    # The three kernels load the same momenta. In one launch, a thread loads them once. With launches behind it, the vertical one
-    # goes with them, because there are no registers for all
-    groups = switched_off("F169") ? ((u_launch,), (v_launch,), w_launches) :
-             isempty(behind_z) ? ((u_launch, v_launch, w_launches...),) : ((u_launch, v_launch), w_launches)
+    # The kernels of both horizontal momenta load nearly the same fields. In one launch, a thread loads them once. The vertical one
+    # stays with the launches behind it, because there are no registers for all
+    groups = switched_off("F169") ? ((u_launch,), (v_launch,), w_launches) : ((u_launch, v_launch), w_launches)
     foreach(launches -> launch_group!(model.grid, launches), groups)
 
     return nothing

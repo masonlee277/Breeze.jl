@@ -11,8 +11,12 @@ using Oceananigans.Grids: AbstractGrid
 
 mutable struct NeverTheSame end      # (`===` tells two of them apart)
 
-# Types of which `===` compares all that matters
+# What a kernel can read of a field. (When it was computed last is no business of a kernel, and its grid is a part of the model)
+const PARTS_OF_A_FIELD = (:data, :boundary_conditions, :operand)
+
+# Types of which `===` compares all that matters. A field is an array, too, but one with parameters
 compares_contents(T) = T isa Union ? compares_contents(T.a) && compares_contents(T.b) :
+    T <: Field && isconcretetype(T) ? all(name -> compares_contents(fieldtype(T, name)), PARTS_OF_A_FIELD) :
     T <: Union{AbstractArray, AbstractGrid, AbstractArchitecture, Symbol, String, Module, Type} || isbitstype(T) ||
     isconcretetype(T) && !ismutabletype(T) && all(compares_contents, fieldtypes(T))
 
@@ -22,8 +26,7 @@ function contents_expression(x, T)
     isconcretetype(T) || return :(contents($x))
     T <: Base.RefValue && isbitstype(eltype(T)) && return :($x[])
     T <: Base.RefValue && return :(isassigned($x) ? contents($x[]) : nothing)
-    # (when a field was computed last is no business of a kernel)
-    T <: Field && return Expr(:tuple, (contents_expression(:($x.$name), fieldtype(T, name)) for name in (:data, :boundary_conditions, :operand))...)
+    T <: Field && return Expr(:tuple, (contents_expression(:($x.$name), fieldtype(T, name)) for name in PARTS_OF_A_FIELD)...)
     ismutabletype(T) && return :(NeverTheSame())
     return Expr(:tuple, (contents_expression(:(getfield($x, $n)), fieldtype(T, n)) for n in 1:fieldcount(T))...)
 end
@@ -50,7 +53,7 @@ function find_unseen(T, way)
     (compares_contents(T) || !isconcretetype(T)) && return nothing
     T <: Base.RefValue && return find_unseen(eltype(T), "$way[]")
     ismutabletype(T) && return "`$way`, a `$(nameof(T))`"
-    for name in (T <: Field ? (:data, :boundary_conditions, :operand) : fieldnames(T))
+    for name in (T <: Field ? PARTS_OF_A_FIELD : fieldnames(T))
         found = find_unseen(fieldtype(T, name), "$way.$name")
         isnothing(found) || return found
     end

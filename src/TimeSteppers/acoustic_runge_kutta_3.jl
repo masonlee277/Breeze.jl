@@ -447,14 +447,14 @@ is_autonomous_grid(::MutableGridOfSomeKind) = false
 # An array that a condition or a forcing holds must stay in one memory: a recorded step would go on reading the one it was recorded
 # with. That of another model may take turns with its start state, and the key of the graph doesn't know it.
 is_autonomous_array(::Union{ZeroField, ConstantField}) = true
-is_autonomous_array(a::Field) = !takes_turns(a)
-is_autonomous_array(a::AbstractArray) = !(a isa AbstractField) && !takes_turns(a)
+is_autonomous_array(a::Field) = !changes_memory(a)
+is_autonomous_array(a::AbstractArray) = !(a isa AbstractField) && !changes_memory(a)
 is_autonomous_array(_) = false
 
-function takes_turns(a)
+function changes_memory(a)
     is_cow_parent(a) && return true
     p = parent(a)
-    return p !== a && takes_turns(p)
+    return p !== a && changes_memory(p)
 end
 
 function has_model_callsite_callback(callbacks)
@@ -650,20 +650,18 @@ end
 @inline is_cow_parent(arr) =
     isdefined(OceananigansUtils, :CoWPointerSwapArray) && arr isa getfield(OceananigansUtils, :CoWPointerSwapArray)
 
-@inline has_cow_scalar_parents(::Tuple{}, prognostic) = false
-@inline has_cow_scalar_parents(names::Tuple, prognostic) =
-    is_cow_parent(parent(prognostic[first(names)])) || has_cow_scalar_parents(Base.tail(names), prognostic)
+# The prognostic fields that take turns with their start state: one bit for each, which says whether it lies in its first memory
+@inline cow_parity_bits(::Tuple{}, U, U⁰, bit::UInt64) = zero(UInt64)
 
-@inline cow_parity_bits(::Tuple{}, prognostic, bit::UInt64) = zero(UInt64)
-
-@inline function cow_parity_bits(names::Tuple, prognostic, bit::UInt64)
-    p = AtmosphereModels.cow_parent_parity(parent(prognostic[first(names)]))
-    return (p ? bit : zero(UInt64)) | cow_parity_bits(Base.tail(names), prognostic, bit << 1)
+@inline function cow_parity_bits(names::Tuple, U, U⁰, bit::UInt64)
+    name = first(names)
+    p = shares_memory(U[name], U⁰[name]) && AtmosphereModels.cow_parent_parity(parent(U[name]))
+    return (p ? bit : zero(UInt64)) | cow_parity_bits(Base.tail(names), U, U⁰, bit << 1)
 end
 
 function cow_parity(model)
-    names = scalar_prognostic_names(model)
-    return cow_parity_bits(names, prognostic_fields(model), one(UInt64))
+    U = prognostic_fields(model)
+    return cow_parity_bits(keys(U), U, model.timestepper.U⁰, one(UInt64))
 end
 
 # These share their memory with a copy until they are computed anew, once in each stage: the vertical velocity that carries the
@@ -678,15 +676,12 @@ end
 shares_memory(field, copy) = is_cow_parent(parent(field)) && !isnothing(copy) && is_cow_parent(parent(copy))
 
 function snapshot_cow_slots(model)
-    names = scalar_prognostic_names(model)
-    prognostic = prognostic_fields(model)
-    velocity_parents = map(pair -> shares_memory(pair...) ? map(parent, pair) : (), fields_and_copies(model))
-    has_cow_scalar_parents(names, prognostic) || any(!isempty, velocity_parents) || return nothing
+    U, U⁰ = prognostic_fields(model), model.timestepper.U⁰
+    pairs = (fields_and_copies(model)..., map(name -> (U[name], U⁰[name]), keys(U))...)
+    parents = map(pair -> shares_memory(pair...) ? map(parent, pair) : (), pairs)
+    all(isempty, parents) && return nothing
     isdefined(OceananigansUtils, :snapshot_cow_slots) || return nothing
-    U⁰ = model.timestepper.U⁰
-    live_parents = map(name -> parent(prognostic[name]), names)
-    initial_parents = map(name -> parent(U⁰[name]), names)
-    return getfield(OceananigansUtils, :snapshot_cow_slots)(live_parents, initial_parents, velocity_parents)
+    return getfield(OceananigansUtils, :snapshot_cow_slots)(parents)
 end
 
 restore_cow_slots!(model, ::Nothing) = nothing
@@ -696,7 +691,14 @@ function restore_cow_slots!(model, snapshot)
     return nothing
 end
 
+# What a step does to the memories of the fields, without the step: for one that is replayed
 function advance_cow_slots!(model)
+    U, U⁰ = prognostic_fields(model), model.timestepper.U⁰
+    foreach_name(keys(U)) do name
+        field, start_state = U[unval(name)], U⁰[unval(name)]
+        shares_memory(field, start_state) && copy_parent!(start_state, field)
+    end
+
     (w̄, w̄_copy), (w, w_copy), (ρᵈ, ρᵈ_copy) = fields_and_copies(model)
     for _ in 1:3      # stages
         shares_memory(w, w_copy) && copy_parent!(w_copy, w)
@@ -705,18 +707,7 @@ function advance_cow_slots!(model)
         shares_memory(w̄, w̄_copy) && copy_parent!(w̄_copy, w̄)
     end
 
-    names = scalar_prognostic_names(model)
-    prognostic = prognostic_fields(model)
-    has_cow_scalar_parents(names, prognostic) || return nothing
-    U⁰ = model.timestepper.U⁰
-    foreach_name(names) do name_val
-        name = unval(name_val)
-        field = prognostic[name]
-        if is_cow_parent(parent(field))
-            copy_parent!(U⁰[name], field)
-            prepare_cow_write!(field; overwrite_mode = :full_interior)
-        end
-    end
+    foreach_name(name -> prepare_cow_write!(U[unval(name)]), keys(U))
 
     # (as `AtmosphereModels.take_tracer_densities!` does at the end of the step)
     densities = tracers_of_step_start(model)
@@ -791,8 +782,7 @@ function captured_acoustic_time_step!(model, timestep)
         final_stage_timestep = nothing
     end
 
-    parity = (cow_parity(model), map(pair -> shares_memory(pair...) && map(AtmosphereModels.cow_parent_parity ∘ parent, pair),
-                                     fields_and_copies(model)))
+    parity = (cow_parity(model), map(pair -> shares_memory(pair...) && map(AtmosphereModels.memory_number, pair), fields_and_copies(model)))
     key = (timestep, entry_stage_timestep, final_stage_timestep, parity, model, ts.Gⁿ)
 
     execute_captured!(ts.graph_cache, arch, key) do

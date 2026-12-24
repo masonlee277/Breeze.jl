@@ -201,7 +201,7 @@ end
     h⁻ = ifelse(k == 1,       c⁰.h, AM.condensate_content(i, j, k - 1, args...).h)
     h⁺ = ifelse(k == grid.Nz, c⁰.h, AM.condensate_content(i, j, k + 1, args...).h)
     F⁻, F⁺ = flux_fn(i, j, k, grid, condensate, wᵗ, ρ)
-    f = condensate.liquid_fraction
+    f = condensate.liquid_fraction[]
     χ = AM.liquid_fraction_content(f, c⁰.χ)
     below_h = AM.liquid_fraction_content(f, h⁻)
     h⁰ = AM.liquid_fraction_content(f, c⁰.h)

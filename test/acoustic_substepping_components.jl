@@ -964,6 +964,34 @@ for arch in arches
         @test all(isfinite, Array(interior(model_mis.tracers.ρb)))
     end
 
+    # A closure holds numbers of the default precision unless it is told otherwise, so a grid of the other precision meets both in one
+    # kernel. (On the processor: a GPU solves these columns in local memory, with another sweep.)
+    @testset "Columns solved together take a closure of another precision [$Nz levels, $FT]" for Nz in (9, 2, 1), FT in (Float32, Float64)
+        other_FT = FT === Float32 ? Float64 : Float32
+        grid = RectilinearGrid(CPU(), FT; size=(4, 3, Nz), halo=(3, 3, 1), x=(0, 80), y=(0, 60), z=(0, 200),
+                               topology=(Periodic, Periodic, Bounded))
+        solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
+        scratch = ntuple(_ -> similar(solver.t), 4)
+        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(), other_FT; ν = 1, κ = 1)
+        clock, Δt, scheme = Clock{FT}(time = zero(FT)), FT(8), implicit_step_scheme(nothing)
+        for kinds in ((CenterField, CenterField, CenterField), (XFaceField, YFaceField, ZFaceField))
+            waves() = ntuple(3) do n
+                field = kinds[n](grid)
+                set!(field, (x, y, z) -> (1 + sin(n * x / 20 + y / 15 + z / 30) / 10) / 2)
+            end
+            together, alone = waves(), waves()
+            foreach(alone) do field
+                implicit_step!(field, solver, closure, nothing, Val(1), clock, NamedTuple(), Δt, scheme, nothing, nothing)
+            end
+            implicit_steps_in_place!(map(field -> (field, Val(1), scheme, nothing), together), solver, scratch, closure, nothing,
+                                     clock, NamedTuple(), Δt, nothing)
+            for n in 1:3
+                @test interior(together[n]) == interior(alone[n])
+                @test all(isfinite, interior(alone[n])) && (Nz == 1 || interior(alone[n]) != interior(waves()[n]))
+            end
+        end
+    end
+
     # `_solve_vertical_momentum!` evaluates the vertical RHS on the fly during the forward Thomas
     # sweep while overwriting `(ρw)′` in place. With `damp_vertical=true` (`dˢ⁻ ≠ 0`), `∂z²(ρw)′`
     # reads `(ρw)′` at faces k−1, k, k+1, so the fused sweep must keep prior `(ρw)′` values in

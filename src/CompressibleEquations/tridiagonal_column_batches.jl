@@ -110,9 +110,9 @@ end
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
-    pivots, states = init_density_weighted_columns!(i, j, grid, Nz, ϕ, rhs, p, arguments, shared, specific)
-
     if Nz >= 2
+        pivots, states = init_density_weighted_columns!(i, j, grid, Val(2), ϕ, rhs, p, arguments, shared, specific)
+
         for k = 2:(Nz - 1)
             pivots, states = advance_density_weighted_columns!(i, j, k, grid, ϕ, rhs, t, p, arguments, shared, specific,
                                                                pivots, states)
@@ -124,18 +124,22 @@ end
         for k = (Nz - 1):-1:1
             solutions = substitute_rows!(i, j, k, ϕ, t, solutions)
         end
+    else
+        init_density_weighted_columns!(i, j, grid, Val(1), ϕ, rhs, p, arguments, shared, specific)
     end
 end
 
-@inline init_density_weighted_columns!(i, j, grid, Nz, ::Tuple{}, rhs, p, arguments, shared, ::Tuple{}) = (), ()
+@inline init_density_weighted_columns!(i, j, grid, ::Val, ::Tuple{}, rhs, p, arguments, shared, ::Tuple{}) = (), ()
 
-@inline function init_density_weighted_columns!(i, j, grid, Nz, ϕ::Tuple, rhs, p, arguments, shared, specific::Tuple)
+# `N` is 1 for a column with one level and 2 for all others. As a type, because above the only level there is a zero of the grid, and
+# elsewhere a number of the closure: if these have another precision, the compiler has to know which of them the state holds.
+@inline function init_density_weighted_columns!(i, j, grid, ::Val{N}, ϕ::Tuple, rhs, p, arguments, shared, specific::Tuple) where N
     ϕ₁ = first(ϕ)
     args = arguments(shared, first(specific), ϕ₁)
     ℓz = args[6]
-    β¹, cᴺ, state = init_density_weighted_column(i, j, grid, Nz, ℓz, args)
-    ϕ⁻ = solve_first_level!(i, j, Nz, grid, ϕ₁, first_rhs(ϕ, rhs), ℓz, cᴺ, p, args, β¹)
-    rest_pivots, rest_states = init_density_weighted_columns!(i, j, grid, Nz, Base.tail(ϕ), tail_rhs(rhs), p,
+    β¹, cᴺ, state = init_density_weighted_column(i, j, grid, N, ℓz, args)
+    ϕ⁻ = solve_first_level!(i, j, N, grid, ϕ₁, first_rhs(ϕ, rhs), ℓz, cᴺ, p, args, β¹)
+    rest_pivots, rest_states = init_density_weighted_columns!(i, j, grid, Val(N), Base.tail(ϕ), tail_rhs(rhs), p,
                                                               arguments, shared, Base.tail(specific))
     return ((β¹, ϕ⁻), rest_pivots...), (state, rest_states...)
 end

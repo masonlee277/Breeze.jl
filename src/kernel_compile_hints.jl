@@ -76,6 +76,7 @@ const Float32FastMathKernels = Union{
     typeof(AtmosphereModels._add_sedimentation_tendency!),
     typeof(AtmosphereModels._visit_falling_levels!),
     typeof(AtmosphereModels._implicit_sedimentation_step!),
+    typeof(AtmosphereModels._implicit_sedimentation_in_parts!),
     VerticalTridiagonalKernels,
     typeof(Microphysics.PredictedParticleProperties._p3_warm_tendencies_kernel!),
     typeof(Microphysics.PredictedParticleProperties._p3_warm_tendencies_compact_kernel!),

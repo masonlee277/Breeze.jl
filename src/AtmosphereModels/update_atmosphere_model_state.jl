@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, launch_together!, joins_launches, switched_off, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: getregion, launch!, launch_together!, joins_launches, switched_off, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -1154,12 +1154,14 @@ closure_source_launches(Gⁿ, closure_fields, closure, model, accumulate) = ()
 function sources_can_follow_fluxes(model)
     names = closure_tendency_names(model.closure)
     return !isempty(names) && scalar_tendencies_in_update_state(model.timestepper) && !closure_tendencies_read_tracers(model.closure) &&
-           !any(name -> has_flux_bc(prognostic_fields(model)[name].boundary_conditions), names)
+           !any(name -> has_flux_bc(getregion(prognostic_fields(model)[name].boundary_conditions, 1)), names)
 end
 
-# Then they are, if launches can be joined at all: in the launch of the thermodynamic tendency they cost less.
-# Listing `F165` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts leaves them to the next stage.
-sources_go_with_heat() = true
+# Then they can be, if launches can be joined at all: in the launch of the thermodynamic tendency they cost less.
+# Listing `F165` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts does it. It is a choice, because it moves the
+# sources to the state that the other tendencies are computed from: if something changes the state between two time steps, `set!` for
+# example, the next stage adds the sources of the state before that, and not of the new one.
+sources_go_with_heat() = false
 adds_sources_with_tendencies(model) =
     sources_go_with_heat() && joins_launches(model.grid.architecture) && sources_can_follow_fluxes(model)
 

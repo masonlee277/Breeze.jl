@@ -192,7 +192,7 @@ end
 ##### Closure sources that are added with the tendencies
 #####
 
-# On a GPU the sources of a closure are added in `compute_tendencies!`, and not at the start of the next stage. `with_tendencies`
+# On a GPU the sources of a closure can be added in `compute_tendencies!`, and not at the start of the next stage. `with_tendencies`
 # chooses it here, so that a processor goes both ways. The bits have to be the same, also if the way changes at a restart: a
 # checkpoint holds no tendencies, and `run!` makes them anew.
 const with_tendencies = Ref(false)
@@ -242,3 +242,5 @@ same_bits(a, b) = all(name -> isequal(a[name], b[name]), keys(a))
     @test !same_bits(results[1], results[3])
     with_tendencies[] = false
 end
+
+Base.delete_method(which(Breeze.AtmosphereModels.adds_sources_with_tendencies, Tuple{AtmosphereModel}))

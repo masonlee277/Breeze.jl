@@ -512,7 +512,7 @@ end
 # numerator of 2⁻¹⁰⁴ (5e-32) the correction is no longer exact, so there a correctly rounded division can have another last digit.
 const tridiagonal_division = (; shared_recip = :rcp_2nr_markstein_all)
 
-@kernel function _solve_density_weighted_tridiagonal_z!(ϕ, rhs, t, grid, p, ℓz, args)
+@accuracy corrected_divisions @kernel function _solve_density_weighted_tridiagonal_z!(ϕ, rhs, t, grid, p, ℓz, args)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 

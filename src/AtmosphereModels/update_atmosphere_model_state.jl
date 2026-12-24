@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: getregion, join_backends, joins_launches, kernel_backend, launch!, launch_together!, leave_out_empty_lines, with_accuracy, switched_off, switched_on, KernelParameters, VerticallyImplicitTimeDiscretization, SPOIL_UNREAD
+using Oceananigans.Utils: Accuracy, @accuracy, getregion, join_backends, joins_launches, kernel_backend, launch!, launch_together!, leave_out_empty_lines, with_accuracy, switched_off, switched_on, KernelParameters, VerticallyImplicitTimeDiscretization, SPOIL_UNREAD
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -626,7 +626,7 @@ function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, spec
                  microphysics, μ_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines)
     joined = isempty(tracers) ? nothing : backends_of_diagnosis_and_tracers(arch, grid)
     if !isnothing(joined)
-        launch!(arch, grid, :xyz, _diagnose_and_convert_tracers!, diagnosis..., tracers, densities, last(joined)...; workgroup)
+        launch!(arch, grid, :xyz, _diagnose_and_convert_tracers!, diagnosis..., tracers, densities; workgroup)
     else
         launch!(arch, grid, :xyz, _compute_auxiliary_thermodynamic_variables!, diagnosis...; workgroup)
         isempty(tracers) || launch!(arch, grid, :xyz, _tracer_density_to_specific!, tracers, total_density(dynamics))
@@ -635,7 +635,7 @@ function launch_auxiliary_thermodynamic_variables!(arch, grid, temperature, spec
     return nothing
 end
 
-# Both launches as one: the backend, and the accuracy of the divisions of each. `nothing` where one kernel can't divide in two ways
+# The backend of both launches as one, `nothing` where they can't be joined
 backends_of_diagnosis_and_tracers(arch, grid) = join_backends(kernel_backend(arch, grid, _compute_auxiliary_thermodynamic_variables!),
                                                               kernel_backend(arch, grid, _tracer_density_to_specific!))
 
@@ -742,7 +742,7 @@ end
     return ρ
 end
 
-@kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
+@accuracy approximate @kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
                                                              specific_prognostic_moisture,
                                                              formulation,
                                                              dynamics,
@@ -764,12 +764,12 @@ end
 # With the total density in a register, the tracers are divided by it, and multiplied with it again for `densities` if there are some
 @kernel function _diagnose_and_convert_tracers!(temperature, specific_prognostic_moisture, formulation, dynamics, grid, constants, microphysics,
                                                 microphysical_fields, moisture_density, diagnose_ρ, flush, sedimentation_mask, empty_lines,
-                                                tracers, densities, accuracy_of_diagnosis, accuracy_of_conversion)
+                                                tracers, densities)
     i, j, k = @index(Global, NTuple)
-    ρ = with_accuracy(diagnose_auxiliary_thermodynamic_variables!, accuracy_of_diagnosis, i, j, k, temperature, specific_prognostic_moisture,
+    ρ = with_accuracy(diagnose_auxiliary_thermodynamic_variables!, Accuracy{:approximate}(), i, j, k, temperature, specific_prognostic_moisture,
                       formulation, dynamics, grid, constants, microphysics, microphysical_fields, moisture_density, diagnose_ρ, flush,
                       sedimentation_mask, empty_lines)
-    with_accuracy(convert_tracers_to_specific!, accuracy_of_conversion, i, j, k, ρ, tracers)
+    convert_tracers_to_specific!(i, j, k, ρ, tracers)
     isnothing(densities) || compute_tracer_densities!(i, j, k, ρ, densities, tracers)
 end
 

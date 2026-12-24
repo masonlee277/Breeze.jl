@@ -177,7 +177,7 @@ end
 ##### Generic sweep for arbitrary `BatchedTridiagonalSolver` systems
 #####
 
-@kernel function _solve_tridiagonal_columns_in_place_z!(ϕ, rhs, t, sa, sb, sc, grid, p, arguments, shared, specific, direction)
+@accuracy corrected_divisions @kernel function _solve_tridiagonal_columns_in_place_z!(ϕ, rhs, t, sa, sb, sc, grid, p, arguments, shared, specific, direction)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 

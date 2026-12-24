@@ -42,7 +42,7 @@ using Breeze.CompressibleEquations: _build_predictors!,
                                     implicit_operator_key, implicit_steps_in_place!
 using Breeze.RoundingTreatments: RoundToNearest, StochasticRounding
 using Breeze.TimeSteppers: scalar_substep!
-using Breeze.AtmosphereModels: SlowDynamics, StageEndDensity, OutflowEnabledVelocity, implicit_step_scheme,
+using Breeze.AtmosphereModels: SlowDynamics, StageEndDensity, FastestFalls, OutflowEnabledVelocity, implicit_step_scheme,
                                x_pressure_gradient, y_pressure_gradient, z_pressure_gradient,
                                buoyancy_forceᶜᶜᶜ, continuity_density, standard_pressure
 using Breeze.Thermodynamics: ExnerReferenceState, surface_density, LiquidIceDensityState, MoistureMassFractions,
@@ -60,8 +60,9 @@ using Oceananigans.TimeSteppers: implicit_step!
 using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, VerticalScalarDiffusivity,
                                        implicit_diffusion_solver, build_closure_fields
 using Oceananigans.Units
-using Oceananigans.Utils: KernelParameters, SumOfArrays, launch!, with_tracers
+using Oceananigans.Utils: KernelParameters, LineWords, SumOfArrays, launch!, pack_bounds, store_line_word!, with_tracers
 using Test
+using Test: collect_test_logs
 using Metal: Metal, MetalBackend
 
 const arches = (Metal.functional() || get(ENV, "BREEZE_FORCE_METAL_FUNCTIONAL", "false") == "true") ? (default_arch, GPU(MetalBackend())) : (default_arch,)
@@ -995,8 +996,17 @@ for arch in arches
             foreach(((n, i, j, k),) -> falls[n][i, j, k] = -3, places)
         end
 
+        # The fastest falls of each line of 32 cells, as the kernel of the fall speeds leaves them (`F210`). `scale` below one plants a fault
+        function bounds_of_falls(scale = 1)
+            words = LineWords{1}(CPU(), grid)
+            for k in 1:(Nz + 1), j in 1:Ny
+                store_line_word!(words, Val(1), 1, j, k, pack_bounds(map(w -> FT(scale) * maximum(abs(w[i, j, k]) for i in 1:Nx), falls)))
+            end
+            return FastestFalls{4, 1}(words), falls
+        end
+
         starts, tendencies = ntuple(_ -> some_field(FT(-1), FT(2)), 6), ntuple(_ -> some_field(FT(-0.1), FT(0.1)), 6)
-        function solutions(; in_place = false, aliased = false, windowed = false, velocities = velocities)
+        function solutions(bounds = nothing; in_place = false, aliased = false, windowed = false, velocities = velocities)
             fields = map(start -> (f = CenterField(grid); parent(f) .= aliased || in_place ? parent(start) : NaN; f), starts)
             # a field whose array has another type than the others
             windowed && (fields = Base.setindex(fields, CenterField(grid; indices = (1:Nx, 1:Ny, :)), 1))
@@ -1005,7 +1015,7 @@ for arch in arches
                 return in_place ? request : (request..., RK3RHS(aliased ? fields[n] : starts[n], tendencies[n], Δt))
             end
             scratch = ntuple(_ -> fill!(similar(solver.t), 7), 4)
-            Base.invokelatest(implicit_steps_in_place!, requests, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, density)
+            Base.invokelatest(implicit_steps_in_place!, requests, solver, scratch, closure, closure_fields, clock, NamedTuple(), Δt, density, bounds)
             return map(f -> Array(interior(f)), fields), first(scratch)
         end
         same_bits(a, b) = all(map((x, y) -> all(isequal.(x, y)), a, b))      # NaN equals NaN, and 0 isn't -0
@@ -1017,8 +1027,8 @@ for arch in arches
         function compare(; marked, marked_alone = 0, options...)
             together(false); today, _ = solutions(; options...)
             together(true)
-            for switches in ("", "F209", "F213", "F209,F213")
-                new, marks = withenv(() -> solutions(; options...), "AEOLUS_INFRA_ENABLE" => switches)
+            for switches in ("", "F209", "F213", "F209,F213"), bounds in (nothing, bounds_of_falls())
+                new, marks = withenv(() -> solutions(bounds; options...), "AEOLUS_INFRA_ENABLE" => switches)
                 @test same_bits(new, today)
                 count_marks(levels) = (count(==(1), marks[:, :, levels]), count(==(0), marks[:, :, levels]))
                 # `nothing`: no marks were made
@@ -1031,6 +1041,13 @@ for arch in arches
             compare(marked = 3)                                   # the second one twice in a column
             together(true)
             @test_logs (:debug, "One sweep without implicit advection") min_level=Base.CoreLogging.Debug match_mode=:any solutions()
+            # one question for all fields: each of the four falls has its bound, and a bound that is too small is noticed
+            for switches in ("", "F209,F213,F214")
+                logs, _ = withenv(() -> collect_test_logs(() -> solutions(bounds_of_falls()); min_level=Base.CoreLogging.Debug), "AEOLUS_INFRA_ENABLE" => switches)
+                question = only(filter(log -> log.message == "Marks from the fastest falls", logs)).kwargs
+                @test question[:one_wind] && question[:same_limit] && question[:falling] == question[:bounded] == 4
+                @test !same_bits(first(withenv(() -> solutions(bounds_of_falls(0.1)), "AEOLUS_INFRA_ENABLE" => switches)), first(solutions()))
+            end
             fall_fast_at!((1, 1, 1, 1))                           # only through the ground
             compare(marked = 1)
             fall_fast_at!((2, 4, 2, Nz + 1))                      # only through the lid
@@ -1070,8 +1087,8 @@ for arch in arches
             function compare_one_matrix(velocities; marked)
                 together(false); today, _ = solutions(; velocities)
                 together(true)
-                for switches in ("F214", "F209,F214", "F209,F213,F214")
-                    new, marks = withenv(() -> solutions(; velocities), "AEOLUS_INFRA_ENABLE" => switches)
+                for switches in ("F214", "F209,F214", "F209,F213,F214"), bounds in (nothing, bounds_of_falls())
+                    new, marks = withenv(() -> solutions(bounds; velocities), "AEOLUS_INFRA_ENABLE" => switches)
                     @test same_bits(new, today)
                     @test count(==(1), marks) == marked[occursin("F213", switches) ? 2 : 1]
                 end

@@ -21,7 +21,7 @@ AtmosphereModels.static_energy_density(model::StaticEnergyModel) = model.formula
 ##### Tendency computation
 #####
 
-function AtmosphereModels.compute_thermodynamic_tendency!(model::StaticEnergyModel, common_args, tracer_transport_velocity)
+function AtmosphereModels.compute_thermodynamic_tendency!(model::StaticEnergyModel, common_args, tracer_transport_velocity, sources = ())
     grid = model.grid
     arch = grid.architecture
 
@@ -35,7 +35,7 @@ function AtmosphereModels.compute_thermodynamic_tendency!(model::StaticEnergyMod
         model.temperature)
 
     Gρs = model.timestepper.Gⁿ.ρs
-    launch!(arch, grid, :xyz, compute_static_energy_tendency!, Gρs, grid, ρs_args)
+    AtmosphereModels.launch_with_sources!(arch, grid, (:xyz, compute_static_energy_tendency!, Gρs, grid, ρs_args), sources)
     add_sedimentation_tendency!(Gρs, model, tracer_transport_velocity)
     return nothing
 end

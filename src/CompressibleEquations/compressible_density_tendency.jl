@@ -34,14 +34,12 @@ const HeightCompressibleModel = AtmosphereModel{<:CompressibleDynamics{<:Any, <:
 
 # Continuity equation ∂t ρ = -∇⋅(ρu): fused into vertical momentum tendency for height-coordinate
 # models so the momentum divergence shares the vertical-tendency launch.
-function AtmosphereModels.compute_vertical_momentum_tendency!(model::HeightCompressibleModel, Gρw, w_args)
-    AtmosphereModels.launch_momentum_tendency!(model, Gρw, Val(3), model.velocities.w, :xyz,
-                                               _compute_z_momentum_and_density_tendency!,
-                                               _complete_z_momentum_and_density_tendency!,
-                                               w_args, model.timestepper.Gⁿ.ρᵈ,
-                                               AtmosphereModels.advecting_momentum(model))
-    return nothing
-end
+AtmosphereModels.vertical_momentum_tendency_launches(model::HeightCompressibleModel, Gρw, w_args) =
+    tuple(AtmosphereModels.momentum_tendency_launch(model, Gρw, Val(3), model.velocities.w, :xyz,
+                                                    _compute_z_momentum_and_density_tendency!,
+                                                    _complete_z_momentum_and_density_tendency!,
+                                                    w_args, model.timestepper.Gⁿ.ρᵈ,
+                                                    AtmosphereModels.advecting_momentum(model)))
 
 @kernel function _compute_z_momentum_and_density_tendency!(Gρw, grid, w_args, Gρ, momentum)
     i, j, k = @index(Global, NTuple)

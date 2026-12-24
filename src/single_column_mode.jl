@@ -58,9 +58,9 @@ AtmosphereModels.make_pressure_correction!(::AnelasticSingleColumnModel, Δt) = 
 
 # `compute_z_momentum_tendency!` overwrites `Gρw`, so zeroing it here — rather than launching it —
 # is what omits vertical-velocity stepping.
-function AtmosphereModels.compute_vertical_momentum_tendency!(::AnelasticSingleColumnModel, Gρw, w_args)
+function AtmosphereModels.vertical_momentum_tendency_launches(::AnelasticSingleColumnModel, Gρw, w_args)
     fill!(parent(Gρw), 0)
-    return nothing
+    return ()
 end
 
 #####

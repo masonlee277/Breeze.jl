@@ -34,7 +34,7 @@ using Oceananigans.TurbulenceClosures: step_closure_prognostics!, may_read_solut
 using Oceananigans.TurbulenceClosures.Smagorinskys: Smagorinsky, LillyCoefficient
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
-                                compute_closure_tendencies!, closure_tendencies_read_tracers, refreshes_state_after_update, invalid_time_step,
+                                compute_closure_tendencies_of_stage!, closure_tendencies_read_tracers, refreshes_state_after_update, invalid_time_step,
                                 continuity_density, thermodynamic_density
 
 using Breeze.BoundaryConditions: BulkDragFunction, BulkSensibleHeatFluxFunction, BulkVaporFluxFunction,
@@ -317,7 +317,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
-    @noinline compute_closure_tendencies!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
+    @noinline compute_closure_tendencies_of_stage!(model; overwrite = Val(ts.scalar_tendencies isa PostLoopScalarTendencies))
 
     θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
     implicit_advection_base = folded_implicit_advection_base(ts, model, θ_advection)

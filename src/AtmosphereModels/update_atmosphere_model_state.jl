@@ -21,7 +21,7 @@ using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormul
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters, VerticallyImplicitTimeDiscretization
+using Oceananigans.Utils: launch!, launch_together!, joins_launches, switched_off, KernelParameters, VerticallyImplicitTimeDiscretization
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
@@ -389,17 +389,25 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.thermodynamic_constants)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
-    launch_momentum_tendency!(model, Gρu, Val(1), model.velocities.u, u_parameters,
-                              compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args)
-    launch_momentum_tendency!(model, Gρv, Val(2), model.velocities.v, v_parameters,
-                              compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args)
-    compute_vertical_momentum_tendency!(model, Gρw, w_args)
+    # The three kernels load the same momenta. In one launch, a thread loads them once
+    launches = (momentum_tendency_launch(model, Gρu, Val(1), model.velocities.u, u_parameters,
+                                         compute_x_momentum_tendency!, _complete_x_momentum_tendency!, u_args),
+                momentum_tendency_launch(model, Gρv, Val(2), model.velocities.v, v_parameters,
+                                         compute_y_momentum_tendency!, _complete_y_momentum_tendency!, v_args),
+                vertical_momentum_tendency_launches(model, Gρw, w_args)...)
+    grid = model.grid
+    if switched_off("F169")
+        foreach(launch -> launch!(grid.architecture, grid, launch...), launches)
+    else
+        launch_together!(grid.architecture, grid, launches...)
+    end
 
     return nothing
 end
 
-function launch_momentum_tendency!(model, G, direction, velocity, parameters,
-                                   fused_kernel!::F, completion_kernel!::CF, args, extra_args...) where {F, CF}
+# What `launch!` takes behind `arch` and `grid` to finish the tendency `G` of one momentum component
+function momentum_tendency_launch(model, G, direction, velocity, parameters,
+                                  fused_kernel!::F, completion_kernel!::CF, args, extra_args...) where {F, CF}
     grid = model.grid
     arch = grid.architecture
     advection = model.advection.momentum
@@ -414,13 +422,11 @@ function launch_momentum_tendency!(model, G, direction, velocity, parameters,
             momentum_weno_flux_divergence!(G, grid, advection, direction, advecting_momentum(model), velocity;
                                            vertical_streaming, async_horizontal,
                                            vertical_velocity = model.velocities.w)
-            launch!(arch, grid, :xyz, completion_kernel!, G, grid, args, extra_args...)
-            return nothing
+            return (:xyz, completion_kernel!, G, grid, args, extra_args...)
         end
     end
 
-    launch!(arch, grid, parameters, fused_kernel!, G, grid, args, extra_args...)
-    return nothing
+    return (parameters, fused_kernel!, G, grid, args, extra_args...)
 end
 
 # Kernel parameters for the `Gρu` and `Gρv` launches. Dynamics whose kernels read `Gρu` and `Gρv`
@@ -451,14 +457,12 @@ function tendency_kernel_parameters(grid, ℓx, ℓy)
                             1:Nz)
 end
 
-# Compute the vertical-momentum tendency `Gρw`. Extendable so that dynamics can omit vertical-velocity
+# The launches that compute the vertical-momentum tendency `Gρw`. Extendable so that dynamics can omit vertical-velocity
 # stepping — the anelastic single-column mode overrides this to hold `Gρw ≡ 0` (`w ≡ 0`), since the
 # anelastic mass constraint with rigid boundaries forces no resolved vertical velocity in a column.
-function compute_vertical_momentum_tendency!(model::AtmosphereModel, Gρw, w_args)
-    launch_momentum_tendency!(model, Gρw, Val(3), model.velocities.w, :xyz,
-                              compute_z_momentum_tendency!, _complete_z_momentum_tendency!, w_args)
-    return nothing
-end
+vertical_momentum_tendency_launches(model::AtmosphereModel, Gρw, w_args) =
+    tuple(momentum_tendency_launch(model, Gρw, Val(3), model.velocities.w, :xyz,
+                                   compute_z_momentum_tendency!, _complete_z_momentum_tendency!, w_args))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -657,8 +661,12 @@ function launch_compute_tendencies!(model)
     #####
 
     # The thermodynamic variable may advect with its own velocities, but its condensate
-    # sedimentation term pairs with the moisture and tracer tendencies below, so it reads theirs.
-    compute_thermodynamic_tendency!(model, thermodynamic_tendency_arguments(model, model_fields), advecting_velocities.w)
+    # sedimentation term pairs with the moisture and tracer tendencies, so it reads theirs.
+    # The closure's sources go into its launch if they can. They are added to the scalars' fluxes, which come first then.
+    sources = launches_sources_with_heat(model) ?
+              closure_source_launches(model.timestepper.Gⁿ, model.closure_fields, model.closure, model, Val(true)) : ()
+    isempty(sources) || compute_scalar_tendencies!(model, model_fields, advecting_velocities, compute_scalar_tendency!)
+    compute_thermodynamic_tendency!(model, thermodynamic_tendency_arguments(model, model_fields), advecting_velocities.w, sources)
 
     #####
     ##### Moisture, microphysical and tracer density tendencies, with the microphysical sources
@@ -666,7 +674,7 @@ function launch_compute_tendencies!(model)
 
     # A time stepper may rebuild these after its acoustic loop instead (see
     # `scalar_tendencies_in_update_state`), in which case the build here is skipped.
-    scalar_tendencies_in_update_state(model.timestepper) &&
+    isempty(sources) && scalar_tendencies_in_update_state(model.timestepper) &&
         compute_scalar_tendencies!(model, model_fields, advecting_velocities, compute_scalar_tendency!)
 
     #####
@@ -1126,6 +1134,32 @@ A no-op for closures that carry no prognostic.
 function compute_closure_tendencies!(model; overwrite = Val(false))
     return compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model, overwrite)
 end
+
+# The launches, `(workspec, kernel!, arguments...)`, that add the sources of a closure to the tendencies, if it has told them
+closure_source_launches(Gⁿ, closure_fields, closure, model, accumulate) = ()
+
+# Whether the sources of the closure are added in `compute_tendencies!`, in the launch of the thermodynamic tendency, and not at
+# the start of the next stage. The sums keep their order only if nothing else is added to the scalar in between, and the closure
+# can't read the tracers there, which hold specific values. It follows from the model alone, so that both places agree.
+function launches_sources_with_heat(model)
+    names = closure_tendency_names(model.closure)
+    return !isempty(names) && joins_launches(model.grid.architecture) && !switched_off("F165") &&
+           scalar_tendencies_in_update_state(model.timestepper) && !closure_tendencies_read_tracers(model.closure) &&
+           !any(name -> has_flux_bc(prognostic_fields(model)[name].boundary_conditions), names)
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+[`compute_closure_tendencies!`](@ref) at the start of a stage, unless `compute_tendencies!` has added the sources already.
+"""
+compute_closure_tendencies_of_stage!(model; overwrite = Val(false)) =
+    launches_sources_with_heat(model) ? nothing : compute_closure_tendencies!(model; overwrite)
+
+# The kernel of the thermodynamic tendency, in one launch with the `sources` of a closure. Without the limit of registers, the
+# compiler begins loads early, which takes 128 and half of the threads: 24 % slower than with 64 (H100).
+launch_with_sources!(arch, grid, launch, ::Tuple{}) = launch!(arch, grid, launch...)
+launch_with_sources!(arch, grid, launch, sources::Tuple) = launch_together!(arch, grid, launch, sources...; maxregs = 64)
 
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model, overwrite) = compute_closure_tendencies!(Gⁿ, closure_fields, closure, model)
 compute_closure_tendencies!(Gⁿ, closure_fields, closure, model) = nothing

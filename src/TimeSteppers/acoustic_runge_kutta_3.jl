@@ -429,9 +429,18 @@ is_autonomous_grid(grid) = true
 is_autonomous_grid(::MultiRegionGrids) = false
 is_autonomous_grid(::MutableGridOfSomeKind) = false
 
-is_autonomous_array(::Union{Field, ZeroField, ConstantField}) = true
-is_autonomous_array(a::AbstractArray) = !(a isa AbstractField)
+# An array that a condition or a forcing holds must stay in one memory: a recorded step would go on reading the one it was recorded
+# with. That of another model may take turns with its start state, and the key of the graph doesn't know it.
+is_autonomous_array(::Union{ZeroField, ConstantField}) = true
+is_autonomous_array(a::Field) = !takes_turns(a)
+is_autonomous_array(a::AbstractArray) = !(a isa AbstractField) && !takes_turns(a)
 is_autonomous_array(_) = false
+
+function takes_turns(a)
+    is_cow_parent(a) && return true
+    p = parent(a)
+    return p !== a && takes_turns(p)
+end
 
 function has_model_callsite_callback(callbacks)
     return !isempty(callbacks) && any(callback -> callback.callsite isa Union{UpdateStateCallsite, TendencyCallsite}, callbacks)

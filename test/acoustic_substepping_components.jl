@@ -1031,21 +1031,20 @@ for arch in arches
         @eval Oceananigans.Solvers column_scratch_width(::CPU, grid, slots, Nz = size(grid, 3)) = 1
         together(on) = equations.SHARES_SWEEP_WITHOUT_ADVECTION[] = on
         # `marked`: columns with a mark in the first five fields, which have a diffusivity in common, and `marked_alone` in the sixth
-        # `sharing = 6`: it has the same one here
         function compare(; marked, marked_alone = 0, sharing = 5, options...)
-            together(false); today, _ = solutions(; options...)
+            together(false); today, scratch_of_today = solutions(; options...)
             together(true)
             for switches in ("", "F209", "F213", "F209,F213"), bounds in (nothing, bounds_of_falls())
                 new, marks = withenv(() -> solutions(bounds; options...), "AEOLUS_INFRA_ENABLE" => switches)
                 @test same_bits(new, today)
                 count_marks(levels) = (count(==(1), marks[:, :, levels]), count(==(0), marks[:, :, levels]))
                 # `nothing`: no marks were made
-                @test isnothing(marked) ? all(==(7), marks) : count_marks(1:5) == (marked, 5Nx * Ny - marked)
-                isnothing(marked) || @test sharing == 6 || occursin("F213", switches) ? count_marks(6:6) == (marked_alone, Nx * Ny - marked_alone) : all(==(7), marks[:, :, 6])
+                @test isnothing(marked) ? isequal(marks, scratch_of_today) : count_marks(1:sharing) == (marked, sharing * Nx * Ny - marked)
+                isnothing(marked) || sharing == 6 || @test occursin("F213", switches) ? count_marks(6:6) == (marked_alone, Nx * Ny - marked_alone) : all(==(7), marks[:, :, 6])
             end
         end
         try
-            if Nz < 6      # each of the six fields needs a level for its marks
+            if Nz < 6      # each of the six fields would need a level for its marks
                 fall_fast_at!((1, 2, 3, 4))
                 compare(marked = nothing)
             else
@@ -1095,11 +1094,11 @@ for arch in arches
                 compare(marked = nothing, aliased = true)
                 compare(marked = nothing, in_place = true)
                 # What a sweep in local memory can't solve is solved as before: with a diffusivity that Oceananigans doesn't know to be independent of
-                # the solution, and with another type of number than the grid's. (Six falls, so that no two fields have the same system)
-                fall_fast_at!()
-                foreach(K -> parent(K) .= 5 .+ rand.(FT), (closure_fields.Kᶜ, closure_fields.Kᵉ))
+                # the solution, also if only one field has it, and with another type of number than the grid's. (Six falls, so that no two fields have
+                # the same system)
                 six_falls = Base.setindex(velocities, falling(ZFaceField(grid)), 6)
-                for (κ, options) in ((some_field(FT(5), FT(6)), (;)), (diffusivity_of_level, (; discrete_form = true, loc = (Center, Center, Face))), (FT(5), (;)))
+                of_one_field = NamedTuple{names}((ntuple(_ -> FT(5), 5)..., some_field(FT(5), FT(6))))
+                for (κ, options) in ((some_field(FT(5), FT(6)), (;)), (of_one_field, (;)), (diffusivity_of_level, (; discrete_form = true, loc = (Center, Center, Face))), (FT(5), (;)))
                     diffusion = with_tracers(names, VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(), FT; κ, ν = 5, options...))
                     compare(marked = κ isa Number ? 0 : nothing, sharing = 6, velocities = six_falls, closure = diffusion, closure_fields = build_closure_fields(grid, clock, names, NamedTuple(), diffusion))
                 end
@@ -1109,7 +1108,7 @@ for arch in arches
                 function compare_one_matrix(velocities; marked)
                     together(false); today, _ = solutions(; velocities)
                     together(true)
-                    for switches in ("F214", "F209,F214", "F209,F213,F214"), bounds in (nothing, bounds_of_falls())
+                    for switches in ("F214", "F213,F214", "F209,F214", "F209,F213,F214"), bounds in (nothing, bounds_of_falls())
                         new, marks = withenv(() -> solutions(bounds; velocities), "AEOLUS_INFRA_ENABLE" => switches)
                         @test same_bits(new, today)
                         @test count(==(1), marks) == marked[occursin("F213", switches) ? 2 : 1]

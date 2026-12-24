@@ -52,7 +52,7 @@ using Oceananigans.Operators:
     Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ
 
 using Oceananigans.Utils: DifferenceOfArrays, RunningSum, StoredBeside, StoredWhenRead, SumOfArrays, ThisLevel, TwoLevels, latest, replacing, total
-using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data
+using Oceananigans.Utils: launch!, launch_together!, GraphCache, execute_captured!, supports_graphs, switched_off, active_data, line_bound
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU, ReactantState, child_architecture
@@ -61,7 +61,8 @@ using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
 
 using Adapt: Adapt, adapt
-using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, same_memory, cow_parent_parity, prepare_cow_write!
+using Breeze.AtmosphereModels: DensityWeightedImplicitOperator, implicit_closure_operator_key, same_memory, cow_parent_parity, prepare_cow_write!,
+                              FastestFalls, OutflowEnabledVelocity, fastest_falls
 
 #####
 ##### Section 1 — Substepper struct
@@ -3810,9 +3811,43 @@ without_advection((field, tracer_index, advection, velocities, rhs)) =
     return map((w, td) -> exceeds_explicit_limit(@inbounds(w[i, j, k]), Δz⁻¹, td), ws, time_discretizations)
 end
 
+# The same answers for fields that share the wind `w` and fall in it with speeds of their own. Where a bound for the speeds of the whole
+# line of 32 cells is small enough, none is loaded: |w + wˢ| is at most |w| plus the bound, also after rounding.
+@inline function advection_may_be_implicit(i, j, k, grid, w, speeds, time_discretizations, falls::FastestFalls, numbers)
+    Δz⁻¹ = previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+    wᵢ = @inbounds w[i, j, k]
+    word, _ = fastest_falls(falls, i, j, k)
+    return map((wˢ, td, n) -> fall_exceeds_explicit_limit(i, j, k, wᵢ, wˢ, Δz⁻¹, td, word, n), speeds, time_discretizations, numbers)
+end
+
+@inline fall_exceeds_explicit_limit(i, j, k, w, ::Nothing, Δz⁻¹, td, word, n) = exceeds_explicit_limit(w, Δz⁻¹, td)
+@inline fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, ::Nothing) = exceeds_explicit_limit(w + @inbounds(wˢ[i, j, k]), Δz⁻¹, td)
+@inline fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, n::Val) =
+    exceeds_explicit_limit(abs(w) + line_bound(word, n, typeof(w)), Δz⁻¹, td) && fall_exceeds_explicit_limit(i, j, k, w, wˢ, Δz⁻¹, td, word, nothing)
+
+wind_and_fall(w) = (w, nothing)
+wind_and_fall(w::OutflowEnabledVelocity) = wind_and_fall(w.velocity)
+wind_and_fall(w::SumOfArrays{2}) = w.arrays
+
+# With which number a `FastestFalls` knows a fall speed
+number_of_fall(wˢ, known_speeds) = (n = findfirst(speed -> speed === wˢ, known_speeds); isnothing(n) ? nothing : Val(n))
+
+# What `advection_may_be_implicit` is asked with
+question_of_marks(::Nothing, ws, time_discretizations) = (ws, time_discretizations)
+
+function question_of_marks((falls, known_speeds), ws, time_discretizations)
+    winds, speeds = map(first ∘ wind_and_fall, ws), map(last ∘ wind_and_fall, ws)
+    numbers = map(wˢ -> number_of_fall(wˢ, known_speeds), speeds)
+    # (too careful a rule costs time and no bits, so nothing else would show it)
+    one_wind = all(w -> w === first(winds), winds)
+    @debug "Marks from the fastest falls" one_wind falling = count(!isnothing, speeds) bounded = count(!isnothing, numbers)
+    one_wind || return (ws, time_discretizations)
+    return (first(winds), speeds, time_discretizations, falls, numbers)
+end
+
 # The solver's own scratch in global memory has room for the marks, a level for each field: it is free while the sweeps have theirs
 # in local memory
-@noinline function solve_common_sweep_mask!(needed::Tuple, ::Val{MASK}, implicit_solver, marks, shared) where MASK
+@noinline function solve_common_sweep_mask!(needed::Tuple, ::Val{MASK}, implicit_solver, marks, shared, falls) where MASK
     group = select_by_mask(needed, Val(MASK))
     grid = implicit_solver.grid
     ϕ = map(request_field_data, group)
@@ -3820,7 +3855,7 @@ end
     columns = map(request -> implicit_step_column(request...), group)
     ws = map(column -> column.w, columns)
     time_discretizations = map(column -> time_discretization(vertical_scheme(column.advection.scheme)), columns)
-    mark_columns!(marks, grid, Val(length(group)), advection_may_be_implicit, ws, time_discretizations)
+    mark_columns!(marks, grid, Val(length(group)), advection_may_be_implicit, question_of_marks(falls, ws, time_discretizations)...)
 
     p = implicit_solver.parameters
     args = implicit_step_arguments(shared, implicit_step_column(without_advection(first(group))...), nothing)
@@ -3856,7 +3891,7 @@ end
 end
 
 # Solve groups of the fields in `singles` with one sweep each, and return the mask of those that are left
-@generated function dispatch_common_sweeps!(needed::Tuple, keys::Tuple, singles::UInt64, ::Val{B}, implicit_solver, scratch, shared) where B
+@generated function dispatch_common_sweeps!(needed::Tuple, keys::Tuple, singles::UInt64, ::Val{B}, implicit_solver, scratch, shared, falls) where B
     M = fieldcount(keys)
     stmts = Any[:(left = singles)]
     for i in 1:(M - 1)
@@ -3874,7 +3909,7 @@ end
                     group &= ~(UInt64(1) << (63 - leading_zeros(group)))
                 end
                 if count_ones(group) > 1 && sweeps_in_local_memory(implicit_solver, count_ones(group))
-                    solve_common_sweep_mask!(needed, Val(group), implicit_solver, first(scratch), shared)
+                    solve_common_sweep_mask!(needed, Val(group), implicit_solver, first(scratch), shared, falls)
                     left &= ~group
                 end
             end
@@ -3935,7 +3970,7 @@ end
 const implicit_request_chunk_size = 3 * shared_column_solve_batch_size
 
 function dispatch_implicit_requests!(needed::Tuple, implicit_solver::BatchedTridiagonalSolver, scratch,
-                                     implicit_closure, implicit_closure_fields, shared)
+                                     implicit_closure, implicit_closure_fields, shared, falls = nothing)
     isempty(needed) && return nothing
 
     op_keys = map(needed) do request
@@ -3952,7 +3987,7 @@ function dispatch_implicit_requests!(needed::Tuple, implicit_solver::BatchedTrid
         if count_ones(singles_mask) % 3 == 1
             warn_that_one_field_is_alone(keys, count_ones(singles_mask))
         else
-            left = dispatch_common_sweeps!(needed, keys, singles_mask, Val(shared_column_solve_batch_size), implicit_solver, scratch, shared)
+            left = dispatch_common_sweeps!(needed, keys, singles_mask, Val(shared_column_solve_batch_size), implicit_solver, scratch, shared, falls)
             # A rule that is too careful costs time and no bits, so nothing else would show that it left a field out
             @debug "One sweep without implicit advection" together = count_ones(singles_mask & ~left) own_solves = count_ones(left) without_a_key = count(isnothing, keys)
             if left != singles_mask
@@ -3979,13 +4014,13 @@ end
 # Requests sharing the same vertical tridiagonal operator, field-data type, and RHS type are
 # grouped and factored once into `implicit_solver.t`. Invariants: no field's coefficients may
 # depend on another field of `requests`, and `Δt` must be in the grid's float type
-# (`kernel_time_step`) since it enters every coefficient of the sweep.
+# (`kernel_time_step`) since it enters every coefficient of the sweep. `falls`: see `bounds_of_falls`.
 function implicit_steps_in_place!(requests::Tuple, implicit_solver::BatchedTridiagonalSolver, scratch,
-                                  closure, closure_fields, clock, model_fields, Δt, density)
+                                  closure, closure_fields, clock, model_fields, Δt, density, falls = nothing)
     if length(requests) > implicit_request_chunk_size
         head, tail = split_tuple(requests, Val(implicit_request_chunk_size))
-        implicit_steps_in_place!(head, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
-        return implicit_steps_in_place!(tail, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
+        implicit_steps_in_place!(head, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density, falls)
+        return implicit_steps_in_place!(tail, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density, falls)
     end
 
     implicit_closure, implicit_closure_fields = implicit_step_closures(closure, closure_fields)
@@ -3994,13 +4029,13 @@ function implicit_steps_in_place!(requests::Tuple, implicit_solver::BatchedTridi
 
     shared = (; closure = implicit_closure, closure_fields = implicit_closure_fields,
                 Δt, clock, model_fields, density)
-    return dispatch_implicit_requests!(needed, implicit_solver, scratch, implicit_closure, implicit_closure_fields, shared)
+    return dispatch_implicit_requests!(needed, implicit_solver, scratch, implicit_closure, implicit_closure_fields, shared, falls)
 end
 
 function implicit_steps_in_place!(requests::AbstractVector, implicit_solver::BatchedTridiagonalSolver, scratch,
-                                  closure, closure_fields, clock, model_fields, Δt, density)
+                                  closure, closure_fields, clock, model_fields, Δt, density, falls = nothing)
     return implicit_steps_in_place!(Tuple(requests), implicit_solver, scratch,
-                                    closure, closure_fields, clock, model_fields, Δt, density)
+                                    closure, closure_fields, clock, model_fields, Δt, density, falls)
 end
 
 implicit_steps_in_place!(requests, ::Nothing, args...) = nothing

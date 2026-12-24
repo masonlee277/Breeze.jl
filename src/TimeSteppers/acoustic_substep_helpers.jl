@@ -28,7 +28,8 @@ using Breeze.AtmosphereModels:
     preloop_scalar_sources,
     tracer_density_to_specific!,
     tracer_specific_to_density!,
-    prepare_cow_write!
+    prepare_cow_write!,
+    run_callbacks!
 
 using Breeze.CompressibleEquations: CompressibleDynamics, RK3RHS, implicit_steps_in_place!,
                                      implicit_step_closures, implicit_step_scratch, needs_implicit_step,
@@ -181,7 +182,7 @@ function fused_scalar_substeps!(model, names, U⁰, velocities, implicit_solver,
 
     @apply_regionally scalar_implicit_steps!(implicit_requests, model.timestepper.substepper, implicit_solver,
                                              model.closure, model.closure_fields, model.clock, fields(model),
-                                             kernel_Δt, ρ)
+                                             kernel_Δt, ρ, AtmosphereModels.bounds_of_falls(model))
     return nothing
 end
 
@@ -207,9 +208,9 @@ function explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
 end
 
 function scalar_implicit_steps!(requests, substepper, implicit_solver, closure, closure_fields, clock, model_fields,
-                                Δt, density)
+                                Δt, density, falls)
     scratch = implicit_step_scratch(substepper, implicit_solver)
-    implicit_steps_in_place!(requests, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
+    implicit_steps_in_place!(requests, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density, falls)
     return nothing
 end
 
@@ -357,9 +358,7 @@ function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, 
     kernel = post_loop_scalar_tendency_kernel(model.timestepper, model)
     compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel; overwrite_empty = Val(true))
 
-    for callback in callbacks
-        callback.callsite isa TendencyCallsite && callback(model)
-    end
+    run_callbacks!(callbacks, TendencyCallsite, model)
 
     keep_previous_scalar_tendencies!(timing.previous_tendencies, model)
     cache_post_loop_transport!(model)

@@ -24,6 +24,10 @@ using Oceananigans.Utils: Utils as OceananigansUtils, GraphCache, execute_captur
 
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
+    LastStep,
+    continues!,
+    fields_were_written!,
+    finish_step!,
     next_time,
     tick_stage!,
     update_state!,
@@ -101,11 +105,13 @@ Fields
 - `scalar_tendencies`: when the moisture and tracer tendencies are built,
   `PreLoopScalarTendencies` (between stages, the default) or
   `PostLoopScalarTendencies` (after each stage's own acoustic loop).
+- `last_step`: the clock at the end of the last step, an `Oceananigans.TimeSteppers.LastStep`, so that
+  what the model remembers about its fields is only believed in a step that goes on from there.
 - `graph_cache`: optional `Oceananigans.Utils.GraphCache` for recording and replaying an
   autonomous full RK3 time step on supported serial GPU architectures; `nothing` when disabled
   or unsupported.
 """
-struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
+struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG, LS} <: AcousticTimeStepper
     β₁ :: FT
     β₂ :: FT
     β₃ :: FT
@@ -116,12 +122,14 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CG} <: AcousticTimeStepper
     rounding :: R
     scalar_tendencies :: ST
     graph_cache :: CG
+    last_step :: LS
 
     function AcousticRungeKutta3(β₁::FT, β₂::FT, β₃::FT, U⁰::U0, Gⁿ::TG, implicit_solver::TI,
                                  substepper::AS, rounding::R, scalar_tendencies::ST,
-                                 graph_cache::CG = nothing) where {FT, U0, TG, TI, AS, R, ST, CG}
-        return new{FT, U0, TG, TI, AS, R, ST, CG}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
-                                                  substepper, rounding, scalar_tendencies, graph_cache)
+                                 graph_cache::CG = nothing,
+                                 last_step::LS = nothing) where {FT, U0, TG, TI, AS, R, ST, CG, LS}
+        return new{FT, U0, TG, TI, AS, R, ST, CG, LS}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver,
+                                                      substepper, rounding, scalar_tendencies, graph_cache, last_step)
     end
 end
 
@@ -206,8 +214,12 @@ function AcousticRungeKutta3(grid, prognostic_fields;
 
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state, vertical_velocity_cache)
     graph_cache = time_step_graph_cache(grid)
+
+    # A traced clock has no value to compare
+    last_step = child_architecture(architecture(grid)) isa ReactantState ? nothing : LastStep()
+
     return AcousticRungeKutta3(β₁, β₂, β₃, U⁰_fields, Gⁿ_fields, implicit_solver, substepper, rounding,
-                               scalar_tendencies, graph_cache)
+                               scalar_tendencies, graph_cache, last_step)
 end
 
 @regional AcousticRungeKutta3
@@ -791,15 +803,17 @@ linearized acoustic substepping.
 """
 function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, Δt; callbacks = ())
 
+    ts = model.timestepper
+    continues!(ts.last_step, model.clock) || fields_were_written!(model)      # before a recorded step is replayed
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
-    ts = model.timestepper
     if !isnothing(ts.graph_cache) && model.clock.stage == 1 && is_autonomous_step(model, callbacks)
         captured_acoustic_time_step!(model, Δt)
-        return nothing
+    else
+        eager_acoustic_time_step!(model, Δt, callbacks)
     end
 
-    eager_acoustic_time_step!(model, Δt, callbacks)
+    finish_step!(ts.last_step, model.clock)
     return nothing
 end
 

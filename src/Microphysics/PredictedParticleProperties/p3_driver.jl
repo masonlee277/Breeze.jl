@@ -237,10 +237,14 @@ end
     return false
 end
 
+@inline function relax_remainder!(i, j, k, tendency, stage, τ, remainder)
+    remainder != 0 && (@inbounds tendency[i, j, k] -= remainder / (τ + stage.Δt))
+    return nothing
+end
+
 @inline function relax_zero_mass_number!(i, j, k, tendency, stage, name, τ, current_density, clamp_nonnegative)
     if AM.stage_interval_is_known(stage)
-        ρñ = AM.stage_remainder(i, j, k, tendency, stage, name)
-        ρñ != 0 && (@inbounds tendency[i, j, k] -= ρñ / (τ + stage.Δt))
+        relax_remainder!(i, j, k, tendency, stage, τ, AM.stage_remainder(i, j, k, tendency, stage, name))
     else
         value = clamp_nonnegative ? max(0, current_density) : current_density
         value != 0 && (@inbounds tendency[i, j, k] -= value / τ)
@@ -270,6 +274,63 @@ end
     return nothing
 end
 
+#####
+##### Ask everything about a cell without ice at once
+#####
+
+# An array of which a kernel has loaded the one value that it needs, for functions that expect the array
+struct LoadedValue{FT}
+    value :: FT
+end
+
+@inline Base.getindex(loaded::LoadedValue, i, j, k) = loaded.value
+
+@inline name_of(::Val{name}) where name = name
+@inline named(names, values) = NamedTuple{map(name_of, names)}(values)
+@inline loaded_values(i, j, k, fields, names) =
+    merge(fields, named(names, map(name -> LoadedValue(@inbounds getproperty(fields, name_of(name))[i, j, k]), names)))
+
+# The values that the stage starts from. Those of `current` are the same, except for the fields `now`, whose present values are wanted, too
+@inline function loaded_values(i, j, k, stage::AM.StageStart, names, now)
+    begun = named(names, map(name -> LoadedValue(AM.stage_start_value(i, j, k, stage, name)), names))
+    present = map(name -> LoadedValue(@inbounds getproperty(stage.current, name_of(name))[i, j, k]), now)
+    current = merge(stage.current, begun, named(now, present))
+    return AM.StageStart(merge_start(stage.initial, begun), current, stage.from_initial, stage.Δt, stage.separate_tendencies)
+end
+
+@inline merge_start(initial, begun) = merge(initial, begun)
+@inline merge_start(::Nothing, begun) = nothing
+
+const LIQUID = (Val(:ρqᶜˡ), Val(:ρqʳ))
+const WATER = (Val(:ρqⁱ), Val(:ρqʷⁱ), LIQUID..., Val(:ρnʳ), Val(:ρnⁱ))
+const VAPOR = (Val(:ρqᵛ),)
+
+# Each question about a cell waits for the arrays that it loads, and the next one begins after the answer. A cell without ice gets to nearly
+# all of them, so it loads their arrays together, and the same functions read the values. Returns whether the cell needs the rates of ice, or
+# else whether it only has numbers without mass to relax, and what the stage leaves of these numbers.
+#
+# Only where the interval of the stage is known, and for the scheme whose warm cells ask nothing else (`asks_at_once`).
+@inline function ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+    FT = typeof(ρ)
+    @inbounds has_ice = (μ.ρqⁱ[i, j, k] != 0) | (μ.ρqʷⁱ[i, j, k] != 0)
+    has_ice && return true, false, zero(FT), zero(FT)
+
+    μ = merge(loaded_values(i, j, k, μ, LIQUID), (; ρqⁱ = ZeroField(FT), ρqʷⁱ = ZeroField(FT)))
+    G = loaded_values(i, j, k, G, WATER)
+    stage = loaded_values(i, j, k, stage, (WATER..., VAPOR...), VAPOR)
+
+    rain_number = AM.stage_remainder(i, j, k, G.ρnʳ, stage, Val(:ρnʳ))
+    ice_number = AM.stage_remainder(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ))
+    needs_ice = p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+    is_clear = T <= p3_ice_temperature_gate(p3.process_rates) ||
+               first(p3_clear_liquid_state(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G))
+    return needs_ice, is_clear, rain_number, ice_number
+end
+
+# Off unless `F199` is in the environment variable `AEOLUS_INFRA_ENABLE`
+asks_at_once(p3, stage) = switched_on("F199") && isnothing(p3.aerosol) && p3.condensation isa GridMeanCondensation &&
+                          AM.stage_interval_is_known(stage)
+
 @inline pack_warp_coord(x_warp, j, k) = (x_warp % UInt32) | (((j - 1) % UInt32) << 10) | (((k - 1) % UInt32) << 21)
 
 @inline coord_and_mask(row, mask, x_warp, first_j, k) = (pack_warp_coord(x_warp, first_j + row - 1, k), mask)
@@ -295,10 +356,11 @@ end
     end
 end
 
-# The warps of a workgroup, one for each of its `rows` along y, list themselves `together` (`list_active_warps!`), or each for itself
-@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together},
+# The warps of a workgroup, one for each of its `rows` along y, list themselves `together` (`list_active_warps!`), or each for itself.
+# With `at_once`, a cell asks all its questions before that (`ask_at_once`)
+@kernel function _p3_warm_tendencies_compact_kernel!(ice_active_warps, ice_active_count, ::Val{rows}, ::Val{together}, ::Val{at_once},
                                                      G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                                     ρ_field, temperature_field, velocities, condensation_fields) where {rows, together}
+                                                     ρ_field, temperature_field, velocities, condensation_fields) where {rows, together, at_once}
     i, j, k = @index(Global, NTuple)
     lane, row = @index(Local, NTuple)
     masks = @localmem UInt32 (rows,)
@@ -309,13 +371,21 @@ end
     T = zero(FT)
     qᵛ = zero(FT)
     needs_ice = false
+    is_clear = false
+    rain_number = zero(FT)
+    ice_number = zero(FT)
     if in_bounds
         @inbounds begin
             ρ = ρ_field[i, j, k]
             T = temperature_field[i, j, k]
             qᵛ = μ.qᵛ[i, j, k]
         end
-        needs_ice = p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+        if at_once
+            needs_ice, is_clear, rain_number, ice_number =
+                ask_at_once(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+        else
+            needs_ice = p3_cell_needs_ice(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ, T, qᵛ, stage, G)
+        end
     end
 
     # Padded ndrange along x guarantees all 32 lanes reach this ballot uniformly.
@@ -331,8 +401,17 @@ end
     end
 
     if in_bounds && !needs_ice
-        add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
-                                         ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
+        if !at_once
+            add_p3_warm_or_clear_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                             ρ_field, temperature_field, velocities, condensation_fields, ρ, T, qᵛ)
+        elseif is_clear
+            τ = p3.process_rates.sink_limiting_timescale
+            relax_remainder!(i, j, k, G.ρnʳ, stage, τ, rain_number)
+            relax_remainder!(i, j, k, G.ρnⁱ, stage, τ, ice_number)
+        else
+            add_p3_cell_tendencies!(i, j, k, G, stage, μ, formulation, dynamics, grid, constants, p3,
+                                    ρ_field, temperature_field, velocities, condensation_fields)
+        end
     end
 end
 
@@ -1088,12 +1167,16 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
         if mode === :compacted && haskey(μ, :ice_active_warps)
             fill!(μ.ice_active_count, Int32(0))
             warm_dev = Utils.kernel_backend(arch, grid, _p3_warm_tendencies_compact_kernel!)
+            at_once = asks_at_once(p3, warm_stage)
+            # The compiler gives a kernel fewer registers by itself only where that spills hardly anything. This one gets 72 then, and
+            # 28 warps in place of 32, for the sake of values that few warps ever need
+            at_once && (warm_dev = Utils.with_kernel_hints(warm_dev; maxregs = 64))
             padded_x_size = P3_WARP_SIZE * cld(grid.Nx, P3_WARP_SIZE)
             rows = min(4, grid.Ny)
             warm_loop! = _p3_warm_tendencies_compact_kernel!(warm_dev, StaticSize((P3_WARP_SIZE, rows)),
                                                              StaticSize((padded_x_size, grid.Ny, grid.Nz)))
             warm_loop!(convert_to_device(arch, (μ.ice_active_warps, μ.ice_active_count,
-                                                Val(rows), Val(!switched_off("F77")),
+                                                Val(rows), Val(!switched_off("F77")), Val(at_once),
                                                 warm_tendencies, warm_stage, warm_fields,
                                                 model.formulation, model.dynamics, grid,
                                                 model.thermodynamic_constants, warm_only_p3(p3), ρ_field,

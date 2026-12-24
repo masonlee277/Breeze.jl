@@ -3,6 +3,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: prognostic_fields, fields
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
+    fields_were_written!,
     next_time,
     tick_stage!,
     update_state!,
@@ -285,6 +286,8 @@ approximates the solution at the *midpoint* of the step, so the clock steps back
 after the second stage. This keeps third-order accuracy for a time-dependent right-hand side.
 """
 function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any, <:Any, <:SSPRungeKutta3}, Δt; callbacks=[])
+
+    fields_were_written!(model)      # perhaps: this time stepper doesn't know whether it goes on from its last step
 
     # Be paranoid and prepare at iteration 0, in case run! is not used:
     maybe_prepare_first_time_step!(model, Δt, callbacks)

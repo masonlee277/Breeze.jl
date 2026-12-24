@@ -16,7 +16,7 @@ using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parame
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
-using Oceananigans.TimeSteppers: TimeSteppers, Clock
+using Oceananigans.TimeSteppers: TimeSteppers, Clock, fields_were_written!, may_write_fields, remembers_fields
 using Oceananigans.TurbulenceClosures: AbstractScalarDiffusivity, VerticalFormulation,
                                        compute_closure_fields!, ScalarDiffusivity,
                                        AnisotropicMinimumDissipation, SmagorinskyLilly
@@ -61,6 +61,19 @@ function compute_closure_fields_and_halos!(model)
     return nothing
 end
 
+# What a scheme remembers about the microphysical fields from one stage to the next, it forgets here
+TimeSteppers.fields_were_written!(model::AtmosphereModel) = foreach(fields_were_written!, values(model.microphysical_fields))
+TimeSteppers.remembers_fields(model::AtmosphereModel) = any(remembers_fields, values(model.microphysical_fields))
+
+function run_callbacks!(callbacks, Callsite, model)
+    for callback in callbacks
+        callback.callsite isa Callsite || continue
+        callback(model)
+        may_write_fields(callback) && fields_were_written!(model)
+    end
+    return nothing
+end
+
 # `left_to_stage` names what the stage of a time stepper that follows doesn't need, or computes itself: `:tracer_density`, so that the
 # tracers keep the specific values that `update_state!` works with, and `:dry_mass_fraction`.
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
@@ -83,9 +96,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
 
-    for callback in callbacks
-        callback.callsite isa UpdateStateCallsite && callback(model)
-    end
+    run_callbacks!(callbacks, UpdateStateCallsite, model)
 
     # Refresh per-scheme advection state — the adaptive-implicit split time step and any
     # bounds-preserving limiter — before the tendencies that consume it.
@@ -625,9 +636,7 @@ end
 function compute_tendencies!(model::AtmosphereModel, callbacks=[])
     @apply_regionally launch_compute_tendencies!(model)
 
-    for callback in callbacks
-        callback.callsite isa TendencyCallsite && callback(model)
-    end
+    run_callbacks!(callbacks, TendencyCallsite, model)
 
     return nothing
 end

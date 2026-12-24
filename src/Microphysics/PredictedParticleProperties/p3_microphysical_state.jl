@@ -15,8 +15,15 @@ const P3 = PredictedParticlePropertiesMicrophysics
 @inline AM.precipitating_mass_fraction(i, j, k, ::P3, μ) =
     @inbounds μ.qʳ[i, j, k] + μ.qⁱ[i, j, k] + μ.qʷⁱ[i, j, k]
 
-@inline AM.approximate_precipitating_mass_fraction(i, j, k, ::P3, μ, ρ) =
-    @inbounds (μ.ρqʳ[i, j, k] + μ.ρqⁱ[i, j, k] + μ.ρqʷⁱ[i, j, k]) * approximate_inverse(ρ)
+@inline function AM.approximate_precipitating_mass_fraction(i, j, k, grid, p3::P3, μ, ρ)
+    if inactive_cell(i, j, k, grid)
+        qᵖ = AM.precipitating_mass_fraction(i, j, k, p3, μ)
+        return qᵖ, abs(qᵖ)
+    end
+    ρqʳ, ρqⁱ, ρqʷⁱ = @inbounds μ.ρqʳ[i, j, k], μ.ρqⁱ[i, j, k], μ.ρqʷⁱ[i, j, k]
+    ρ⁻¹ = approximate_inverse(ρ)
+    return (ρqʳ + ρqⁱ + ρqʷⁱ) * ρ⁻¹, (abs(ρqʳ) + abs(ρqⁱ) + abs(ρqʷⁱ)) * ρ⁻¹
+end
 
 # Liquid (cloud + rain + liquid on ice) and ice, partitioned as in `moisture_fractions`
 function AM.liquid_mass_fraction(::P3, model)

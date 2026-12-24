@@ -83,4 +83,43 @@ using Test
         end
         @test sure > 100 && unsure > 100
     end
+
+    # Outside of the walls the densities follow the user's boundary conditions, and the stored fractions are copies of the first cells inside
+    @testset "halos behind walls" begin
+        grid = RectilinearGrid(default_arch, FT; size=(4, 32), x=(0, 400), z=(0, 3200), topology=(Bounded, Flat, Bounded))
+        base = buoyancy_force(AtmosphereModel(grid; microphysics=SaturationAdjustment(FT), advection=nothing))
+        p3 = P3Microphysics(FT(1e-14), FT(1e-16), nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+        densities, ratios = (:ρqʳ, :ρqⁱ, :ρqʷⁱ), (:qʳ, :qⁱ, :qʷⁱ)
+        μ = NamedTuple{(:ρqᶜˡ, densities..., ratios...)}(ntuple(_ -> CenterField(grid), 7))
+        buoyancy = AtmosphereModelBuoyancy(base.dynamics, base.formulation, base.thermodynamic_constants, p3, μ)
+        T, qᵛ, ρ = CenterField(grid), CenterField(grid), total_density(base.dynamics)
+        ss, rng, sure = MoistStaticStability(), Xoshiro(2), 0
+        other(looks, exact) = TC.face_static_stability(looks..., FT(0.01), ss, buoyancy) !== TC.face_static_stability(exact..., FT(0.01), ss, buoyancy)
+        for wall_value in FT.((0, 0.01, -0.01)), falling in FT.((0, 0.005))
+            differ = 0
+            @allowscalar begin
+                for k in 0:33, i in 0:5
+                    inside = clamp(i, 1, 4), 1, clamp(k, 1, 32)
+                    T[i, 1, k] = 285
+                    for (density, ratio) in zip(densities, ratios)
+                        μ[ratio][i, 1, k] = falling
+                        μ[density][i, 1, k] = (i, 1, k) == inside ? falling * ρ[inside...] : wall_value
+                    end
+                end
+                for k in 0:33, i in 0:5
+                    qᵛ[i, 1, k] = 0
+                    state = TC.moist_stability_state(i, 1, k, grid, buoyancy, T, qᵛ)
+                    qᵛ[i, 1, k] = state.qˢ * (FT(0.95) + rand(rng, FT) / 10) - state.qʷ
+                end
+                for k in 1:32, i in 0:5
+                    looks = map(l -> TC.first_look_at_stability(i, 1, l, grid, buoyancy, T, qᵛ), (k - 1, k))
+                    exact = map(l -> TC.moist_stability_state(i, 1, l, grid, buoyancy, T, qᵛ), (k - 1, k))
+                    differ += other(looks, exact)
+                    sure += looks[1].excess + looks[2].excess < 0
+                end
+            end
+            @test differ == 0
+        end
+        @test sure > 100
+    end
 end

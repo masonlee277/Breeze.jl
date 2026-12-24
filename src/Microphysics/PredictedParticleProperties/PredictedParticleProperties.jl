@@ -122,6 +122,7 @@ using SpecialFunctions: erf, erfc
 
 using Adapt: Adapt
 using Oceananigans: Oceananigans
+using Oceananigans.Grids: inactive_cell
 using Oceananigans.Architectures: Architectures, CPU, ReactantState, array_type,
                                   child_architecture, convert_to_device, on_architecture
 using Oceananigans.Utils: Utils, approximate_inverse, get_active_cells_map, isregional,

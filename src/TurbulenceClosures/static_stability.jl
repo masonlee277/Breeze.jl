@@ -139,9 +139,9 @@ end
     constants = buoyancy.thermodynamic_constants
     Tᵢ, p, ρ, q = moist_stateᶜᶜᶜ(i, j, k, grid, buoyancy, T, qᵛᵉ)
     lnθᵨ = log(density_potential_temperature(Tᵢ, p, q, standard_pressure(buoyancy.dynamics), constants))
-    # (what falls is subtracted again, so its rounding counts against a small saturation, too: a ten-thousandth of it is far more)
-    qᵖ = approximate_precipitating_mass_fraction(i, j, k, buoyancy.microphysics, buoyancy.microphysical_fields, ρ)
-    qʷ = q.vapor + q.liquid + q.ice - qᵖ + convert(typeof(Tᵢ), 1e-4) * abs(qᵖ)
+    # (what falls is subtracted again, so its rounding counts against a small saturation, too: a ten-thousandth of its parts is far more)
+    qᵖ, parts = approximate_precipitating_mass_fraction(i, j, k, grid, buoyancy.microphysics, buoyancy.microphysical_fields, ρ)
+    qʷ = q.vapor + q.liquid + q.ice - qᵖ + convert(typeof(Tᵢ), 1e-4) * parts
     ρᵗʰ = thermodynamic_state_density(i, j, k, buoyancy.dynamics, Tᵢ, q, constants)
     equilibrium = microphysics_phase_equilibrium(buoyancy.microphysics)
     excess = qʷ - convert(typeof(Tᵢ), 1 - 10APPROXIMATE_SATURATION_ERROR) * approximate_saturation_specific_humidity(Tᵢ, ρᵗʰ, constants, equilibrium)
